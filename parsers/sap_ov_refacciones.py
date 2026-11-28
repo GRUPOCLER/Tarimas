@@ -213,7 +213,7 @@ def parsear_entrega(contenido) -> dict:
             for k in claves:
                 fw = sorted(filas[k], key=lambda w: w["x0"])
                 izq = [w for w in fw if w["x0"] < 45 and re.fullmatch(r"\d{1,3}", w["text"])]
-                cant = [w for w in fw if 470 <= w["x0"] <= 520 and re.fullmatch(r"\d+", w["text"])]
+                cant = [w for w in fw if 440 <= w["x0"] <= 540 and re.fullmatch(r"\d+(?:[.,]\d+)?", w["text"]) and "/" not in w["text"]]
                 cod = [w for w in fw if 50 <= w["x0"] < 190]
                 if izq and cant and cod:
                     fila_item.append((k, izq[0], cant[0], cod))
@@ -226,7 +226,8 @@ def parsear_entrega(contenido) -> dict:
                 it = items.setdefault(n, {"linea": n, "codigo": "", "descripcion": "", "cantidad": 0, "total": 0.0, "lotes": []})
                 it["codigo"] = it["codigo"] or " ".join(w["text"] for w in cod)
                 it["codigo_norm"] = norm_codigo(it["codigo"])
-                it["cantidad"] = int(cant["text"])
+                _q = float(cant["text"].replace(",", ""))
+                it["cantidad"] = int(_q) if _q == int(_q) else _q
                 desc = " ".join(w["text"] for w in sorted([w for w in ws if abs(w["top"] - top) < 14 and 190 <= w["x0"] < 460 and w["text"] != "MXP"], key=lambda w: (round(w["top"]), w["x0"])))
                 it["descripcion"] = it["descripcion"] or desc
                 tot = [w for w in ws if top - 2 <= w["top"] <= top + 14 and w["x0"] >= 500 and re.fullmatch(r"[\d,]*\d\.\d{4}", w["text"])]

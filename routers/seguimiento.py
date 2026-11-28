@@ -1,6 +1,7 @@
 """Seguimiento publico de una OV de Refacciones para el cliente. Sin usuario: se entra con una liga con token secreto.
 Solo expone lo que le sirve al cliente (etapas, avance, partidas y cantidades). Nada de precios, folios internos, responsables ni notas."""
 import time
+from services.comunes import iso as _iso
 from collections import defaultdict, deque
 from datetime import datetime
 
@@ -38,8 +39,6 @@ def _limitar(ip: str):
     q.append(t)
 
 
-def _iso(dt):
-    return (dt.isoformat() + "Z") if dt else None
 
 
 @router.get("/{token}")
