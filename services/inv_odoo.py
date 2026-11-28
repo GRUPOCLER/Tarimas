@@ -7,6 +7,10 @@ from services import odoo as _o
 TIMEOUT = float(os.getenv("INV_ODOO_TIMEOUT", "120"))
 
 
+def configurado() -> bool:
+    return bool(os.getenv("ODOO_URL"))
+
+
 def etiqueta_filtro() -> str:
     """Etiqueta de producto para limitar las existencias. Vacia / TODOS = sin filtro."""
     v = os.getenv("INVENTARIO_ETIQUETA", "Maquinaria")

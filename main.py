@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import asyncio, os
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from sqlalchemy import text
@@ -143,7 +144,12 @@ async def lifespan(app: FastAPI):
             print(f"[migracion] omitida ({stmt}): {type(e).__name__}: {e}")
     await _migrar_accesos_por_modulo()
     await _asegurar_admins()
+    tarea_sync = None
+    if inventario.INTERVALO_MIN and os.getenv("ODOO_URL"):
+        tarea_sync = asyncio.create_task(inventario.bucle_sync())
     yield
+    if tarea_sync:
+        tarea_sync.cancel()
 
 async def _migrar_accesos_por_modulo():
     """Una sola vez: pasa el rol global anterior a accesos por modulo.
