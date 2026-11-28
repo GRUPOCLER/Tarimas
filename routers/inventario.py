@@ -1,11 +1,11 @@
 """Inventario y Operaciones: mapa del almacen, existencias (Odoo, solo lectura) y conteos de auditoria.
 Port de la version Apps Script (Almacen.gs, Conteo.gs, Capturas.gs). Odoo NUNCA se modifica."""
-import asyncio, io, csv, json, re, uuid
+import asyncio, io, csv, json, os, re, uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy import select, delete, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import get_db
+from database import get_db, AsyncSessionLocal
 from models.models import (Usuario, UsuarioModulo, InvUbicacion, InvExistencia, InvSync, InvConteo, InvConteoUbic,
                            InvConteoLinea, InvConteoRonda, InvConteoPausa, InvCosto, InvOtraUN, InvLog)
 from services.permisos import usuario_actual
@@ -14,6 +14,9 @@ from services.inv_core import *
 
 router = APIRouter()
 _lock_sync = asyncio.Lock()
+# Sincronizacion automatica con Odoo: cada INV_SYNC_MIN minutos (0 = solo manual) y al entrar si los datos estan viejos.
+INTERVALO_MIN = max(0, int(os.getenv("INV_SYNC_MIN", "10") or 0))
+_auto = {"error": "", "error_fecha": None, "tarea": None}
 NIVEL = {"admin": 3, "gerente": 3, "auditor": 2, "operador": 1}
 
 
@@ -88,9 +91,11 @@ def pos(v):
 
 async def estado_sync(db):
     s = (await db.execute(select(InvSync).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
+    extra = {"sincronizando": _lock_sync.locked(), "auto_min": INTERVALO_MIN, "error": _auto["error"]}
     if not s:
-        return None
-    return {"fecha": iso(s.fecha), "usuario": txt(s.usuario), "quants": s.quants or 0, "ubicaciones": s.ubicaciones or 0, "sin_mapa": s.sin_mapa or 0, "detalle": txt(s.detalle)}
+        return {"fecha": None, **extra}
+    return {"fecha": iso(s.fecha), "usuario": txt(s.usuario), "quants": s.quants or 0, "ubicaciones": s.ubicaciones or 0,
+            "sin_mapa": s.sin_mapa or 0, "detalle": txt(s.detalle), **extra}
 
 
 @router.get("/yo")
@@ -128,6 +133,7 @@ async def valida_contador(db, email):
 # ───────────────────────── ALMACEN: mapa, listado, buscador ─────────────────────────
 @router.get("/mapa")
 async def api_mapa(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    await asegurar_fresco(db)
     ex = await exist_por_codigo(db)
     items = []
     for r in (await db.execute(select(InvUbicacion))).scalars():
@@ -223,10 +229,11 @@ async def api_buscar_producto(q: str = "", db: AsyncSession = Depends(get_db), u
 
 @router.get("/sync")
 async def api_estado_sync(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    await asegurar_fresco(db)
     return await estado_sync(db)
 
 
-async def sincronizar(db, usuario):
+async def sincronizar(db, usuario, registrar=True):
     async with _lock_sync:
         quants = await O.existencias_odoo()
         mapa = {txt(c) for (c,) in (await db.execute(select(InvUbicacion.codigo))).all()}
@@ -242,9 +249,44 @@ async def sincronizar(db, usuario):
         db.add_all([InvExistencia(**f) for f in filas])
         db.add(InvSync(fecha=ahora(), usuario=usuario, quants=len(quants), ubicaciones=len({f["codigo"] for f in filas}),
                        sin_mapa=len(sin_mapa), detalle=", ".join(sorted(sin_mapa)[:20])))
-        await log(db, usuario, "SYNC_ODOO", f"{len(quants)} quants")
+        if registrar:
+            await log(db, usuario, "SYNC_ODOO", f"{len(quants)} quants")
         await db.commit()
+        _auto["error"] = ""
     return await estado_sync(db)
+
+
+async def sincronizar_auto():
+    """Sincroniza con su propia sesion. Nunca lanza: si Odoo falla se queda con los datos anteriores y deja el error visible."""
+    if _lock_sync.locked():
+        return
+    try:
+        async with AsyncSessionLocal() as db:
+            await sincronizar(db, "auto", registrar=False)
+    except Exception as e:
+        _auto["error"] = f"Odoo no respondio: {str(e)[:120]}"
+        _auto["error_fecha"] = ahora()
+        print(f"[inventario] sync automatica fallo: {type(e).__name__}: {e}")
+
+
+async def asegurar_fresco(db):
+    """Al entrar al modulo: si las existencias pasaron el intervalo, lanza una sync en segundo plano (no hace esperar al usuario)."""
+    if not INTERVALO_MIN or not O.configurado() or _lock_sync.locked():
+        return
+    ef = _auto["error_fecha"]
+    if ef and (ahora() - ef).total_seconds() < 120:   # tras un fallo no insiste en cada visita
+        return
+    s = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
+    if s is None or (ahora() - s).total_seconds() > INTERVALO_MIN * 60:
+        _auto["tarea"] = asyncio.create_task(sincronizar_auto())
+
+
+async def bucle_sync():
+    """Corte periodico en segundo plano (lo arranca main.lifespan)."""
+    await asyncio.sleep(20)
+    while True:
+        await sincronizar_auto()
+        await asyncio.sleep(INTERVALO_MIN * 60)
 
 
 @router.post("/sincronizar")
