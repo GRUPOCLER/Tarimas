@@ -10,6 +10,7 @@ from datetime import datetime
 from database import get_db
 from models.models import CatalogoItem, CatalogoHistorial, CatalogoAdicional, CatalogoOdoo
 from services.auth import verificar_token
+from services.comunes import iso as _iso
 
 router = APIRouter()
 
@@ -194,18 +195,24 @@ async def _upsert_catalogo(db: AsyncSession, filas: list, usuario: str = "sistem
     insertados, actualizados, omitidos, protegidos = 0, 0, 0, 0
     cambios = 0
     snaps = await _snapshots_odoo(db)
+    # una sola consulta por bloque en vez de una por SKU (la hoja trae miles)
+    skus = sorted({str(f.get("sku") or "").strip().upper() for f in filas} - {""})
+    items_por_sku = {}
+    for k in range(0, len(skus), 2000):
+        for it in (await db.execute(select(CatalogoItem).where(CatalogoItem.sku.in_(skus[k:k + 2000])))).scalars():
+            items_por_sku[it.sku] = it
     for fila in filas:
         sku = str(fila.get("sku") or "").strip().upper()
         if not sku:
             omitidos += 1
             continue
 
-        existente = await db.execute(select(CatalogoItem).where(CatalogoItem.sku == sku))
-        item = existente.scalar_one_or_none()
+        item = items_por_sku.get(sku)
         es_nuevo = item is None
         if es_nuevo:
             item = CatalogoItem(sku=sku, origen="hoja", linea=fila.get("linea") or None)
             db.add(item)
+            items_por_sku[sku] = item
 
         # lo que dice la hoja (descripcion y SAT solo vienen de la hoja)
         desc = str(fila.get("descripcion") or (item.descripcion or ""))
@@ -409,8 +416,6 @@ def _exigir_edicion(user):
         raise HTTPException(403, "Solo un gerente o administrador puede editar el catálogo.")
 
 
-def _iso(dt):
-    return (dt.isoformat() + "Z") if dt else None
 
 
 def _ser_item(i: CatalogoItem) -> dict:

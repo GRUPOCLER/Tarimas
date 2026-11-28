@@ -9,6 +9,7 @@ import time
 from database import get_db
 from models.models import SolicitudReimpresion, LogAcceso
 from services.auth import verificar_token
+from services.comunes import require_roles as _require_roles
 
 router = APIRouter()
 
@@ -16,11 +17,7 @@ from services.permisos import acceso_modulo
 get_current_user = acceso_modulo("embarques")
 
 def require_roles(*roles):
-    async def dep(user: dict = Depends(get_current_user)):
-        if user.get("rol") not in roles:
-            raise HTTPException(status_code=403, detail="No tienes permisos para esta accion")
-        return user
-    return dep
+    return _require_roles(get_current_user, *roles, msg='No tienes permisos para esta accion')
 
 class ResolucionIn(BaseModel):
     comentario: Optional[str] = None

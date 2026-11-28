@@ -26,6 +26,7 @@ from models.models import (OVEnlace, OVAdjunto, OVConfig, Usuario, UsuarioModulo
                            CatalogoRefacciones, CatalogoItem)
 from parsers.sap_ov_refacciones import (parsear_ov, parsear_entrega, parsear_factura, norm_codigo)
 from services.permisos import acceso_modulo
+from services.comunes import iso as _iso, exigir_roles
 get_current_user = acceso_modulo("refacciones")
 
 router = APIRouter()
@@ -47,13 +48,9 @@ ROLES_FACTURA = ("admin", "gerente", "facturacion")
 ROLES_JEFE = ("admin", "gerente")
 
 
-def _iso(dt):
-    return (dt.isoformat() + "Z") if dt else None
 
 
-def _exigir(user, *roles):
-    if user.get("rol") not in roles:
-        raise HTTPException(403, "Tu usuario no tiene permiso para esta acción.")
+_exigir = exigir_roles
 
 
 # ───────────────────────── responsables por etapa ─────────────────────────
@@ -176,7 +173,24 @@ async def _lineas(db, ov_id):
     return list(r.scalars())
 
 
+# Maquina de estados: unico mapa de transiciones validas. Cualquier salto fuera de aqui se rechaza con un mensaje claro
+# (evita OV "brincadas" o en estados imposibles por doble clic, dos usuarios a la vez o una pantalla desactualizada).
+TRANSICIONES = {
+    "recibida":       ("en_surtido", "surtida", "cancelada"),
+    "en_surtido":     ("surtida", "cancelada"),
+    "surtida":        ("en_preparacion", "cancelada"),
+    "en_preparacion": ("preparada", "cancelada"),
+    "preparada":      ("en_preparacion", "entregada_sap", "cancelada"),
+    "entregada_sap":  ("facturada", "cancelada"),
+    "facturada":      (),
+    "cancelada":      (),
+}
+
+
 async def _cambiar(db, ov: OrdenVenta, nuevo: str, user: dict, nota: str = None):
+    if nuevo not in TRANSICIONES.get(ov.estatus, ()):
+        nom = {e["id"]: e["nombre"] for e in ESTATUS}
+        raise HTTPException(409, f"La OV está en «{nom.get(ov.estatus, ov.estatus)}» y no puede pasar a «{nom.get(nuevo, nuevo)}». Actualiza la pantalla.")
     ahora = datetime.utcnow()
     ov.estatus = nuevo
     ov.estatus_desde = ahora
@@ -346,10 +360,16 @@ async def listar(ver: str = "activas", q: str = "", db: AsyncSession = Depends(g
     conteo = {e["id"]: 0 for e in ESTATUS}
     for est, n in (await db.execute(select(OrdenVenta.estatus, func.count()).group_by(OrdenVenta.estatus))).all():
         conteo[est] = n
+    en_rev = set()
+    if ids:
+        en_rev = set((await db.execute(select(OVAdjunto.ov_id).where(OVAdjunto.ov_id.in_(ids), OVAdjunto.tipo == "entrega_revision"))).scalars())
+    lista = [_ov_ser(o, por.get(o.id, []), ahora, ncaj.get(o.id, 0)) for o in ovs]
+    for x in lista:
+        x["entrega_en_revision"] = x["id"] in en_rev
     return {
         "estatus": ESTATUS,
         "conteo": conteo,
-        "ovs": [_ov_ser(o, por.get(o.id, []), ahora, ncaj.get(o.id, 0)) for o in ovs],
+        "ovs": lista,
         "nombres": await _nombres(db),
     }
 
@@ -401,12 +421,47 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     d["eventos"] = etapas
     d["categorias"] = _categorias(ls)
     d["nombres"] = await _nombres(db)
+    tiene_pdf = (await db.execute(select(func.count()).select_from(OVAdjunto).where(OVAdjunto.ov_id == ov.id, OVAdjunto.tipo == "entrega_pdf"))).scalar() > 0
+    sin_pdf = (await db.execute(select(func.count()).select_from(OVEvento).where(OVEvento.ov_id == ov.id, OVEvento.nota.like("%(SIN PDF%")))).scalar() > 0
+    _sol, meta_sol = await _solicitud(db, ov.id)
+    d["entrega_pdf"], d["entrega_sin_pdf"], d["entrega_solicitud"] = tiene_pdf, sin_pdf, meta_sol
+    d["siguiente"] = _siguiente(ov, ls, cajas_ser, tiene_pdf, sin_pdf, meta_sol)
     d["exigir_asignacion"] = await _exigir_asignacion(db)
     if user is not None:
         if _es_jefe(user):
             d["operadores"] = await _operadores(db)
         d["operar"] = {"surtido": await _puede_operar(db, ov, "surtido", user), "prep": await _puede_operar(db, ov, "prep", user)}
     return d
+
+
+def _siguiente(ov, ls, cajas, tiene_pdf, sin_pdf, solicitud) -> dict:
+    """Checklist de lo que falta para avanzar de etapa y quien lo hace. La pantalla lo muestra siempre, para que nadie
+    se quede sin saber por que la OV no avanza."""
+    pasos, quien, titulo = [], "", ""
+    st = ov.estatus
+    if st in ("recibida", "en_surtido"):
+        falta = sum(max((l.cantidad or 0) - (l.surtida or 0), 0) for l in ls)
+        titulo, quien = "Para pasar a Surtida", "Operador de surtido"
+        pasos = [{"ok": falta == 0, "texto": "Todas las piezas surtidas" if falta == 0 else f"Faltan {falta:g} piezas por surtir (o un gerente termina con motivo)"}]
+    elif st == "surtida":
+        titulo, quien = "Para pasar a En preparación", "Operador de preparación"
+        pasos = [{"ok": False, "texto": "Abrir la primera caja"}]
+    elif st == "en_preparacion":
+        falta = sum(max((l.surtida or 0) - (l.empacada or 0), 0) for l in ls)
+        abierta = next((c for c in cajas if c["estatus"] == "abierta"), None)
+        titulo, quien = "Para pasar a Entrega en sistema pendiente", "Operador de preparación"
+        pasos = [{"ok": falta == 0, "texto": "Todo lo surtido está en cajas" if falta == 0 else f"Faltan {falta:g} piezas por meter en cajas (o un gerente termina con motivo)"},
+                 {"ok": not abierta, "texto": "Sin cajas abiertas" if not abierta else f"Cerrar la caja {abierta['numero']}"}]
+    elif st == "preparada":
+        titulo, quien = "Para pasar a Entrega generada", "Encargado de SAP (o gerente)"
+        pasos = [{"ok": False, "texto": "Adjuntar el PDF de la entrega generada en SAP; se valida contra lo preparado"}]
+        if solicitud:
+            pasos.append({"ok": False, "texto": f"Solicitud de {solicitud['por']} en revisión del gerente (entrega {solicitud['folio'] or 'sin folio'})"})
+    elif st == "entregada_sap":
+        titulo, quien = "Para pasar a Facturada", "Facturación (o gerente)"
+        pasos = [{"ok": tiene_pdf or sin_pdf, "texto": f"PDF de la entrega {ov.entrega_folio} adjunto" if (tiene_pdf or sin_pdf) else f"Falta el PDF de la entrega {ov.entrega_folio}: lo adjunta el encargado de SAP aquí mismo"},
+                 {"ok": False, "texto": "Registrar la factura (PDF o XML)"}]
+    return {"titulo": titulo, "quien": quien, "pasos": pasos, "listo": bool(pasos) and all(p["ok"] for p in pasos[:-1] or pasos)}
 
 
 def _categorias(ls):
@@ -841,7 +896,7 @@ def _conciliar(ls, en: dict) -> dict:
         emp = sum(x.empacada or 0 for x in ls if x.codigo_norm == l.codigo_norm)
         ped = sum(x.cantidad or 0 for x in ls if x.codigo_norm == l.codigo_norm)
         ent = por.get(l.codigo_norm, {}).get("cantidad", 0)
-        if ent == emp:
+        if abs(ent - emp) < 0.001:
             if emp:
                 ok += 1
             continue
@@ -853,12 +908,76 @@ def _conciliar(ls, en: dict) -> dict:
             "lineas_entrega": len(en["partidas"]), "limpia": not (dif or extra or any(x["empacada"] for x in sin_ent))}
 
 
-@router.post("/{ov_id}/entrega/validar")
-async def entrega_validar(ov_id: str, archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def _solicitud(db, ov_id):
+    """Solicitud de autorizacion pendiente: (adjunto, {por, nota, folio}) o (None, None)."""
+    a = (await db.execute(select(OVAdjunto).where(OVAdjunto.ov_id == ov_id, OVAdjunto.tipo == "entrega_revision"))).scalars().first()
+    if not a:
+        return None, None
+    c = await db.get(OVConfig, "sol:" + ov_id)
+    try:
+        meta = json.loads(c.valor) if c and c.valor else {}
+    except Exception:
+        meta = {}
+    return a, {"por": a.subido_por, "en": _iso(a.subido_en), "nota": meta.get("nota", ""), "folio": meta.get("folio", ""), "nombre": a.nombre}
+
+
+async def _borrar_solicitud(db, ov_id):
+    await db.execute(delete(OVAdjunto).where(OVAdjunto.ov_id == ov_id, OVAdjunto.tipo == "entrega_revision"))
+    await db.execute(delete(OVConfig).where(OVConfig.clave == "sol:" + ov_id))
+
+
+@router.post("/{ov_id}/entrega/solicitar")
+async def entrega_solicitar(ov_id: str, nota: str = Form(""), archivo: UploadFile = File(...),
+                            db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """El encargado de SAP envia a revision del gerente una entrega que no cuadra (o que no se pudo leer). La OV sigue en
+    'Entrega en sistema pendiente'; el gerente la revisa y autoriza con motivo desde su panel."""
     _exigir(user, *ROLES_CARGA)
     ov = await _get_ov(db, ov_id)
+    if ov.estatus != "preparada":
+        raise HTTPException(409, "La solicitud solo aplica cuando la OV está en «Entrega en sistema pendiente».")
+    datos = await archivo.read()
+    if not datos.lstrip()[:5].startswith(b"%PDF"):
+        raise HTTPException(400, "El archivo no es un PDF.")
+    if len(datos) > MAX_ADJUNTO:
+        raise HTTPException(413, "El archivo pesa más de 9 MB.")
     try:
-        en = parsear_entrega(await archivo.read())
+        folio = parsear_entrega(datos)["folio"]
+    except Exception:
+        folio = ""
+    nota = (nota or "").strip()
+    await _borrar_solicitud(db, ov_id)
+    nombre = re.sub(r'[\\/:*?"<>|]+', "_", archivo.filename or "entrega.pdf")[:120]
+    db.add(OVAdjunto(ov_id=ov_id, tipo="entrega_revision", nombre=nombre, mime="application/pdf", tam=len(datos), subido_por=user["sub"], contenido=datos))
+    db.add(OVConfig(clave="sol:" + ov_id, valor=json.dumps({"nota": nota[:110], "folio": folio}, ensure_ascii=False)))
+    await db.commit()
+    return {"ok": True}
+
+
+@router.delete("/{ov_id}/entrega/solicitud")
+async def entrega_solicitud_retirar(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    _exigir(user, *ROLES_CARGA)
+    await _get_ov(db, ov_id)
+    await _borrar_solicitud(db, ov_id)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/{ov_id}/entrega/validar")
+async def entrega_validar(ov_id: str, archivo: Optional[UploadFile] = File(None), desde_solicitud: bool = Form(False),
+                          db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    _exigir(user, *ROLES_CARGA)
+    ov = await _get_ov(db, ov_id)
+    if archivo is not None and archivo.filename:
+        crudo = await archivo.read()
+    elif desde_solicitud:
+        sol, _m = await _solicitud(db, ov_id)
+        if not sol:
+            raise HTTPException(404, "Ya no hay una solicitud pendiente para esta OV.")
+        crudo = sol.contenido
+    else:
+        raise HTTPException(400, "Adjunta el PDF de la entrega.")
+    try:
+        en = parsear_entrega(crudo)
     except Exception as e:
         raise HTTPException(400, f"No se pudo leer el PDF de la entrega: {e}")
     if not en["folio"] or not en["partidas"]:
@@ -880,7 +999,7 @@ async def entrega_validar(ov_id: str, archivo: UploadFile = File(...), db: Async
 
 @router.post("/{ov_id}/entrega")
 async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferencias: bool = Form(False), motivo: str = Form(""),
-                            archivo: Optional[UploadFile] = File(None),
+                            usar_solicitud: bool = Form(False), archivo: Optional[UploadFile] = File(None),
                             db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     """La entrega solo se da por generada con el PDF de SAP, y solo si corresponde a lo preparado (mismas partidas y cantidades,
     mismo cliente, folio no usado). Una diferencia o un registro sin PDF solo los autoriza un gerente/admin, con motivo."""
@@ -891,9 +1010,15 @@ async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferen
     es_jefe = user.get("rol") in ROLES_JEFE
     motivo = (motivo or "").strip()
     ls = await _lineas(db, ov_id)
-    en, datos = None, None
-    if archivo is not None and archivo.filename:
-        datos = await archivo.read()
+    en, datos, nombre_arch = None, None, "entrega.pdf"
+    if (archivo is None or not archivo.filename) and usar_solicitud:
+        sol, _m = await _solicitud(db, ov_id)
+        if not sol:
+            raise HTTPException(404, "Ya no hay una solicitud pendiente para esta OV.")
+        datos, nombre_arch = sol.contenido, sol.nombre or nombre_arch
+    elif archivo is not None and archivo.filename:
+        datos, nombre_arch = await archivo.read(), archivo.filename
+    if datos is not None:
         if not datos.lstrip()[:5].startswith(b"%PDF"):
             raise HTTPException(400, "El archivo no es un PDF.")
         if len(datos) > MAX_ADJUNTO:
@@ -943,10 +1068,11 @@ async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferen
         ov.entrega_fecha = en["fecha"]
         # El PDF validado queda guardado junto con la OV en la misma operacion (no depende de otra llamada).
         await db.execute(delete(OVAdjunto).where(OVAdjunto.ov_id == ov_id, OVAdjunto.tipo == "entrega_pdf"))
-        nombre = re.sub(r'[\\/:*?"<>|]+', "_", archivo.filename or "entrega.pdf")[:120]
+        nombre = re.sub(r'[\\/:*?"<>|]+', "_", nombre_arch)[:120]
         db.add(OVAdjunto(ov_id=ov_id, tipo="entrega_pdf", nombre=nombre, mime="application/pdf", tam=len(datos), subido_por=user["sub"], contenido=datos))
     else:
         nota += f" (SIN PDF, autorizada por {user['sub']}: {motivo[:150]})"
+    await _borrar_solicitud(db, ov_id)
     ov.entrega_folio = folio
     ov.entrega_en = datetime.utcnow()
     ov.entrega_por = user["sub"]
@@ -1236,8 +1362,21 @@ ADJUNTOS = {
     "entrega_pdf": ("Entrega SAP (PDF)", ROLES_CARGA),
     "factura_pdf": ("Factura (PDF)", ROLES_FACTURA),
     "factura_xml": ("Factura (XML)", ROLES_FACTURA),
+    "entrega_revision": ("Entrega SAP en revision", ROLES_CARGA),
 }
 MAX_ADJUNTO = 9 * 1024 * 1024
+
+
+def _pdf_contiene(datos: bytes, texto: str) -> bool:
+    """Respaldo cuando el lector de entregas no reconoce el formato: el PDF es valido si el folio aparece en su texto."""
+    if not texto:
+        return False
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(datos)) as pdf:
+            return any(texto in (pg.extract_text() or "") for pg in pdf.pages[:3])
+    except Exception:
+        return False
 
 
 def _adj_ser(a: OVAdjunto) -> dict:
@@ -1257,7 +1396,7 @@ async def adj_subir(ov_id: str, tipo: str = Form(...), archivo: UploadFile = Fil
                     db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     """Un archivo nuevo del mismo tipo reemplaza al anterior."""
     cfg = ADJUNTOS.get(tipo)
-    if not cfg:
+    if not cfg or tipo == "entrega_revision":
         raise HTTPException(400, "Tipo de archivo inválido.")
     _exigir(user, *cfg[1])
     ov = await _get_ov(db, ov_id)
@@ -1273,11 +1412,11 @@ async def adj_subir(ov_id: str, tipo: str = Form(...), archivo: UploadFile = Fil
         if ya and user.get("rol") not in ROLES_JEFE:
             raise HTTPException(403, "Solo un gerente puede reemplazar el PDF de una entrega ya registrada.")
         try:
-            en_ = parsear_entrega(datos)
-        except Exception as e:
-            raise HTTPException(400, f"No se pudo leer el PDF de la entrega: {e}")
-        if en_["folio"] != (ov.entrega_folio or ""):
-            raise HTTPException(409, f"El PDF es de la entrega {en_['folio'] or '(sin folio)'} y la registrada en esta OV es {ov.entrega_folio}.")
+            folio_pdf = parsear_entrega(datos)["folio"]
+        except Exception:
+            folio_pdf = ""
+        if folio_pdf != (ov.entrega_folio or "") and not _pdf_contiene(datos, ov.entrega_folio):
+            raise HTTPException(409, f"El PDF es de la entrega {folio_pdf or '(sin folio)'} y la registrada en esta OV es {ov.entrega_folio}.")
     if not datos:
         raise HTTPException(400, "El archivo está vacío.")
     if len(datos) > MAX_ADJUNTO:
