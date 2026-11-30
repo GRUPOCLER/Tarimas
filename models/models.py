@@ -670,5 +670,30 @@ class ProdClase(Base):
     sku            = Column(String(40), primary_key=True)
     clase          = Column(String(10), nullable=False)
     rotacion       = Column(Float)
+    piezas_tarima  = Column(Integer)        # maximo de piezas por tarima (si se captura; si no, se calcula con pesos y medidas)
     actualizado_por = Column(String(50))
     actualizado_en = Column(DateTime)
+
+
+class AcomodoRegistro(Base):
+    """Una tarima acomodada: que recibo, que ubicacion se sugirio, cual se uso y en que estado va el traspaso en Odoo.
+    Es registro propio de la plataforma; Odoo no se modifica (el supervisor hace el traspaso)."""
+    __tablename__ = "acomodo_registro"
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    picking       = Column(String(60), index=True)       # recibo de Odoo, ej. WH/IN/00412
+    recibido_en   = Column(DateTime)                      # fecha del recibo en Odoo
+    sku           = Column(String(40), index=True)
+    descripcion   = Column(String(200))
+    clase         = Column(String(10))
+    tarima_no     = Column(Integer)
+    tarimas_total = Column(Integer)
+    piezas        = Column(Integer)
+    peso_kg       = Column(Float)
+    sugerida      = Column(String(60))
+    real          = Column(String(60))
+    motivo        = Column(String(200))                   # obligatorio si real != sugerida
+    estado        = Column(String(20), default="pendiente")   # pendiente (falta traspaso) | completado | cancelado
+    aviso         = Column(Boolean, default=False)        # el operador aviso al supervisor
+    usuario       = Column(String(60))
+    creado_en     = Column(DateTime)
+    completado_en = Column(DateTime)

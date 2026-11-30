@@ -263,3 +263,58 @@ async def costos_odoo(claves):
             if k and not (encontrados.get(k, 0) > 0):
                 encontrados[k] = p.get("standard_price") or 0
     return encontrados
+
+
+def _sin_acentos(t):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", str(t or "")) if unicodedata.category(c) != "Mn").upper()
+
+
+async def recibos_recientes(dias=14):
+    """Recibos (entradas) hechos en los ultimos `dias`. SOLO LECTURA.
+    ACOMODO_GENERICA = texto del nombre de la ubicacion generica/recibo (ej. 'GENERICA'); si esta vacio no se filtra el destino.
+    [{picking, fecha, recibido_por, lineas:[{clave, nombre, cantidad}]}]"""
+    from datetime import timedelta
+    desde = fecha_odoo(datetime.utcnow() - timedelta(days=dias))
+    pks = await rpc("stock.picking", "search_read", [[["picking_type_id.code", "=", "incoming"], ["state", "=", "done"], ["date_done", ">=", desde]]],
+                    {"fields": ["name", "date_done", "create_uid"], "order": "date_done desc", "limit": 300})
+    if not pks:
+        return []
+    por_id = {p["id"]: p for p in pks}
+    campos = ["picking_id", "product_id", "location_dest_id", "quantity"]
+    try:
+        movs = await rpc("stock.move.line", "search_read", [[["picking_id", "in", list(por_id)]]], {"fields": campos})
+    except Exception:
+        movs = await rpc("stock.move.line", "search_read", [[["picking_id", "in", list(por_id)]]], {"fields": ["picking_id", "product_id", "location_dest_id", "qty_done"]})
+        for m in movs:
+            m["quantity"] = m.pop("qty_done", 0)
+    gen = _sin_acentos(os.getenv("ACOMODO_GENERICA", ""))
+    etiqueta = etiqueta_filtro()
+    permitidos = None
+    if etiqueta:
+        ids = sorted({m["product_id"][0] for m in movs if m.get("product_id")})
+        permitidos = set()
+        for t in _trozos(ids, 500):
+            for p in await rpc("product.product", "search_read", [[["id", "in", t], ["product_tag_ids.name", "=", etiqueta]]], {"fields": ["id"]}):
+                permitidos.add(p["id"])
+    out = {}
+    for m in movs:
+        if not m.get("product_id") or not m.get("picking_id"):
+            continue
+        if permitidos is not None and m["product_id"][0] not in permitidos:
+            continue
+        if gen and gen not in _sin_acentos((m.get("location_dest_id") or [0, ""])[1]):
+            continue
+        clave, nombre = clave_nombre(m["product_id"][1])
+        p = por_id.get(m["picking_id"][0])
+        if not p:
+            continue
+        r = out.setdefault(p["id"], {"picking": p["name"], "fecha": parse_odoo(p.get("date_done")), "recibido_por": (p.get("create_uid") or [0, ""])[1], "lineas": {}})
+        k = norm_sku(clave) or clave
+        l = r["lineas"].setdefault(k, {"clave": clave, "nombre": nombre, "cantidad": 0})
+        l["cantidad"] += m.get("quantity") or 0
+    res = []
+    for r in out.values():
+        r["lineas"] = list(r["lineas"].values())
+        res.append(r)
+    return sorted(res, key=lambda r: r["fecha"] or datetime.min, reverse=True)

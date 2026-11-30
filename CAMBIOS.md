@@ -9,3 +9,9 @@
 
 ## Cargas masivas (frontend /cargas)
 - Pantalla para gerentes/admin: plantilla CSV descargable (medidas de racks prellenada con el plano, clases ORO/PLATA/BRONCE, ubicacion por SKU) y carga que actualiza los datos. No escribe en Odoo.
+
+## Recepcion y acomodo: operacion (recibos, tarimas, confirmacion, tablero)
+- /api/recepcion: recibos de Odoo (SOLO LECTURA) por acomodar, armado de tarimas (piezas_tarima capturado o calculado con pesos y medidas), registro del acomodo con escaneo y motivo de desvio, aviso al supervisor, cierre automatico cuando Odoo muestra la existencia en la ubicacion, tablero del supervisor.
+- Variable de entorno ACOMODO_GENERICA: texto del nombre de la ubicacion generica en Odoo (ej. GENERICA). Sin ella se listan todos los recibos recientes.
+- Tabla nueva acomodo_registro; columna prod_clase.piezas_tarima (CSV de clases acepta piezas_tarima).
+- Pendiente de validar contra el Odoo real: lectura de stock.picking / stock.move.line.

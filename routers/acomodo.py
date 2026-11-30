@@ -146,7 +146,7 @@ def _norm_clase(v):
 
 @router.post("/clases/importar")
 async def importar_clases(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    """CSV: sku, clase (ORO|PLATA|BRONCE) y opcional rotacion. Reemplaza la clase de los SKU que vengan."""
+    """CSV: sku, clase (ORO|PLATA|BRONCE) y opcionales rotacion y piezas_tarima (maximo por tarima). Reemplaza la clase de los SKU que vengan."""
     exige_gestor(u)
     filas = _leer_csv(await archivo.read())
     if not filas or "sku" not in filas[0] or "clase" not in filas[0]:
@@ -163,6 +163,9 @@ async def importar_clases(archivo: UploadFile = File(...), db: AsyncSession = De
         if sku not in previos:
             db.add(r); previos[sku] = r
         r.clase, r.rotacion = c, _num_o_none(f.get("rotacion"))
+        pt = _num_o_none(f.get("piezas_tarima"))
+        if pt is not None and 0 < pt <= 500:
+            r.piezas_tarima = int(pt)
         r.actualizado_por, r.actualizado_en = u["email"], ahora()
         ok += 1
     await log(db, u["email"], "CLASES_IMPORTA", f"{ok} ok, {len(rechazadas)} rechazadas")
