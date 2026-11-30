@@ -15,3 +15,8 @@
 - Variable de entorno ACOMODO_GENERICA: texto del nombre de la ubicacion generica en Odoo (ej. GENERICA). Sin ella se listan todos los recibos recientes.
 - Tabla nueva acomodo_registro; columna prod_clase.piezas_tarima (CSV de clases acepta piezas_tarima).
 - Pendiente de validar contra el Odoo real: lectura de stock.picking / stock.move.line.
+
+## Recepcion y acomodo: alcance por almacen y semaforo
+- Reutiliza usuarios_almacenes (Administracion): quien tenga almacenes asignados solo ve recibos, racks, sugerencias y tablero de esos almacenes; sin asignacion o admin ve todo. Ubicaciones sin almacen conocido se ocultan a usuarios restringidos.
+- inv_ubicaciones.almacen_id/almacen se completan solos leyendo Odoo (stock.location.warehouse_id), maximo cada 10 min.
+- Semaforo verde/amarillo/rojo (con texto) en recibos, KPIs, zonas y estado de traspaso.

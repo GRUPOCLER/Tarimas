@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import InvUbicacion, InvExistencia, ProdClase, CatalogoItem, AcomodoRegistro
 from routers.inventario import inv_user, exige_gestor, log
-from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, ALTO_BASE_TARIMA_CM, TARIMAS_POR_DEFECTO, _rack_num
+from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, ALTO_BASE_TARIMA_CM, TARIMAS_POR_DEFECTO, _rack_num
 from services import inv_odoo
 from services.inv_core import txt, num, ahora, iso
 
@@ -90,6 +90,15 @@ async def _recibos(forzar=False):
     return _cache["datos"], _cache["error"]
 
 
+async def _recibos_u(db, u, forzar=False):
+    """Recibos que este usuario puede ver (por sus almacenes asignados)."""
+    recibos, error = await _recibos(forzar)
+    esc = await alcance(db, u)
+    if esc is not None:
+        recibos = [r for r in recibos if r.get("almacen_id") in esc]
+    return recibos, error
+
+
 def _ser_reg(r):
     return {"id": r.id, "picking": r.picking, "sku": r.sku, "descripcion": r.descripcion, "clase": r.clase, "tarima_no": r.tarima_no, "tarimas_total": r.tarimas_total,
             "piezas": r.piezas, "peso_kg": r.peso_kg, "sugerida": r.sugerida, "real": r.real, "motivo": r.motivo, "estado": r.estado, "aviso": bool(r.aviso),
@@ -108,7 +117,7 @@ async def _contexto(db):
 
 @router.get("/recibos")
 async def lista_recibos(refrescar: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    recibos, error = await _recibos(refrescar)
+    recibos, error = await _recibos_u(db, u, refrescar)
     cat, clases, hechas = await _contexto(db)
     inicio_hoy = ahora().replace(hour=0, minute=0, second=0, microsecond=0)
     hoy = (await db.execute(select(func.count()).select_from(AcomodoRegistro).where(AcomodoRegistro.creado_en >= inicio_hoy, AcomodoRegistro.estado != "cancelado"))).scalar() or 0
@@ -129,7 +138,7 @@ async def lista_recibos(refrescar: bool = False, db: AsyncSession = Depends(get_
 
 @router.get("/recibo")
 async def detalle_recibo(picking: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    recibos, _ = await _recibos()
+    recibos, _ = await _recibos_u(db, u)
     r = next((x for x in recibos if x["picking"] == picking), None)
     if not r:
         raise HTTPException(404, "No encuentro ese recibo (puede que ya tenga mas de 14 dias o no tenga equipos en genérica)")
@@ -170,10 +179,14 @@ async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(
         o = sug["opciones"][0]
         alt = {x["codigo"] for x in sug["opciones"][1:]}
         cfg = await cargar_cfg(db)
+        visibles = {x.codigo: x for x in await ubs_visibles(db, u)}
+        visibles = set(visibles.values())
         usadas = defaultdict(int)
         for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
             usadas[txt(e.codigo)] += 1
         for x in (await db.execute(select(InvUbicacion).where(InvUbicacion.bodega == o["bodega"], InvUbicacion.rack == o["rack"], InvUbicacion.lado == o["lado"]))).scalars():
+            if x not in visibles:
+                continue
             v = resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))
             cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
             c = txt(x.codigo)
@@ -190,9 +203,9 @@ async def registrar(body: dict, db: AsyncSession = Depends(get_db), u: dict = De
     if not (picking and sku and esc):
         raise HTTPException(422, "Faltan recibo, equipo o la ubicacion escaneada")
     t = await tarima(picking, sku, n, db, u)
-    ub = next((x for x in (await db.execute(select(InvUbicacion))).scalars() if _n(x.codigo) == esc), None)
+    ub = next((x for x in await ubs_visibles(db, u) if _n(x.codigo) == esc), None)
     if not ub:
-        raise HTTPException(404, "No reconozco esa ubicacion. Escanea la etiqueta del piso o pidele ayuda al supervisor")
+        raise HTTPException(404, "No reconozco esa ubicacion en tus almacenes. Escanea la etiqueta del piso o pidele ayuda al supervisor")
     sugerida = t["sugerencia"]["opciones"][0]["codigo"] if t["sugerencia"]["opciones"] else ""
     motivo = txt(body.get("motivo"))
     if txt(ub.codigo) != sugerida and len(motivo) < 3:
@@ -200,7 +213,7 @@ async def registrar(body: dict, db: AsyncSession = Depends(get_db), u: dict = De
     if (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.picking == picking, func.upper(AcomodoRegistro.sku) == txt(t["equipo"]).upper(),
                                                        AcomodoRegistro.tarima_no == n, AcomodoRegistro.estado != "cancelado"))).first():
         raise HTTPException(409, "Esa tarima ya esta registrada")
-    recibos, _ = await _recibos()
+    recibos, _ = await _recibos_u(db, u)
     rec = next((x for x in recibos if x["picking"] == picking), None)
     r = AcomodoRegistro(picking=picking, recibido_en=rec["fecha"] if rec else None, sku=txt(t["equipo"]), descripcion=txt(t["nombre"])[:200], clase=t["clase"],
                         tarima_no=n, tarimas_total=t["tarima"]["total"], piezas=t["tarima"]["piezas"], peso_kg=t["tarima"]["peso_kg"],
@@ -241,7 +254,11 @@ async def cancelar(rid: int, body: dict, db: AsyncSession = Depends(get_db), u: 
 async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
     await _conciliar(db)
-    recibos, error = await _recibos()
+    recibos, error = await _recibos_u(db, u)
+    vis = await ubs_visibles(db, u)
+    todas_ub = (await db.execute(select(InvUbicacion))).scalars().all()
+    cods_vis = {txt(x.codigo) for x in vis}
+    restringido = await alcance(db, u) is not None
     cat, clases, hechas = await _contexto(db)
     pend, viejos = 0, 0
     for r in recibos:
@@ -250,7 +267,7 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
             if r["fecha"] and (ahora() - r["fecha"]).days > DIAS_GENERICA:
                 viejos += 1
     sem = ahora() - timedelta(days=7)
-    reg7 = (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.creado_en >= sem, AcomodoRegistro.estado != "cancelado"))).scalars().all()
+    reg7 = [r for r in (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.creado_en >= sem, AcomodoRegistro.estado != "cancelado"))).scalars() if not restringido or txt(r.real) in cods_vis]
     sigue = round(100 * sum(1 for r in reg7 if r.real == r.sugerida) / len(reg7)) if reg7 else None
     horas = [(r.completado_en - r.recibido_en).total_seconds() / 3600 for r in reg7 if r.estado == "completado" and r.completado_en and r.recibido_en]
     cfg = await cargar_cfg(db)
@@ -258,7 +275,7 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
     for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
         usadas[txt(e.codigo)] += 1
     zonas, plano = defaultdict(lambda: [0, 0]), set()
-    for x in (await db.execute(select(InvUbicacion))).scalars():
+    for x in vis:
         plano.add(txt(x.codigo))
         if not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
             continue
@@ -270,8 +287,8 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
     zl = [{"zona": z, "posiciones": t, "ocupadas": o, "libres": t - o, "pct": round(100 * o / t) if t else 0} for z, (t, o) in sorted(zonas.items())]
     res = await resumen(db, u)
     sin_pt = len([k for k, i in cat.items() if not (clases.get(k) and clases[k].piezas_tarima)])
-    fuera = len({txt(e) for (e,) in (await db.execute(select(InvExistencia.codigo).distinct())).all() if txt(e) and txt(e) not in plano})
-    rec = (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.estado != "cancelado").order_by(AcomodoRegistro.creado_en.desc()).limit(25))).scalars().all()
+    fuera = len({txt(e) for (e,) in (await db.execute(select(InvExistencia.codigo).distinct())).all() if txt(e) and txt(e) not in {txt(x.codigo) for x in todas_ub}})
+    rec = [r for r in (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.estado != "cancelado").order_by(AcomodoRegistro.creado_en.desc()).limit(200))).scalars() if not restringido or txt(r.real) in cods_vis][:25]
     return {"odoo_error": error, "generica_configurada": bool(__import__("os").getenv("ACOMODO_GENERICA")),
             "kpi": {"por_acomodar": pend, "mas_de_3_dias": viejos, "siguieron_sugerencia_pct": sigue, "horas_a_ubicado": round(sum(horas) / len(horas), 1) if horas else None, "acomodos_semana": len(reg7)},
             "zonas": zl,

@@ -473,6 +473,8 @@ class InvUbicacion(Base):
     ancho     = Column(Float, default=0)
     alto      = Column(Float, default=0)
     tipo      = Column(String(20))
+    almacen_id = Column(Integer)             # stock.warehouse de Odoo (se completa solo; sirve para limitar a cada usuario a sus almacenes)
+    almacen    = Column(String(120))
 
 
 class InvExistencia(Base):

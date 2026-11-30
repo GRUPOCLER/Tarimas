@@ -7,7 +7,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import InvUbicacion, InvExistencia, InvNivelRack, ProdClase, CatalogoItem
+from models.models import UsuarioAlmacen, InvUbicacion, InvExistencia, InvNivelRack, ProdClase, CatalogoItem
 from routers.inventario import inv_user, exige_gestor, log
 from services.inv_core import txt, num, ahora, iso
 
@@ -56,12 +56,61 @@ def _ser_nivel(r):
             "carga_max_kg": r.carga_max_kg, "tarimas_max": r.tarimas_max, "por": txt(r.actualizado_por), "fecha": iso(r.actualizado_en)}
 
 
+_alm = {"t": 0}
+
+
+async def alcance(db, u):
+    """Ids de almacen (Odoo) que el usuario puede ver. None = todos (admin, o sin almacenes asignados: misma regla que Embarques)."""
+    if u.get("rol") == "admin":
+        return None
+    ids = {i for (i,) in (await db.execute(select(UsuarioAlmacen.odoo_warehouse_id).where(UsuarioAlmacen.usuario == u["sub"]))).all()}
+    return ids or None
+
+
+async def asegurar_almacenes(db):
+    """Completa el almacen de cada ubicacion leyendo Odoo (solo lectura), como maximo cada 10 min."""
+    import time
+    from services import inv_odoo
+    if time.time() - _alm["t"] < 600 or not inv_odoo.configurado():
+        return
+    sin = [x for x in (await db.execute(select(InvUbicacion))).scalars() if x.almacen_id is None]
+    if not sin:
+        return
+    _alm["t"] = time.time()
+    try:
+        mapa = await inv_odoo.almacen_por_codigo([x.codigo for x in sin])
+    except Exception:
+        return
+    for x in sin:
+        if x.codigo in mapa:
+            x.almacen_id, x.almacen = mapa[x.codigo]
+    await db.commit()
+
+
+async def ubs_visibles(db, u):
+    """Ubicaciones del plano que este usuario puede ver. Con almacenes asignados, lo que no se sabe de que almacen es NO se muestra."""
+    esc = await alcance(db, u)
+    if esc is not None:
+        await asegurar_almacenes(db)
+    todas = (await db.execute(select(InvUbicacion))).scalars().all()
+    return todas if esc is None else [x for x in todas if x.almacen_id in esc]
+
+
+@router.get("/alcance")
+async def ver_alcance(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    esc = await alcance(db, u)
+    if esc is None:
+        return {"restringido": False, "almacenes": []}
+    nombres = [n or c for (n, c) in (await db.execute(select(UsuarioAlmacen.nombre, UsuarioAlmacen.codigo).where(UsuarioAlmacen.usuario == u["sub"]))).all()]
+    return {"restringido": True, "almacenes": nombres}
+
+
 @router.get("/niveles")
 async def listar_niveles(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """Reglas capturadas + los niveles del plano con la medida que les aplica hoy (para ver cuales faltan)."""
     cfg = await cargar_cfg(db)
     vistos = {}
-    for ub in (await db.execute(select(InvUbicacion))).scalars():
+    for ub in await ubs_visibles(db, u):
         if not txt(ub.bodega) or (txt(ub.tipo) and txt(ub.tipo) != "rack"):
             continue
         vistos[(txt(ub.bodega), txt(ub.rack), txt(ub.nivel))] = vistos.get((txt(ub.bodega), txt(ub.rack), txt(ub.nivel)), 0) + 1
@@ -229,7 +278,7 @@ async def sugerir(sku: str, piezas: int = 1, capas: int = 1, maximo: int = 5, db
         ocupadas[txt(e.codigo)] += 1       # una linea de producto = una tarima (supuesto)
         if txt(e.producto).upper() == sku:
             mismo.add(txt(e.codigo))
-    ubs = [x for x in (await db.execute(select(InvUbicacion))).scalars() if txt(x.bodega) and (not txt(x.tipo) or txt(x.tipo) == "rack")]
+    ubs = [x for x in await ubs_visibles(db, u) if txt(x.bodega) and (not txt(x.tipo) or txt(x.tipo) == "rack")]
     for x in ubs:
         if txt(x.codigo) in mismo:
             mismo_rack.add((txt(x.bodega), txt(x.rack)))

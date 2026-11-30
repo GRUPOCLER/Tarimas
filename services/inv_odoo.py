@@ -277,9 +277,16 @@ async def recibos_recientes(dias=14):
     from datetime import timedelta
     desde = fecha_odoo(datetime.utcnow() - timedelta(days=dias))
     pks = await rpc("stock.picking", "search_read", [[["picking_type_id.code", "=", "incoming"], ["state", "=", "done"], ["date_done", ">=", desde]]],
-                    {"fields": ["name", "date_done", "create_uid"], "order": "date_done desc", "limit": 300})
+                    {"fields": ["name", "date_done", "create_uid", "picking_type_id"], "order": "date_done desc", "limit": 300})
     if not pks:
         return []
+    tipos = {}
+    try:
+        for t in await rpc("stock.picking.type", "search_read", [[["id", "in", sorted({p["picking_type_id"][0] for p in pks if p.get("picking_type_id")})]]], {"fields": ["warehouse_id"]}):
+            if t.get("warehouse_id"):
+                tipos[t["id"]] = (t["warehouse_id"][0], t["warehouse_id"][1])
+    except Exception:
+        pass
     por_id = {p["id"]: p for p in pks}
     campos = ["picking_id", "product_id", "location_dest_id", "quantity"]
     try:
@@ -309,7 +316,8 @@ async def recibos_recientes(dias=14):
         p = por_id.get(m["picking_id"][0])
         if not p:
             continue
-        r = out.setdefault(p["id"], {"picking": p["name"], "fecha": parse_odoo(p.get("date_done")), "recibido_por": (p.get("create_uid") or [0, ""])[1], "lineas": {}})
+        r = out.setdefault(p["id"], {"picking": p["name"], "fecha": parse_odoo(p.get("date_done")), "recibido_por": (p.get("create_uid") or [0, ""])[1], "lineas": {},
+                                          "almacen_id": (tipos.get((p.get("picking_type_id") or [0])[0]) or (None, ""))[0], "almacen": (tipos.get((p.get("picking_type_id") or [0])[0]) or (None, ""))[1]})
         k = norm_sku(clave) or clave
         l = r["lineas"].setdefault(k, {"clave": clave, "nombre": nombre, "cantidad": 0})
         l["cantidad"] += m.get("quantity") or 0
@@ -318,3 +326,13 @@ async def recibos_recientes(dias=14):
         r["lineas"] = list(r["lineas"].values())
         res.append(r)
     return sorted(res, key=lambda r: r["fecha"] or datetime.min, reverse=True)
+
+
+async def almacen_por_codigo(codigos):
+    """{codigo de barras de la ubicacion: (id, nombre) del almacen de Odoo}. SOLO LECTURA."""
+    out = {}
+    for t in _trozos(sorted({c for c in codigos if c}), 500):
+        for l in await rpc("stock.location", "search_read", [[["barcode", "in", t]]], {"fields": ["barcode", "warehouse_id"]}):
+            if l.get("warehouse_id"):
+                out[l["barcode"]] = (l["warehouse_id"][0], l["warehouse_id"][1])
+    return out
