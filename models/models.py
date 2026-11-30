@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Float, DateTime, Boolean, Text, ForeignKey, Enum, text, LargeBinary
+from sqlalchemy import Column, String, Integer, Float, DateTime, Boolean, Text, ForeignKey, Enum, text, LargeBinary, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 import enum, uuid
@@ -392,6 +392,7 @@ class CatalogoRefacciones(Base):
     grupo       = Column(String(80))
     en_catalogo = Column(Boolean, default=False)
     en_mezanine = Column(Boolean, default=False)
+    ubicacion   = Column(String(60))      # ubicacion de surtido (ej. Z-14-03); ordena la ruta de surtido
 
 
 # ── ACCESO POR MODULO ────────────────────────────────────────
@@ -420,6 +421,21 @@ class OVAdjunto(Base):
     subido_en  = Column(DateTime, server_default=func.now())
     subido_por = Column(String(50))
     contenido  = Column(LargeBinary)
+
+
+class OVFoto(Base):
+    """Evidencia fotografica de la preparacion (por caja o de la OV completa). La foto se reduce al guardarla."""
+    __tablename__ = "ov_fotos"
+    id         = Column(String(12), primary_key=True, default=gen_id)
+    ov_id      = Column(String(30), ForeignKey("ordenes_venta.id"), index=True, nullable=False)
+    caja_id    = Column(Integer, index=True)           # None = de toda la OV
+    nota       = Column(String(120))
+    nombre     = Column(String(150))
+    tam        = Column(Integer, default=0)
+    subido_en  = Column(DateTime, server_default=func.now())
+    subido_por = Column(String(50))
+    contenido  = Column(LargeBinary)
+    miniatura  = Column(LargeBinary)
 
 
 class OVConfig(Base):
@@ -629,3 +645,30 @@ class InvLog(Base):
     usuario = Column(String(80))
     accion  = Column(String(40), index=True)
     detalle = Column(Text)
+
+
+# ── RECEPCION Y ACOMODO ───────────────────────────────────────
+class InvNivelRack(Base):
+    """Medidas de un nivel de rack. rack y/o nivel '*' = aplica a todos (lo mas especifico gana).
+    Se capturan en la plataforma porque las alturas pueden cambiar."""
+    __tablename__ = "inv_nivel_rack"
+    id             = Column(Integer, primary_key=True, autoincrement=True)
+    bodega         = Column(String(40), nullable=False)
+    rack           = Column(String(20), nullable=False, default="*")
+    nivel          = Column(String(10), nullable=False, default="*")
+    alto_libre_cm  = Column(Float)           # altura libre para la carga
+    carga_max_kg   = Column(Float)           # carga maxima por posicion
+    tarimas_max    = Column(Integer)         # tarimas por ubicacion (hoy 2)
+    actualizado_por = Column(String(50))
+    actualizado_en = Column(DateTime)
+    __table_args__ = (UniqueConstraint("bodega", "rack", "nivel", name="uq_inv_nivel_rack"),)
+
+
+class ProdClase(Base):
+    """Clase del producto en el almacen: ORO, PLATA o BRONCE (por producto y rotacion)."""
+    __tablename__ = "prod_clase"
+    sku            = Column(String(40), primary_key=True)
+    clase          = Column(String(10), nullable=False)
+    rotacion       = Column(Float)
+    actualizado_por = Column(String(50))
+    actualizado_en = Column(DateTime)
