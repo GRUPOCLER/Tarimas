@@ -22,3 +22,5 @@
 - Semaforo verde/amarillo/rojo (con texto) en recibos, KPIs, zonas y estado de traspaso.
 
 - Mapa de Inventario: /mapa devuelve rack y capacidad (k) por ubicacion para la vista Ocupacion.
+
+- /api/ov-reportes (resumen y csv): reporteria de Control de OV. Jefe/gerente/admin ven al equipo; los demas roles solo sus OV. Solo lectura.
