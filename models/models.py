@@ -392,6 +392,7 @@ class CatalogoRefacciones(Base):
     grupo       = Column(String(80))
     en_catalogo = Column(Boolean, default=False)
     en_mezanine = Column(Boolean, default=False)
+    ubicacion   = Column(String(60))      # ubicacion de surtido (ej. Z-14-03); ordena la ruta de surtido
 
 
 # ── ACCESO POR MODULO ────────────────────────────────────────
@@ -420,6 +421,21 @@ class OVAdjunto(Base):
     subido_en  = Column(DateTime, server_default=func.now())
     subido_por = Column(String(50))
     contenido  = Column(LargeBinary)
+
+
+class OVFoto(Base):
+    """Evidencia fotografica de la preparacion (por caja o de la OV completa). La foto se reduce al guardarla."""
+    __tablename__ = "ov_fotos"
+    id         = Column(String(12), primary_key=True, default=gen_id)
+    ov_id      = Column(String(30), ForeignKey("ordenes_venta.id"), index=True, nullable=False)
+    caja_id    = Column(Integer, index=True)           # None = de toda la OV
+    nota       = Column(String(120))
+    nombre     = Column(String(150))
+    tam        = Column(Integer, default=0)
+    subido_en  = Column(DateTime, server_default=func.now())
+    subido_por = Column(String(50))
+    contenido  = Column(LargeBinary)
+    miniatura  = Column(LargeBinary)
 
 
 class OVConfig(Base):

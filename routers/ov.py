@@ -10,6 +10,7 @@ y la duracion de cada etapa.
 """
 import io
 import json
+import zipfile
 import math
 import re
 from datetime import datetime, timedelta
@@ -23,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models.models import (OVEnlace, OVAdjunto, OVConfig, Usuario, UsuarioModulo, OrdenVenta, OVLinea, OVEvento, OVEscaneo, OVCaja, OVCajaItem,
-                           CatalogoRefacciones, CatalogoItem)
+                           CatalogoRefacciones, CatalogoItem, OVFoto)
 from parsers.sap_ov_refacciones import (parsear_ov, parsear_entrega, parsear_factura, norm_codigo)
 from services.permisos import acceso_modulo
 from services.comunes import iso as _iso, exigir_roles
@@ -111,7 +112,7 @@ async def _exigir_operar(db, ov, etapa: str, user):
 # ───────────────────────── helpers ─────────────────────────
 def _l(l: OVLinea) -> dict:
     return {
-        "id": l.id, "linea": l.linea, "codigo": l.codigo, "descripcion": l.descripcion,
+        "id": l.id, "linea": l.linea, "codigo": l.codigo, "codigo_norm": l.codigo_norm, "descripcion": l.descripcion,
         "cantidad": l.cantidad, "surtida": l.surtida, "empacada": l.empacada,
         "tipo": l.tipo, "marca": l.marca, "division": l.division, "grupo": l.grupo,
         "en_mezanine": bool(l.en_mezanine), "motivo_faltante": l.motivo_faltante,
@@ -224,7 +225,7 @@ async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = 
     ic, idd = ix("CODIGO"), ix("DESCRIPCION")
     if ic is None:
         raise HTTPException(400, "El archivo no tiene la columna CODIGO.")
-    campos = {k: ix(k.upper()) for k in ("tipo", "marca", "division", "grupo", "catalogo", "mezanine")}
+    campos = {k: ix(k.upper()) for k in ("tipo", "marca", "division", "grupo", "catalogo", "mezanine", "ubicacion")}
     def v(r, i):
         return (str(r[i]).strip() if i is not None and i < len(r) and r[i] is not None else "")
     reg = {}
@@ -240,6 +241,8 @@ async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = 
             "en_catalogo": v(r, campos["catalogo"]).upper() == "CATALOGO",
             "en_mezanine": v(r, campos["mezanine"]).upper().startswith("MEZZ"),
         }
+        if campos["ubicacion"] is not None:     # sin la columna no se pisan las ubicaciones ya capturadas
+            reg[n]["ubicacion"] = v(r, campos["ubicacion"])[:60]
     filas = list(reg.values())
     for i in range(0, len(filas), 2500):
         lote = filas[i:i + 2500]
@@ -250,13 +253,66 @@ async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = 
     return {"ok": True, "productos": len(filas)}
 
 
+@router.put("/catalogo/ubicacion")
+async def poner_ubicacion(body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Ubicacion de surtido de un producto (la usa la ruta de surtido: del fondo al frente, Z-A)."""
+    _exigir(user, *ROLES_JEFE)
+    n = norm_codigo(str(body.get("codigo") or ""))
+    if not n:
+        raise HTTPException(400, "Indica el código del producto.")
+    c = await db.get(CatalogoRefacciones, n)
+    if not c:
+        c = CatalogoRefacciones(codigo_norm=n, codigo=str(body.get("codigo")).strip())
+        db.add(c)
+    c.ubicacion = str(body.get("ubicacion") or "").strip().upper()[:60]
+    await db.commit()
+    return {"codigo": c.codigo, "ubicacion": c.ubicacion}
+
+
+@router.post("/catalogo/ubicaciones/importar")
+async def importar_ubicaciones(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """CSV con columnas codigo y ubicacion. Solo actualiza la ubicacion."""
+    _exigir(user, *ROLES_JEFE)
+    import csv
+    t = (await archivo.read()).decode("utf-8-sig", errors="replace")
+    cab = t.split("\n", 1)[0]
+    rd = csv.DictReader(io.StringIO(t), delimiter=";" if cab.count(";") > cab.count(",") else ",")
+    n = nuevos = 0
+    cache = {}
+    for r in rd:
+        r = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items()}
+        cod, ub = r.get("codigo") or r.get("sku") or "", (r.get("ubicacion") or "").upper()[:60]
+        nn = norm_codigo(cod)
+        if not nn:
+            continue
+        c = cache.get(nn) or await db.get(CatalogoRefacciones, nn)
+        if not c:
+            c = CatalogoRefacciones(codigo_norm=nn, codigo=cod); db.add(c); nuevos += 1
+        c.ubicacion = ub
+        cache[nn] = c
+        n += 1
+    await db.commit()
+    return {"ok": True, "actualizados": n, "nuevos_en_catalogo": nuevos}
+
+
 @router.get("/catalogo/estado")
 async def estado_catalogo(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     n = (await db.execute(select(func.count()).select_from(CatalogoRefacciones))).scalar() or 0
-    return {"productos": n}
+    con_ub = (await db.execute(select(func.count()).select_from(CatalogoRefacciones).where(CatalogoRefacciones.ubicacion != None, CatalogoRefacciones.ubicacion != ""))).scalar() or 0  # noqa: E711
+    return {"productos": n, "con_ubicacion": con_ub}
+
+
+async def _ubicaciones(db, ls) -> dict:
+    ns = list({l.codigo_norm for l in ls})
+    if not ns:
+        return {}
+    r = await db.execute(select(CatalogoRefacciones.codigo_norm, CatalogoRefacciones.ubicacion).where(CatalogoRefacciones.codigo_norm.in_(ns)))
+    return {n: (u or "") for n, u in r.all()}
 
 
 async def _enriquecer(db, partidas):
+    for p in partidas:
+        p["codigo_norm"] = norm_codigo(p.get("codigo") or "")
     ns = list({p["codigo_norm"] for p in partidas})
     m = {}
     if ns:
@@ -294,10 +350,8 @@ class OVIn(BaseModel):
     ov: dict
 
 
-@router.post("")
-async def crear_ov(body: OVIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def _crear_ov(db, user, o: dict, pdf: Optional[bytes] = None, nombre_pdf: str = "ov.pdf"):
     _exigir(user, *ROLES_CARGA)
-    o = body.ov
     num = str(o.get("num_ov") or "").strip()
     partidas = o.get("partidas") or []
     if not num or not partidas:
@@ -331,8 +385,34 @@ async def crear_ov(body: OVIn, db: AsyncSession = Depends(get_db), user: dict = 
             en_mezanine=bool(p.get("en_mezanine")),
         ))
     db.add(OVEvento(ov_id=num, estatus="recibida", en=ahora, por=user["sub"], nota="OV cargada desde SAP"))
+    if pdf:   # el PDF queda guardado en la misma operacion que la OV: nunca hay OV sin su PDF
+        db.add(OVAdjunto(ov_id=num, tipo="ov_pdf", nombre=re.sub(r'[\\/:*?"<>|]+', "_", nombre_pdf or "ov.pdf")[:120], mime="application/pdf",
+                         tam=len(pdf), subido_por=user["sub"], contenido=pdf))
     await db.commit()
     return {"ok": True, "id": num}
+
+
+@router.post("")
+async def crear_ov(body: OVIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    return await _crear_ov(db, user, body.ov)
+
+
+@router.post("/con-pdf")
+async def crear_ov_con_pdf(ov: str = Form(...), archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Crea la OV y guarda su PDF en un solo paso."""
+    _exigir(user, *ROLES_CARGA)
+    try:
+        o = json.loads(ov)
+    except ValueError:
+        raise HTTPException(400, "Los datos de la OV no son válidos.")
+    datos = await archivo.read()
+    if not datos.lstrip()[:5].startswith(b"%PDF"):
+        raise HTTPException(400, "El archivo no es un PDF.")
+    if len(datos) > MAX_ADJUNTO:
+        raise HTTPException(413, "El archivo pesa más de 9 MB.")
+    return await _crear_ov(db, user, o, datos, archivo.filename)
+
+
 
 
 # ───────────────────────── tablero y detalle ─────────────────────────
@@ -416,7 +496,9 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
                        "segundos": int((fin - e.en).total_seconds()) if fin else None, "por": e.por, "nota": e.nota,
                        "en_curso": i + 1 == len(evs) and e.estatus not in _FINALES})
     d = _ov_ser(ov, ls, ahora, len(cajas))
-    d["lineas"] = [_l(l) for l in ls]
+    ubic = await _ubicaciones(db, ls)
+    d["lineas"] = [{**_l(l), "ubicacion": ubic.get(l.codigo_norm, "")} for l in ls]
+    d["fotos"] = await _fotos_lista(db, ov.id)
     d["cajas_detalle"] = cajas_ser
     d["eventos"] = etapas
     d["categorias"] = _categorias(ls)
@@ -520,16 +602,26 @@ async def surtir_escanear(ov_id: str, body: EscaneoIn, db: AsyncSession = Depend
         raise HTTPException(404, f"El código {body.codigo.strip()} no está en esta OV.")
     if not l:
         raise HTTPException(409, "Ese producto ya está surtido completo.")
-    q = min(body.cantidad, (l.cantidad or 0) - (l.surtida or 0))
-    if body.cantidad > q:
-        raise HTTPException(409, f"Solo faltan {q} pieza(s) de ese producto; escaneaste {body.cantidad}.")
+    # el mismo SKU puede venir en varias partidas: lo escaneado se reparte en orden entre ellas
+    hermanas = [x for x in ls if x.codigo_norm == l.codigo_norm and (x.surtida or 0) < (x.cantidad or 0)]
+    falta = sum((x.cantidad or 0) - (x.surtida or 0) for x in hermanas)
+    if body.cantidad > falta:
+        raise HTTPException(409, f"Solo faltan {falta} pieza(s) de ese producto; escaneaste {body.cantidad}.")
     if ov.estatus == "recibida":
         await _cambiar(db, ov, "en_surtido", user, "Primer escaneo")
-    l.surtida = (l.surtida or 0) + q
-    db.add(OVEscaneo(ov_id=ov_id, linea_id=l.id, etapa="surtido", cantidad=q, codigo=body.codigo.strip(), metodo="scan", usuario=user["sub"]))
+    resto = body.cantidad
+    for x in hermanas:
+        if resto <= 0:
+            break
+        q = min(resto, (x.cantidad or 0) - (x.surtida or 0))
+        x.surtida = (x.surtida or 0) + q
+        resto -= q
+        l = x
+        db.add(OVEscaneo(ov_id=ov_id, linea_id=x.id, etapa="surtido", cantidad=q, codigo=body.codigo.strip(), metodo="scan", usuario=user["sub"]))
     await _auto_surtida(db, ov, ls, user)
     await db.commit()
-    return {"linea": _l(l), "ov": _ov_ser(ov, ls)}
+    mismas = [x for x in ls if x.codigo_norm == l.codigo_norm]
+    return {"linea": _l(l), "ov": _ov_ser(ov, ls), "sku": {"surtida": sum(x.surtida or 0 for x in mismas), "pedida": sum(x.cantidad or 0 for x in mismas)}}
 
 
 @router.post("/{ov_id}/surtido/linea/{lid}")
@@ -558,6 +650,46 @@ async def surtir_linea(ov_id: str, lid: int, body: CantidadIn, db: AsyncSession 
     await _auto_surtida(db, ov, ls, user)
     await db.commit()
     return {"linea": _l(l), "ov": _ov_ser(ov, ls)}
+
+
+@router.post("/{ov_id}/surtido/sku")
+async def surtir_sku(ov_id: str, body: dict, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Fija el TOTAL surtido de un producto aunque aparezca en varias partidas de la OV: reparte la cantidad en orden
+    (llena la primera partida, luego la siguiente). Es lo que usa la pantalla de surtido, que agrupa por SKU."""
+    ov = await _get_ov(db, ov_id)
+    if ov.estatus not in ("recibida", "en_surtido"):
+        raise HTTPException(409, "Esta OV ya no está en surtido.")
+    await _exigir_operar(db, ov, "surtido", user)
+    n = norm_codigo(str(body.get("codigo_norm") or body.get("codigo") or ""))
+    try:
+        total = int(body.get("cantidad"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Indica la cantidad.")
+    ls = await _lineas(db, ov_id)
+    grupo = [l for l in ls if l.codigo_norm == n]
+    if not grupo:
+        raise HTTPException(404, "Ese producto no está en esta OV.")
+    pedida = sum(l.cantidad or 0 for l in grupo)
+    if total < 0 or total > pedida:
+        raise HTTPException(400, f"La cantidad debe estar entre 0 y {pedida}.")
+    if sum(l.empacada or 0 for l in grupo) > total:
+        raise HTTPException(409, "Ya hay piezas empacadas de este producto.")
+    if ov.estatus == "recibida":
+        await _cambiar(db, ov, "en_surtido", user, "Primer movimiento")
+    resto = total
+    for l in grupo:
+        nueva = min(resto, l.cantidad or 0)
+        resto -= nueva
+        if nueva < (l.empacada or 0):     # no se quita de una partida lo ya empacado: se pasa a otra
+            nueva = l.empacada or 0
+        dif = nueva - (l.surtida or 0)
+        if dif:
+            l.surtida = nueva
+            db.add(OVEscaneo(ov_id=ov_id, linea_id=l.id, etapa="surtido", cantidad=dif, codigo=l.codigo,
+                             metodo="total" if total == pedida else "manual", usuario=user["sub"]))
+    await _auto_surtida(db, ov, ls, user)
+    await db.commit()
+    return {"ov": _ov_ser(ov, ls), "surtida": sum(l.surtida or 0 for l in grupo), "pedida": pedida}
 
 
 @router.post("/{ov_id}/surtido/terminar")
@@ -1010,7 +1142,7 @@ async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferen
     es_jefe = user.get("rol") in ROLES_JEFE
     motivo = (motivo or "").strip()
     ls = await _lineas(db, ov_id)
-    en, datos, nombre_arch = None, None, "entrega.pdf"
+    en, datos, nombre_arch, nota_pdf = None, None, "entrega.pdf", ""
     if (archivo is None or not archivo.filename) and usar_solicitud:
         sol, _m = await _solicitud(db, ov_id)
         if not sol:
@@ -1023,17 +1155,25 @@ async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferen
             raise HTTPException(400, "El archivo no es un PDF.")
         if len(datos) > MAX_ADJUNTO:
             raise HTTPException(413, "El archivo pesa más de 9 MB.")
+        ilegible = ""
         try:
             en = parsear_entrega(datos)
+            if not en["folio"] or not en["partidas"]:
+                ilegible, en = "no se encontró el folio o las partidas", None
         except Exception as e:
-            raise HTTPException(400, f"No se pudo leer el PDF de la entrega: {e}")
-        if not en["folio"]:
-            raise HTTPException(400, "No se encontró el folio de entrega en el PDF.")
-        if folio.strip() and folio.strip() != en["folio"]:
+            ilegible, en = str(e)[:120], None
+        if ilegible:
+            # El PDF no se pudo leer automaticamente. Un gerente puede registrarlo con el folio escrito y el motivo; el PDF se guarda igual.
+            if not (es_jefe and len(motivo) >= 5 and folio.strip()):
+                raise HTTPException(409, f"No se pudo leer el PDF de la entrega ({ilegible}). Envíalo a revisión del gerente: queda guardado y el gerente "
+                                         "puede registrarlo con el folio y el motivo.")
+            nota_pdf = f" (PDF no legible, autorizada por {user['sub']}: {motivo[:150]})"
+        elif folio.strip() and folio.strip() != en["folio"]:
             raise HTTPException(400, f"El folio escrito ({folio.strip()}) no coincide con el del PDF ({en['folio']}).")
-        folio = en["folio"]
+        else:
+            folio = en["folio"]
     folio = folio.strip()
-    if not en:
+    if not en and datos is None:
         if not (es_jefe and len(motivo) >= 5):
             raise HTTPException(409, "Falta el PDF de la entrega generada en SAP. Sin él no se puede cerrar la entrega ni pasar a facturación. "
                                      "Solo un gerente puede registrarla sin PDF, con motivo.")
@@ -1070,6 +1210,11 @@ async def entrega_registrar(ov_id: str, folio: str = Form(""), confirmar_diferen
         await db.execute(delete(OVAdjunto).where(OVAdjunto.ov_id == ov_id, OVAdjunto.tipo == "entrega_pdf"))
         nombre = re.sub(r'[\\/:*?"<>|]+', "_", nombre_arch)[:120]
         db.add(OVAdjunto(ov_id=ov_id, tipo="entrega_pdf", nombre=nombre, mime="application/pdf", tam=len(datos), subido_por=user["sub"], contenido=datos))
+    elif datos is not None:     # PDF guardado pero no legible: sin conciliacion automatica
+        await db.execute(delete(OVAdjunto).where(OVAdjunto.ov_id == ov_id, OVAdjunto.tipo == "entrega_pdf"))
+        db.add(OVAdjunto(ov_id=ov_id, tipo="entrega_pdf", nombre=re.sub(r'[\\/:*?"<>|]+', "_", nombre_arch)[:120], mime="application/pdf",
+                         tam=len(datos), subido_por=user["sub"], contenido=datos))
+        nota += nota_pdf
     else:
         nota += f" (SIN PDF, autorizada por {user['sub']}: {motivo[:150]})"
     await _borrar_solicitud(db, ov_id)
@@ -1458,6 +1603,120 @@ async def adj_borrar(adj_id: str, db: AsyncSession = Depends(get_db), user: dict
     await db.delete(a)
     await db.commit()
     return {"ok": True}
+
+
+
+# ───────────────────────── fotos de la preparacion (evidencia) ─────────────────────────
+MAX_FOTOS_OV = 40
+MAX_FOTO_ORIGINAL = 15 * 1024 * 1024
+
+
+def _procesar_foto(datos: bytes):
+    """Reduce la foto (lado mayor 1600 px, JPEG) y crea la miniatura (360 px). El telefono manda 3-6 MB; aqui quedan ~250 KB."""
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(datos))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:
+        raise HTTPException(400, "El archivo no es una imagen válida.")
+    def jpg(img, lado, calidad):
+        c = img.copy()
+        c.thumbnail((lado, lado))
+        b = io.BytesIO()
+        c.save(b, "JPEG", quality=calidad, optimize=True)
+        return b.getvalue()
+    return jpg(im, 1600, 78), jpg(im, 360, 70)
+
+
+def _foto_ser(f: OVFoto) -> dict:
+    return {"id": f.id, "caja_id": f.caja_id, "nota": f.nota or "", "nombre": f.nombre, "tam": f.tam or 0,
+            "en": _iso(f.subido_en), "por": f.subido_por}
+
+
+async def _fotos_lista(db, ov_id) -> list:
+    r = await db.execute(select(OVFoto.id, OVFoto.caja_id, OVFoto.nota, OVFoto.nombre, OVFoto.tam, OVFoto.subido_en, OVFoto.subido_por)
+                         .where(OVFoto.ov_id == ov_id).order_by(OVFoto.subido_en, OVFoto.id))
+    return [{"id": i, "caja_id": c, "nota": n or "", "nombre": nm, "tam": t or 0, "en": _iso(e), "por": p} for i, c, n, nm, t, e, p in r.all()]
+
+
+@router.post("/{ov_id}/fotos")
+async def fotos_subir(ov_id: str, archivos: list[UploadFile] = File(...), caja_id: Optional[int] = Form(None), nota: str = Form(""),
+                      db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Una o varias fotos de golpe (la camara del telefono permite varias). Van a una caja o a la OV completa."""
+    ov = await _get_ov(db, ov_id)
+    if ov.estatus not in ("en_preparacion", "preparada"):
+        raise HTTPException(409, "Las fotos de evidencia se toman durante la preparación, hasta que se genera la entrega.")
+    if user.get("rol") not in ROLES_CARGA:
+        await _exigir_operar(db, ov, "prep", user)
+    if caja_id is not None:
+        c = await db.get(OVCaja, caja_id)
+        if not c or c.ov_id != ov_id:
+            raise HTTPException(404, "No existe esa caja.")
+    ya = (await db.execute(select(func.count()).select_from(OVFoto).where(OVFoto.ov_id == ov_id))).scalar() or 0
+    if ya + len(archivos) > MAX_FOTOS_OV:
+        raise HTTPException(409, f"Una OV admite hasta {MAX_FOTOS_OV} fotos (lleva {ya}).")
+    nuevas = []
+    for a in archivos:
+        crudo = await a.read()
+        if not crudo:
+            continue
+        if len(crudo) > MAX_FOTO_ORIGINAL:
+            raise HTTPException(413, f"La foto {a.filename or ''} pesa más de 15 MB.")
+        grande, mini = _procesar_foto(crudo)
+        f = OVFoto(ov_id=ov_id, caja_id=caja_id, nota=(nota or "").strip()[:120], nombre=re.sub(r'[\\/:*?"<>|]+', "_", a.filename or "foto.jpg")[:120],
+                   tam=len(grande), subido_por=user["sub"], contenido=grande, miniatura=mini)
+        db.add(f)
+        nuevas.append(f)
+    if not nuevas:
+        raise HTTPException(400, "No llegó ninguna foto.")
+    await db.commit()
+    return {"ok": True, "fotos": await _fotos_lista(db, ov_id)}
+
+
+@router.get("/{ov_id}/fotos")
+async def fotos_listar(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    await _get_ov(db, ov_id)
+    return await _fotos_lista(db, ov_id)
+
+
+@router.get("/fotos/{foto_id}/contenido")
+async def foto_leer(foto_id: str, mini: bool = False, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    f = await db.get(OVFoto, foto_id)
+    if not f:
+        raise HTTPException(404, "No existe esa foto.")
+    return Response(content=(f.miniatura if mini and f.miniatura else f.contenido) or b"", media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@router.delete("/fotos/{foto_id}")
+async def foto_borrar(foto_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    f = await db.get(OVFoto, foto_id)
+    if not f:
+        raise HTTPException(404, "No existe esa foto.")
+    ov = await _get_ov(db, f.ov_id)
+    propia = (f.subido_por or "").lower() == (user.get("sub") or "").lower() and ov.estatus in ("en_preparacion", "preparada")
+    if not (_es_jefe(user) or propia):
+        raise HTTPException(403, "Solo un gerente o quien tomó la foto (mientras se prepara) puede eliminarla.")
+    await db.delete(f)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/{ov_id}/fotos.zip")
+async def fotos_zip(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Toda la evidencia de la OV en un ZIP (para una aclaracion con el cliente o la paqueteria)."""
+    ov = await _get_ov(db, ov_id)
+    fs = list((await db.execute(select(OVFoto).where(OVFoto.ov_id == ov_id).order_by(OVFoto.subido_en, OVFoto.id))).scalars())
+    if not fs:
+        raise HTTPException(404, "Esta OV no tiene fotos.")
+    nums = {c.id: c.numero for c in (await db.execute(select(OVCaja).where(OVCaja.ov_id == ov_id))).scalars()}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for i, f in enumerate(fs, 1):
+            donde = f"caja-{nums.get(f.caja_id, '?')}" if f.caja_id else "general"
+            z.writestr(f"OV-{ov.num_ov}_{donde}_{i:02d}.jpg", f.contenido or b"")
+    return Response(content=buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="OV-{ov.num_ov}-evidencia.zip"'})
 
 
 # ───────────────────────── liga de seguimiento para el cliente ─────────────────────────
