@@ -134,12 +134,16 @@ async def valida_contador(db, email):
 @router.get("/mapa")
 async def api_mapa(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     await asegurar_fresco(db)
+    from routers.acomodo import cargar_cfg, resolver_nivel, TARIMAS_POR_DEFECTO
+    cfg = await cargar_cfg(db)
     ex = await exist_por_codigo(db)
     items = []
     for r in (await db.execute(select(InvUbicacion))).scalars():
         prods = ex.get(txt(r.codigo), [])
-        items.append({"c": txt(r.codigo), "b": txt(r.bodega), "z": txt(r.zona), "x": pos(r.x), "y": pos(r.y), "w": pos(r.ancho), "h": pos(r.alto),
-                      "t": txt(r.tipo), "s": sum(p["cantidad"] for p in prods), "n": len(prods)})
+        v = resolver_nivel(cfg, txt(r.bodega), txt(r.rack), txt(r.nivel))
+        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(r.capacidad) if r.capacidad else TARIMAS_POR_DEFECTO)
+        items.append({"c": txt(r.codigo), "b": txt(r.bodega), "r": txt(r.rack), "z": txt(r.zona), "x": pos(r.x), "y": pos(r.y), "w": pos(r.ancho), "h": pos(r.alto),
+                      "t": txt(r.tipo), "s": sum(p["cantidad"] for p in prods), "n": len(prods), "k": cap})
     return {"items": items, "sync": await estado_sync(db)}
 
 

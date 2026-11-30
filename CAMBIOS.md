@@ -20,3 +20,5 @@
 - Reutiliza usuarios_almacenes (Administracion): quien tenga almacenes asignados solo ve recibos, racks, sugerencias y tablero de esos almacenes; sin asignacion o admin ve todo. Ubicaciones sin almacen conocido se ocultan a usuarios restringidos.
 - inv_ubicaciones.almacen_id/almacen se completan solos leyendo Odoo (stock.location.warehouse_id), maximo cada 10 min.
 - Semaforo verde/amarillo/rojo (con texto) en recibos, KPIs, zonas y estado de traspaso.
+
+- Mapa de Inventario: /mapa devuelve rack y capacidad (k) por ubicacion para la vista Ocupacion.
