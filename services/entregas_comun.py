@@ -17,6 +17,7 @@ import io, re, time, uuid, json
 
 from database import get_db
 
+from routers.guias import guias_de
 from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
 
 from services.auth import verificar_token
@@ -348,6 +349,7 @@ async def _armar_packing(db: AsyncSession, id_entrega: str, seleccion: Optional[
     folio_limpio = re.sub(r"[^A-Z0-9\-]", "", (entrega.num_entrega or id_entrega).upper())
 
     resultado = {
+        "guias":                await guias_de(db, [entrega.orden, entrega.num_entrega] + [x for e in entregas_involucradas for x in (e["orden"], e["num_entrega"])]),
         "entrega":              _serializar_entrega(entrega),
         "es_fusion":            es_fusion,
         "es_mix":               es_mix,

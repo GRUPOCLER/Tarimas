@@ -8,7 +8,7 @@ from sqlalchemy import text
 load_dotenv()
 
 from database import engine, Base
-from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes
+from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -232,6 +232,7 @@ app.include_router(inventario_rec.router, prefix="/api/inventario", tags=["inven
 app.include_router(inventario_fin.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(acomodo.router, prefix="/api/acomodo", tags=["acomodo"])
 app.include_router(recepcion.router, prefix="/api/recepcion", tags=["recepcion"])
+app.include_router(guias.router, prefix="/api/guias", tags=["guias"])
 
 @app.get("/")
 def root():

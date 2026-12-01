@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
+from routers.guias import guias_de
 from models.models import OVEnlace, OrdenVenta, OVLinea, OVEvento, OVCaja
 
 router = APIRouter()
@@ -92,5 +93,7 @@ async def ver(token: str, request: Request, response: Response, db: AsyncSession
                    "pct_surtido": round(100 * surtidas / pedidas, 1) if pedidas else 0,
                    "pct_preparado": round(100 * empacadas / surtidas, 1) if surtidas else 0},
         "partidas": partidas,
+        "guias": [{"paqueteria": g["paqueteria"], "guia": g["guia"], "bultos": g["bultos"], "fecha_envio": g["fecha_envio"]}
+                  for g in await guias_de(db, [ov.num_ov, ov.factura_folio, ov.entrega_folio])],
         "actualizado": _iso(datetime.utcnow()),
     }

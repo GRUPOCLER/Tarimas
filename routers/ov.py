@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
+from routers.guias import guias_de
 from models.models import (OVEnlace, OVAdjunto, OVConfig, Usuario, UsuarioModulo, OrdenVenta, OVLinea, OVEvento, OVEscaneo, OVCaja, OVCajaItem,
                            CatalogoRefacciones, CatalogoItem, OVFoto, OVBitacora, OVCorreccion)
 from parsers.sap_ov_refacciones import (parsear_ov, parsear_entrega, parsear_factura, norm_codigo)
@@ -507,6 +508,7 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     d["bitacora"] = [{"en": _iso(x.en), "por": x.por, "accion": x.accion, "caja": x.caja, "motivo": x.motivo}
                      for x in (await db.execute(select(OVBitacora).where(OVBitacora.ov_id == ov.id).order_by(OVBitacora.en.desc(), OVBitacora.id.desc()))).scalars()]
     d["eventos"] = etapas
+    d["guias"] = await guias_de(db, [ov.num_ov, ov.factura_folio, ov.entrega_folio])
     d["categorias"] = _categorias(ls)
     d["nombres"] = await _nombres(db)
     tiene_pdf = (await db.execute(select(func.count()).select_from(OVAdjunto).where(OVAdjunto.ov_id == ov.id, OVAdjunto.tipo == "entrega_pdf"))).scalar() > 0
@@ -1235,6 +1237,7 @@ async def lista_empaque(ov_id: str, db: AsyncSession = Depends(get_db), user: di
         "tarimas": tarimas, "total_bultos": total, "total_piezas": sum(t["total_piezas"] for t in tarimas),
         "peso_palet_total_kg": 0, "peso_mercancia_kg": peso_tot, "peso_total_kg": peso_tot,
         "faltan_por_cerrar": len([c for c in d["cajas_detalle"] if c["estatus"] != "cerrada"]),
+        "guias": d.get("guias", []),
     }
 
 

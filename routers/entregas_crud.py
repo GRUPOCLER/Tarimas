@@ -17,6 +17,7 @@ import io, re, time, uuid, json
 
 from database import get_db
 
+from routers.guias import guias_de
 from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
 
 from services.auth import verificar_token
@@ -242,6 +243,7 @@ async def detalle_entrega(
         detalles = []
 
     data = _serializar_entrega(entrega)
+    data["guias"] = await guias_de(db, [entrega.orden, entrega.num_entrega])
 
     # Cruzar con el catalogo para saber cuales productos PUEDEN ir en caja
     # master — el operador decide despues si los usa asi o no al imprimir.

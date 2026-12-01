@@ -728,3 +728,31 @@ class AcomodoRegistro(Base):
     usuario       = Column(String(60))
     creado_en     = Column(DateTime)
     completado_en = Column(DateTime)
+
+
+class GuiaEnvio(Base):
+    """Guias de paqueteria capturadas en la hoja de Google (EMBARQUES - CAPTURA DE DATOS).
+    Solo lectura para el resto del sistema: sirven para mostrar paqueteria y guia por OV / factura / entrega.
+    Una OV puede tener varias guias. `llave` evita duplicados cuando el script reenvia filas."""
+    __tablename__ = "guias_envio"
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    llave      = Column(String(120), unique=True, index=True, nullable=False)
+    orden      = Column(String(40))
+    orden_n    = Column(String(40), index=True)
+    factura    = Column(String(40))
+    factura_n  = Column(String(40), index=True)
+    entrega    = Column(String(40))
+    entrega_n  = Column(String(40), index=True)
+    paqueteria = Column(String(60))
+    guia       = Column(String(80))
+    bultos     = Column(Integer)
+    origen     = Column(String(40))
+    cp         = Column(String(12))
+    municipio  = Column(String(120))
+    estado     = Column(String(80))
+    cliente    = Column(String(200))
+    vendedor   = Column(String(120))
+    fecha_envio= Column(String(30))
+    hoja       = Column(String(40))
+    recibida_en= Column(DateTime, server_default=func.now())
+    actualizada_en = Column(DateTime, server_default=func.now())
