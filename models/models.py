@@ -370,6 +370,7 @@ class OVCaja(Base):
     primera_impresion_en  = Column(DateTime)
     ultima_impresion_en   = Column(DateTime)
     ultima_impresion_por  = Column(String(50))
+    reimpresion_libre     = Column(Boolean, default=False)   # tras reabrirla: su nueva etiqueta se puede imprimir sin pedir permiso de reimpresion
 
 
 class OVCajaItem(Base):
@@ -436,6 +437,34 @@ class OVFoto(Base):
     subido_por = Column(String(50))
     contenido  = Column(LargeBinary)
     miniatura  = Column(LargeBinary)
+
+
+class OVCorreccion(Base):
+    """Solicitud de 'Corregir preparacion': reabrir una OV ya preparada/entregada para reacomodar sus cajas. La autoriza un gerente."""
+    __tablename__ = "ov_correcciones"
+    id             = Column(Integer, primary_key=True, autoincrement=True)
+    ov_id          = Column(String(30), ForeignKey("ordenes_venta.id"), index=True, nullable=False)
+    solicitado_por = Column(String(50))
+    solicitado_en  = Column(DateTime, server_default=func.now())
+    motivo         = Column(Text)
+    estatus        = Column(String(12), default="pendiente")   # pendiente | aprobada | rechazada | retirada | cerrada
+    estatus_origen = Column(String(20))                         # en que etapa estaba la OV al pedirla
+    resuelto_por   = Column(String(50))
+    resuelto_en    = Column(DateTime)
+    comentario     = Column(Text)
+    cerrada_en     = Column(DateTime)                           # cuando la OV volvio a quedar preparada
+
+
+class OVBitacora(Base):
+    """Correcciones y acciones delicadas sobre una OV (reapertura de cajas, etc.), con motivo y responsable."""
+    __tablename__ = "ov_bitacora"
+    id     = Column(Integer, primary_key=True, autoincrement=True)
+    ov_id  = Column(String(30), ForeignKey("ordenes_venta.id"), index=True, nullable=False)
+    en     = Column(DateTime, server_default=func.now())
+    por    = Column(String(50))
+    accion = Column(String(30))     # reabrir_caja
+    caja   = Column(Integer)        # numero de caja, si aplica
+    motivo = Column(Text)
 
 
 class OVConfig(Base):

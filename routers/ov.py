@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models.models import (OVEnlace, OVAdjunto, OVConfig, Usuario, UsuarioModulo, OrdenVenta, OVLinea, OVEvento, OVEscaneo, OVCaja, OVCajaItem,
-                           CatalogoRefacciones, CatalogoItem, OVFoto)
+                           CatalogoRefacciones, CatalogoItem, OVFoto, OVBitacora, OVCorreccion)
 from parsers.sap_ov_refacciones import (parsear_ov, parsear_entrega, parsear_factura, norm_codigo)
 from services.permisos import acceso_modulo
 from services.comunes import iso as _iso, exigir_roles
@@ -47,6 +47,7 @@ _FINALES = ("facturada", "cancelada")
 ROLES_CARGA = ("admin", "gerente", "sap")
 ROLES_FACTURA = ("admin", "gerente", "facturacion")
 ROLES_JEFE = ("admin", "gerente")
+ROLES_ADMIN = ("admin",)
 
 
 
@@ -500,6 +501,11 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     d["lineas"] = [{**_l(l), "ubicacion": ubic.get(l.codigo_norm, "")} for l in ls]
     d["fotos"] = await _fotos_lista(db, ov.id)
     d["cajas_detalle"] = cajas_ser
+    cr = (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov.id, OVCorreccion.estatus.in_(("pendiente", "aprobada"))).order_by(OVCorreccion.id.desc()))).scalars().first()
+    d["correccion"] = {"id": cr.id, "estatus": cr.estatus, "solicitado_por": cr.solicitado_por, "solicitado_en": _iso(cr.solicitado_en), "motivo": cr.motivo,
+                       "resuelto_por": cr.resuelto_por, "resuelto_en": _iso(cr.resuelto_en), "estatus_origen": cr.estatus_origen} if cr else None
+    d["bitacora"] = [{"en": _iso(x.en), "por": x.por, "accion": x.accion, "caja": x.caja, "motivo": x.motivo}
+                     for x in (await db.execute(select(OVBitacora).where(OVBitacora.ov_id == ov.id).order_by(OVBitacora.en.desc(), OVBitacora.id.desc()))).scalars()]
     d["eventos"] = etapas
     d["categorias"] = _categorias(ls)
     d["nombres"] = await _nombres(db)
@@ -898,23 +904,196 @@ async def caja_cerrar(ov_id: str, cid: int, body: CerrarCajaIn = None, db: Async
     ls = await _lineas(db, ov_id)
     if all((l.empacada or 0) >= (l.surtida or 0) for l in ls):
         await _cambiar(db, ov, "preparada", user, "Todo lo surtido quedó en cajas")
+        corr = await _correccion_activa(db, ov_id)
+        if corr:
+            corr.estatus = "cerrada"
+            corr.cerrada_en = datetime.utcnow()
+            _bit(db, ov_id, user, "cerrar_correccion", "Preparación corregida; imprime las etiquetas y la lista de empaque nuevas")
     await db.commit()
     return await _detalle(db, ov, user)
 
 
-@router.post("/{ov_id}/preparacion/cajas/{cid}/reabrir")
-async def caja_reabrir(ov_id: str, cid: int, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+def _bit(db, ov_id, user, accion, motivo, caja=None):
+    db.add(OVBitacora(ov_id=ov_id, por=user["sub"], accion=accion, caja=caja, motivo=motivo))
+
+
+async def _correccion_activa(db, ov_id):
+    return (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov_id, OVCorreccion.estatus == "aprobada").order_by(OVCorreccion.id.desc()))).scalars().first()
+
+
+async def _limpiar_entrega(db, ov, ls):
+    """Al regresar antes de la entrega en sistema: se borra lo que se habia registrado para volver a conciliar contra las cajas nuevas."""
+    previo = ov.entrega_folio
+    ov.entrega_folio = ov.entrega_en = ov.entrega_por = ov.entrega_fecha = None
+    for l in ls:
+        l.entrega_cantidad = None
+        l.entrega_lotes = None
+    await db.execute(delete(OVAdjunto).where(OVAdjunto.ov_id == ov.id, OVAdjunto.tipo.in_(("entrega_pdf", "entrega_revision"))))
+    await db.execute(delete(OVConfig).where(OVConfig.clave == "sol:" + ov.id))
+    return previo
+
+
+async def _aplicar_correccion(db, ov, sol, user):
+    """Autorizada: la OV vuelve a preparacion para reacomodar sus cajas."""
+    previo = None
+    if ov.estatus == "entregada_sap":
+        previo = await _limpiar_entrega(db, ov, await _lineas(db, ov.id))
+    ahora = datetime.utcnow()
+    ov.estatus = "en_preparacion"
+    ov.estatus_desde = ahora
+    nota = f"Corrección de preparación autorizada por {user['sub']}: {sol.motivo}" + (f" (se anuló la entrega en sistema {previo})" if previo else "")
+    db.add(OVEvento(ov_id=ov.id, estatus="en_preparacion", en=ahora, por=user["sub"], nota=nota))
+    c = await db.get(OVConfig, "pack:" + ov.id)
+    meta = {}
+    try:
+        meta = json.loads(c.valor) if c and c.valor else {}
+    except Exception:
+        pass
+    meta["libre"] = True    # la nueva lista de empaque se imprime sin pedir permiso de reimpresion
+    if c:
+        c.valor = json.dumps(meta)
+    else:
+        db.add(OVConfig(clave="pack:" + ov.id, valor=json.dumps(meta)))
+    sol.estatus = "aprobada"
+    sol.resuelto_por = user["sub"]
+    sol.resuelto_en = ahora
+    _bit(db, ov.id, user, "autorizar_correccion", f"{sol.motivo}" + (f" | entrega en sistema {previo} anulada" if previo else ""))
+
+
+class CorreccionIn(BaseModel):
+    motivo: str = ""
+
+
+@router.post("/{ov_id}/correccion/solicitar")
+async def correccion_solicitar(ov_id: str, body: CorreccionIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Pide corregir la preparacion de una OV ya preparada o con entrega en sistema. Un gerente/admin la autoriza (si quien pide lo es, queda autorizada)."""
+    motivo = (body.motivo or "").strip()
+    if len(motivo) < 5:
+        raise HTTPException(400, "Escribe el motivo de la corrección (mínimo 5 caracteres).")
+    ov = await _get_ov(db, ov_id)
+    if ov.estatus not in ("preparada", "entregada_sap"):
+        raise HTTPException(409, "Solo se puede corregir la preparación de una OV preparada o con entrega en sistema pendiente de factura.")
+    if (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov_id, OVCorreccion.estatus.in_(("pendiente", "aprobada"))))).scalars().first():
+        raise HTTPException(409, "Esta OV ya tiene una corrección en curso.")
+    sol = OVCorreccion(ov_id=ov_id, solicitado_por=user["sub"], motivo=motivo, estatus="pendiente", estatus_origen=ov.estatus)
+    db.add(sol)
+    await db.flush()
+    _bit(db, ov_id, user, "solicitar_correccion", motivo)
+    if _es_jefe(user):
+        await _aplicar_correccion(db, ov, sol, user)
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
+class ResolverCorreccionIn(BaseModel):
+    aprobar: bool
+    comentario: str = ""
+
+
+@router.post("/{ov_id}/correccion/resolver")
+async def correccion_resolver(ov_id: str, body: ResolverCorreccionIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     _exigir(user, *ROLES_JEFE)
     ov = await _get_ov(db, ov_id)
+    sol = (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov_id, OVCorreccion.estatus == "pendiente"))).scalars().first()
+    if not sol:
+        raise HTTPException(409, "No hay una solicitud de corrección pendiente.")
+    if body.aprobar:
+        if ov.estatus not in ("preparada", "entregada_sap"):
+            raise HTTPException(409, "La OV ya avanzó de etapa; la solicitud ya no aplica.")
+        sol.comentario = (body.comentario or "").strip() or None
+        await _aplicar_correccion(db, ov, sol, user)
+    else:
+        sol.estatus = "rechazada"
+        sol.resuelto_por = user["sub"]
+        sol.resuelto_en = datetime.utcnow()
+        sol.comentario = (body.comentario or "").strip() or None
+        _bit(db, ov_id, user, "rechazar_correccion", (body.comentario or "").strip() or "Sin comentario")
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
+@router.post("/{ov_id}/correccion/retirar")
+async def correccion_retirar(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    ov = await _get_ov(db, ov_id)
+    sol = (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov_id, OVCorreccion.estatus == "pendiente"))).scalars().first()
+    if not sol:
+        raise HTTPException(409, "No hay una solicitud de corrección pendiente.")
+    if sol.solicitado_por != user["sub"] and not _es_jefe(user):
+        raise HTTPException(403, "Solo quien la pidió o un gerente puede retirarla.")
+    sol.estatus = "retirada"
+    sol.resuelto_por = user["sub"]
+    sol.resuelto_en = datetime.utcnow()
+    _bit(db, ov_id, user, "retirar_correccion", sol.motivo)
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
+_ATRAS = {"en_surtido": "recibida", "surtida": "en_surtido", "en_preparacion": "surtida", "preparada": "en_preparacion",
+          "entregada_sap": "preparada", "facturada": "entregada_sap"}
+
+
+@router.post("/{ov_id}/regresar")
+async def regresar_paso(ov_id: str, body: CorreccionIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Regresa la OV un paso. Solo el administrador, con motivo; queda en la bitacora y en la linea de tiempo."""
+    _exigir(user, *ROLES_ADMIN)
+    motivo = (body.motivo or "").strip()
+    if len(motivo) < 5:
+        raise HTTPException(400, "Escribe el motivo (mínimo 5 caracteres).")
+    ov = await _get_ov(db, ov_id)
+    destino = _ATRAS.get(ov.estatus)
+    if not destino:
+        raise HTTPException(409, "Desde esta etapa no se puede regresar.")
+    ls = await _lineas(db, ov_id)
+    if ov.estatus == "en_preparacion" and (await db.execute(select(func.count()).select_from(OVCaja).where(OVCaja.ov_id == ov_id))).scalar():
+        raise HTTPException(409, "Ya hay cajas armadas: usa «Corregir preparación» o vacía y elimina las cajas antes de regresar a surtido.")
+    extra = ""
+    if ov.estatus == "entregada_sap":
+        previo = await _limpiar_entrega(db, ov, ls)
+        extra = f" (se anuló la entrega en sistema {previo})" if previo else ""
+    elif ov.estatus == "facturada":
+        previo = ov.factura_folio
+        ov.factura_folio = ov.factura_uuid = ov.factura_fecha = ov.factura_en = ov.factura_por = None
+        extra = f" (se anuló la factura {previo})" if previo else ""
+    origen = ov.estatus
+    ahora = datetime.utcnow()
+    ov.estatus = destino
+    ov.estatus_desde = ahora
+    db.add(OVEvento(ov_id=ov_id, estatus=destino, en=ahora, por=user["sub"], nota=f"Regresó de «{origen}» a «{destino}» por {user['sub']}: {motivo}{extra}"))
+    _bit(db, ov_id, user, "regresar_paso", f"{origen} -> {destino}: {motivo}{extra}")
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
+class ReabrirCajaIn(BaseModel):
+    motivo: str = ""
+
+
+@router.post("/{ov_id}/preparacion/cajas/{cid}/reabrir")
+async def caja_reabrir(ov_id: str, cid: int, body: ReabrirCajaIn = None, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Reabre una caja cerrada para corregirla, con motivo. Gerente/admin siempre; el resto solo con una correccion autorizada. Queda en la bitacora."""
+    motivo = ((body.motivo if body else "") or "").strip()
+    if len(motivo) < 5:
+        raise HTTPException(400, "Escribe el motivo de la reapertura (mínimo 5 caracteres).")
+    ov = await _get_ov(db, ov_id)
+    corr = await _correccion_activa(db, ov_id)
+    if not _es_jefe(user):     # el resto solo si un gerente ya autorizo la correccion de esta OV
+        if not corr:
+            raise HTTPException(403, "Reabrir una caja requiere permiso de gerente o una corrección autorizada.")
+        await _exigir_operar(db, ov, "prep", user)
     if ov.estatus not in ("en_preparacion", "preparada"):
         raise HTTPException(409, "Ya no se puede reabrir: la OV avanzó de etapa.")
     c = await _caja(db, ov_id, cid)
+    if c.estatus != "cerrada":
+        raise HTTPException(409, "Esa caja ya está abierta.")
     if (await db.execute(select(func.count()).select_from(OVCaja).where(OVCaja.ov_id == ov_id, OVCaja.estatus == "abierta"))).scalar():
         raise HTTPException(409, "Hay otra caja abierta; ciérrala primero.")
     c.estatus = "abierta"
     c.cerrada_en = None
+    c.cerrada_por = None
+    c.reimpresion_libre = True      # su nueva etiqueta se imprime sin pedir permiso; el contador de reimpresiones sigue contando
+    db.add(OVBitacora(ov_id=ov_id, por=user["sub"], accion="reabrir_caja", caja=c.numero, motivo=motivo))
     if ov.estatus == "preparada":
-        await _cambiar(db, ov, "en_preparacion", user, f"Reapertura de la caja {c.numero}")
+        await _cambiar(db, ov, "en_preparacion", user, f"Reapertura de la caja {c.numero}: {motivo}")
     await db.commit()
     return await _detalle(db, ov, user)
 
@@ -1000,16 +1179,83 @@ async def cajas_impresion(ov_id: str, body: ImpresionIn, db: AsyncSession = Depe
     """Registra la impresion de una o varias cajas. La primera vez es libre; reimprimir solo gerente/admin."""
     await _get_ov(db, ov_id)
     cajas = [await _caja(db, ov_id, cid) for cid in body.caja_ids]
-    if any((c.impresa_veces or 0) >= 1 for c in cajas):
+    if any((c.impresa_veces or 0) >= 1 and not c.reimpresion_libre for c in cajas):
         _exigir(user, *ROLES_JEFE)
     ahora = datetime.utcnow()
     for c in cajas:
+        if (c.impresa_veces or 0) >= 1:
+            _bit(db, ov_id, user, "reimpresion", body.motivo or ("Etiqueta nueva tras corrección" if c.reimpresion_libre else "Reimpresión"), c.numero)
+        c.reimpresion_libre = False
         c.impresa_veces = (c.impresa_veces or 0) + 1
         c.primera_impresion_en = c.primera_impresion_en or ahora
         c.ultima_impresion_en = ahora
         c.ultima_impresion_por = user["sub"]
     await db.commit()
     return {"ok": True, "cajas": len(cajas)}
+
+
+# ───────────────────────── lista de empaque ─────────────────────────
+async def _sello_packing(db, ov_id):
+    c = await db.get(OVConfig, "pack:" + ov_id)
+    try:
+        return json.loads(c.valor) if c and c.valor else {}
+    except Exception:
+        return {}
+
+
+@router.get("/{ov_id}/packing")
+async def lista_empaque(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Lista de empaque por caja. Misma forma que la de Embarques para reutilizar su hoja de impresion."""
+    ov = await _get_ov(db, ov_id)
+    d = await _detalle(db, ov)
+    cerradas = sorted([c for c in d["cajas_detalle"] if c["estatus"] == "cerrada"], key=lambda c: c["numero"])
+    if not cerradas:
+        raise HTTPException(409, "Todavía no hay cajas cerradas.")
+    total = len(cerradas)
+    tarimas = []
+    for c in cerradas:
+        peso = c.get("peso_kg") or (c["peso_calc_kg"] if c.get("peso_calc_completo") else 0) or 0
+        prods = {}
+        for i in c["items"]:
+            p = prods.setdefault(i["codigo"], {"clave": i["codigo"], "descripcion": i["descripcion"], "cantidad_asignada": 0, "unidad": "Pieza", "peso_kg": 0})
+            p["cantidad_asignada"] += i["cantidad"]
+        tarimas.append({
+            "id_tarima": f"{d['num_ov']}-C{c['numero']}", "numero_bulto": c["numero"], "total_bultos": total, "tipo_bulto": "caja",
+            "numero_tarima": str(c["numero"]), "total_piezas": c["piezas"], "peso_neto_kg": peso, "peso_palet_kg": 0, "peso_bruto_kg": peso,
+            "largo_cm": 0, "ancho_cm": 0, "alto_cm": 0, "productos": list(prods.values()),
+        })
+    s = await _sello_packing(db, ov_id)
+    peso_tot = sum(t["peso_neto_kg"] for t in tarimas)
+    return {
+        "es_parcial": False, "es_fusion": False, "entregas_involucradas": [], "remitente": d.get("emisor") or "", "sueltos": [],
+        "entrega": {"num_entrega": ov.entrega_folio or d["num_ov"], "orden": d["num_ov"], "nombre_cliente": d.get("cliente"),
+                    "sucursal": d.get("destino_ciudad") or "", "direccion": d.get("destino") or "",
+                    "packing_impreso_veces": s.get("veces", 0), "packing_primera_en": s.get("primera"),
+                    "packing_ultima_en": s.get("ultima"), "packing_ultima_por": s.get("por")},
+        "tarimas": tarimas, "total_bultos": total, "total_piezas": sum(t["total_piezas"] for t in tarimas),
+        "peso_palet_total_kg": 0, "peso_mercancia_kg": peso_tot, "peso_total_kg": peso_tot,
+        "faltan_por_cerrar": len([c for c in d["cajas_detalle"] if c["estatus"] != "cerrada"]),
+    }
+
+
+@router.post("/{ov_id}/packing/impresion")
+async def packing_impresion(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Registra la impresion de la lista de empaque. La primera vez es libre; reimprimir solo gerente/admin."""
+    await _get_ov(db, ov_id)
+    s = await _sello_packing(db, ov_id)
+    if s.get("veces", 0) >= 1 and not s.get("libre"):
+        _exigir(user, *ROLES_JEFE)
+    ahora = _iso(datetime.utcnow())
+    if s.get("veces", 0) >= 1:
+        _bit(db, ov_id, user, "reimpresion", "Lista de empaque" + (" nueva tras corrección" if s.get("libre") else ""))
+    s = {"veces": s.get("veces", 0) + 1, "primera": s.get("primera") or ahora, "ultima": ahora, "por": user["sub"]}
+    c = await db.get(OVConfig, "pack:" + ov_id)
+    if c:
+        c.valor = json.dumps(s)
+    else:
+        db.add(OVConfig(clave="pack:" + ov_id, valor=json.dumps(s)))
+    await db.commit()
+    return {"ok": True, "veces": s["veces"]}
 
 
 # ───────────────────────── entrega SAP ─────────────────────────

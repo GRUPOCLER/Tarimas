@@ -26,3 +26,5 @@
 - /api/ov-reportes (resumen y csv): reporteria de Control de OV. Jefe/gerente/admin ven al equipo; los demas roles solo sus OV. Solo lectura.
 
 - Embarques, carga de PDF: (1) nota de entrega Odoo 19 con cantidades sin decimales y lote/serie ya se lee (antes 0 productos); lee cliente y orden del nuevo encabezado. (2) Nuevo lector para el "Informe de lotes en documento" de SAP (World Korei, TL_xxxx). (3) Dos altas en el mismo segundo ya no chocan por llave duplicada.
+
+- Refacciones: reabrir caja con motivo obligatorio (gerente/admin, o cualquiera si hay correccion autorizada); lista de empaque por OV (/api/ov/{id}/packing); "Corregir preparacion" (la pide cualquiera, la autoriza un gerente; si la pide un gerente queda autorizada) que regresa la OV a preparacion para reacomodar cajas y reimprimir etiquetas nuevas sin pedir permiso; "Regresar un paso" solo administrador. Todo en la bitacora de la OV (ov_bitacora, ov_correcciones) y en la linea de tiempo. Columna nueva ov_cajas.reimpresion_libre (se crea sola).
