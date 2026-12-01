@@ -14,6 +14,9 @@ def detectar_tipo(texto: str) -> str:
     # marcadores, distinto de la nota de entrega generica ECOR
     if 'TDK INTERNATIONAL' in t_completo and 'NOTA DE' in t_completo and 'ENTREGA' in t_completo:
         return 'TDK_ENTREGA'
+    # SAP B1: 'Informe de lotes en documento' (entrega de World Korei). Va antes de la nota ECOR generica
+    if 'INFORME DE LOTES EN DOCUMENTO' in t_completo:
+        return 'SAP_LOTES'
     # Traspasos SAP Business One (formato "transaccion entre almacenes")
     # — chequeo en texto completo, distinto del SAP_RAIKER (Solicitud de traslado)
     if 'TRANSACCIÓN ENTRE ALMACENES' in t_completo or 'TRANSACCION ENTRE ALMACENES' in t_completo:

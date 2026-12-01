@@ -38,6 +38,22 @@ def parsear_ecor(texto: str) -> dict:
             dir_txt = ', '.join(dir_parts[:4])
             break
 
+    # Formato Odoo 19 "Nota de entrega": encabezado "Cliente | Direccion de entrega" a dos columnas y "Orden:" con su valor en la linea siguiente
+    if not cliente:
+        for i, l in enumerate(lineas):
+            if re.search(r'Cliente\s+Direccion de entrega', l, re.I) and i + 1 < len(lineas):
+                nxt = lineas[i + 1].strip()
+                mm = re.match(r'^(.+?)\s+(\1,.+)$', nxt)
+                cliente = (mm.group(2) if mm else nxt).strip()
+                break
+    if not orden:
+        for i, l in enumerate(lineas):
+            if re.match(r'\s*Orden:', l) and i + 1 < len(lineas):
+                mo = re.match(r'\s*([A-Z0-9][A-Z0-9/_-]*)', lineas[i + 1])
+                if mo:
+                    orden = mo.group(1)
+                break
+
     # Productos — enfoque por bloques [SKU]. Cada bloque va del "[SKU]" al siguiente "[SKU]" o al pie de pagina.
     EXCLUIR = {'Pagina', 'pagina', 'Producto', 'serie', 'lote', 'Entregado'}
     avisos = []
@@ -67,8 +83,20 @@ def parsear_ecor(texto: str) -> dict:
         m = RE_UOM.search(c)
         zona = c[:m.start()] if m else c
         nums = [float(n) for n, d in RE_NUM.findall(zona) if len(d) == P]
+        desc_entero = None
+        if not nums:
+            # Odoo 19 imprime las cantidades sin decimales: la cantidad es el entero con que termina la fila de datos
+            # (despues del lote o serie). Si la descripcion se parte en varias lineas, la fila de datos es la ultima que termina en entero.
+            zl = zona.rstrip().split('\n')
+            for k in range(len(zl) - 1, -1, -1):
+                mi = re.search(r'(?<![\w.,/-])(\d{1,7})[ \t]*$', zl[k])
+                if mi:
+                    nums = [float(mi.group(1))]
+                    zl[k] = re.sub(r'(\s+(?:\S*_\S*|\d{2,8}))+\s*$', '', zl[k][:mi.start()])   # quita lote / serie al final
+                    desc_entero = ' '.join(x.strip() for x in zl if x.strip())
+                    break
         desc_fin = RE_NUM.search(zona)
-        desc = zona[:desc_fin.start()].strip() if desc_fin else zona.strip()
+        desc = desc_entero if desc_entero is not None else (zona[:desc_fin.start()].strip() if desc_fin else zona.strip())
         desc = re.sub(r'\s+\d{4,8}(\s+\d{4,8})*\s*$', '', desc)
         desc = re.sub(r'\s+', ' ', desc).strip()
         if not nums:

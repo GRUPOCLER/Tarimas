@@ -24,3 +24,5 @@
 - Mapa de Inventario: /mapa devuelve rack y capacidad (k) por ubicacion para la vista Ocupacion.
 
 - /api/ov-reportes (resumen y csv): reporteria de Control de OV. Jefe/gerente/admin ven al equipo; los demas roles solo sus OV. Solo lectura.
+
+- Embarques, carga de PDF: (1) nota de entrega Odoo 19 con cantidades sin decimales y lote/serie ya se lee (antes 0 productos); lee cliente y orden del nuevo encabezado. (2) Nuevo lector para el "Informe de lotes en documento" de SAP (World Korei, TL_xxxx). (3) Dos altas en el mismo segundo ya no chocan por llave duplicada.

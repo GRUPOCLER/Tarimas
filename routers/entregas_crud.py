@@ -291,6 +291,10 @@ async def crear_entrega(
             )
 
     id_e = _gen_id_entrega(body.sistema)
+    for _extra in range(1, 60):   # dos altas en el mismo segundo (p. ej. dos PDFs seguidos) ya no chocan
+        if not (await db.execute(select(Entrega.id_entrega).where(Entrega.id_entrega == id_e))).first():
+            break
+        id_e = _gen_id_entrega(body.sistema, _extra)
     entrega = Entrega(
         id_entrega     = id_e,
         num_entrega    = body.num_entrega,
@@ -341,6 +345,7 @@ async def procesar_pdf(
     from parsers.factura_ecor import parsear_factura_ecor
     from parsers.sap_transaccion import parsear_sap_transaccion
     from parsers.tdk_entrega import parsear_tdk_entrega
+    from parsers.sap_lotes import parsear_sap_lotes
     from parsers.detector import detectar_tipo
 
     texto = _extraer_texto_pdf(contenido)
@@ -356,6 +361,8 @@ async def procesar_pdf(
         datos = parsear_sap_transaccion(texto)
     elif tipo == "TDK_ENTREGA":
         datos = parsear_tdk_entrega(texto)
+    elif tipo == "SAP_LOTES":
+        datos = parsear_sap_lotes(texto)
     else:
         datos = parsear_ecor(texto)
 

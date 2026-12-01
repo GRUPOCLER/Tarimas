@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from typing import Optional, List
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import io, re, time, uuid, json
 
@@ -146,8 +146,9 @@ class ActualizarEntregaIn(BaseModel):
     nombre_cliente:  Optional[str] = None
 
 # ── HELPERS ───────────────────────────────────────────────────
-def _gen_id_entrega(sistema: str) -> str:
-    ts = datetime.now().strftime("%y%m%d%H%M%S")
+def _gen_id_entrega(sistema: str, extra_seg: int = 0) -> str:
+    # extra_seg: si dos entregas se crean en el mismo segundo se desplaza el sello para no chocar con la llave primaria
+    ts = (datetime.now() + timedelta(seconds=extra_seg)).strftime("%y%m%d%H%M%S")
     return f"{sistema}-{ts}"
 
 def _gen_id_prod(id_entrega: str, idx: int) -> str:
