@@ -1,0 +1,592 @@
+"""Equipos rehabilitados: Servicio y Garantia los pasa al almacen y aun no estan en Odoo.
+Flujo: relacion en Excel (precarga) -> envio "por recibir" -> el almacen confirma, califica (AA a D) y ubica con escaneo -> inventario propio.
+Registro propio de la plataforma: Odoo NUNCA se modifica. La ocupacion de ubicaciones suma estos equipos (ver services.rehab_core)."""
+import io, re, unicodedata, csv
+from collections import defaultdict
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Response
+from sqlalchemy import select, func
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+from models.models import InvUbicacion, InvExistencia, RehabEnvio, RehabEquipo, RehabHistorial
+from routers.inventario import inv_user, exige_gestor, log
+from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, TARIMAS_POR_DEFECTO, _rack_num
+from services.inv_core import txt, ahora, iso
+from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, GRADOS_NOTA, AREA_D, norm_grado, peor_grado, espacios, ocupacion_rehab
+
+router = APIRouter()
+MAX_FILAS = 3000
+
+# columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
+COLUMNAS = [
+    ("tarima", "Tarima", ("tarima", "pallet", "tarima no", "no tarima", "folio tarima", "numero de tarima", "bulto")),
+    ("modelo", "Modelo", ("modelo", "sku", "codigo", "clave", "articulo", "producto", "item")),
+    ("descripcion", "Descripcion", ("descripcion", "nombre", "equipo", "detalle")),
+    ("serie", "Serie", ("serie", "no serie", "no de serie", "n de serie", "num de serie", "numero de serie", "numero serie", "n s", "ns", "num serie", "serial", "serie equipo")),
+    ("referencia", "Referencia de servicio", ("referencia de servicio", "referencia", "orden de servicio", "folio de servicio", "folio servicio", "orden", "os", "folio")),
+    ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
+    ("observaciones", "Observaciones", ("observaciones", "observacion", "comentarios", "notas", "nota")),
+    ("cantidad", "Cantidad", ("cantidad", "cant", "piezas", "pzas", "qty")),
+]
+
+
+def _h(v):
+    s = unicodedata.normalize("NFD", txt(v).lower())
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+_ALIAS = {_h(a): k for k, _, al in COLUMNAS for a in al}
+
+
+def _filas_archivo(nombre, crudo):
+    """Lee Excel (.xlsx) o CSV y devuelve (filas[dict por columna], avisos). Busca la fila de encabezados en las primeras 15."""
+    matriz = []
+    if txt(nombre).lower().endswith((".xlsx", ".xlsm")):
+        from openpyxl import load_workbook
+        try:
+            wb = load_workbook(io.BytesIO(crudo), data_only=True, read_only=True)
+        except Exception:
+            raise HTTPException(422, "No pude abrir el Excel. Guardalo como .xlsx")
+        ws = next((w for w in wb.worksheets if w.sheet_state == "visible" and not _h(w.title).startswith("instrucciones")), None)
+        if not ws:
+            raise HTTPException(422, "El Excel no tiene hojas con datos")
+        for r in ws.iter_rows(values_only=True):
+            matriz.append(["" if v is None else (str(int(v)) if isinstance(v, float) and v == int(v) else str(v)) for v in r])
+    else:
+        t = crudo.decode("utf-8-sig", errors="replace")
+        pri = t.split("\n", 1)[0]
+        sep = ";" if pri.count(";") > pri.count(",") else ","
+        matriz = [list(r) for r in csv.reader(io.StringIO(t), delimiter=sep)]
+    pos = None
+    for i, r in enumerate(matriz[:15]):
+        hits = {_ALIAS[_h(c)] for c in r if _h(c) in _ALIAS}
+        if len(hits) >= 2 and ("modelo" in hits or "descripcion" in hits or "serie" in hits):
+            pos = i; break
+    if pos is None:
+        raise HTTPException(422, "No encontre los encabezados. Usa la plantilla: Tarima, Modelo, Descripcion, Serie, Referencia de servicio, Grado propuesto, Observaciones, Cantidad")
+    cols = {}
+    for j, c in enumerate(matriz[pos]):
+        k = _ALIAS.get(_h(c))
+        if k and k not in cols:
+            cols[k] = j
+    filas = []
+    for i, r in enumerate(matriz[pos + 1:], start=pos + 2):
+        d = {k: txt(r[j]) if j < len(r) else "" for k, j in cols.items()}
+        if any(d.values()):
+            d["_fila"] = i
+            filas.append(d)
+    return filas, [c for c in ("modelo", "serie", "grado", "tarima") if c not in cols]
+
+
+# ───────────────────────── plantilla ─────────────────────────
+@router.get("/plantilla")
+async def plantilla(u: dict = Depends(inv_user)):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Relacion"
+    ws.append([c[1] for c in COLUMNAS])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F4E79"); c.alignment = Alignment(horizontal="center")
+    for col, w in zip("ABCDEFGH", (12, 18, 38, 22, 24, 16, 40, 10)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    ins = wb.create_sheet("Instrucciones")
+    for fila in [
+        ["Relacion de equipos rehabilitados - como llenarla"], [""],
+        ["Una fila por equipo. Los equipos que vienen en la misma tarima llevan el mismo valor en Tarima (T1, T2...). Si viene suelto, deja Tarima vacia."],
+        ["Modelo o Descripcion: al menos uno. Serie: recomendada; no se repite en toda la plataforma."],
+        ["Grado propuesto: AA, A, B, C o D (opcional). El almacen confirma el grado final al recibir."],
+        ["Cantidad: solo para equipos sin serie (se crean N equipos iguales). Vacia = 1."],
+        [""], ["Grados"],
+    ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
+        ins.append(fila)
+    ins["A1"].font = Font(bold=True, size=13); ins["A8"].font = Font(bold=True); ins.column_dimensions["A"].width = 100
+    buf = io.BytesIO(); wb.save(buf)
+    return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="plantilla_equipos_rehabilitados.xlsx"'})
+
+
+# ───────────────────────── importar relacion ─────────────────────────
+async def _series_existentes(db):
+    return {txt(s).upper() for (s,) in (await db.execute(select(RehabEquipo.serie).where(RehabEquipo.serie != "", RehabEquipo.estado != "salido"))).all() if txt(s)}
+
+
+def _validar(filas, ya):
+    ok, errores, vistas = [], [], set()
+    for f in filas:
+        n = f["_fila"]
+        cant = 1
+        if txt(f.get("cantidad")):
+            try:
+                cant = int(float(txt(f["cantidad"]).replace(",", ".")))
+            except ValueError:
+                errores.append({"fila": n, "motivo": f"Cantidad no valida: {f['cantidad']}"}); continue
+            if cant < 1 or cant > 500:
+                errores.append({"fila": n, "motivo": "Cantidad fuera de rango (1 a 500)"}); continue
+        if not (txt(f.get("modelo")) or txt(f.get("descripcion"))):
+            errores.append({"fila": n, "motivo": "Falta el modelo o la descripcion"}); continue
+        g = txt(f.get("grado"))
+        if g and not norm_grado(g):
+            errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
+        serie = txt(f.get("serie")).upper()
+        if serie:
+            if cant > 1:
+                errores.append({"fila": n, "motivo": "Un equipo con serie no puede llevar cantidad mayor a 1"}); continue
+            if serie in vistas:
+                errores.append({"fila": n, "motivo": f"Serie repetida en el archivo: {serie}"}); continue
+            if serie in ya:
+                errores.append({"fila": n, "motivo": f"La serie {serie} ya esta registrada"}); continue
+            vistas.add(serie)
+        ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant})
+    return ok, errores
+
+
+@router.post("/envios/importar")
+async def importar(archivo: UploadFile = File(...), confirmar: bool = False, entrega: str = "", nota: str = "",
+                   db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Sin confirmar: solo valida y muestra la vista previa. Con confirmar=true crea el envio y sus equipos 'por recibir'."""
+    exige_gestor(u)
+    crudo = await archivo.read()
+    if len(crudo) > 8 * 1024 * 1024:
+        raise HTTPException(413, "El archivo pesa mas de 8 MB")
+    filas, faltan = _filas_archivo(archivo.filename, crudo)
+    if not filas:
+        raise HTTPException(422, "El archivo no trae equipos")
+    if len(filas) > MAX_FILAS:
+        raise HTTPException(422, f"El archivo trae {len(filas)} filas; el maximo por envio es {MAX_FILAS}")
+    ok, errores = _validar(filas, await _series_existentes(db))
+    total = sum(f["cantidad"] for f in ok)
+    tarimas = {txt(f.get("tarima")) for f in ok if txt(f.get("tarima"))}
+    vista = {"filas": len(filas), "equipos": total, "tarimas": len(tarimas), "sueltos": sum(f["cantidad"] for f in ok if not txt(f.get("tarima"))),
+             "errores": errores[:100], "total_errores": len(errores), "sin_columna": faltan,
+             "muestra": [{k: f.get(k, "") for k in ("tarima", "modelo", "descripcion", "serie", "referencia", "grado")} | {"cantidad": f["cantidad"]} for f in ok[:8]]}
+    if not confirmar:
+        return {"confirmado": False, **vista}
+    if errores:
+        raise HTTPException(422, f"Hay {len(errores)} fila(s) con error. Corrigelas en el Excel y vuelve a cargarlo.")
+    if not ok:
+        raise HTTPException(422, "No hay equipos validos para importar")
+    env = RehabEnvio(archivo=txt(archivo.filename)[:200], entrega=txt(entrega)[:120], nota=txt(nota)[:300], creado_por=u["email"], creado_en=ahora())
+    db.add(env); await db.flush()
+    env.folio = f"ENV-{env.id:04d}"
+    nuevos = []
+    for f in ok:
+        tar = txt(f.get("tarima"))
+        for _ in range(f["cantidad"]):
+            e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40],
+                            modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
+                            grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), estado="por_recibir", entrega=env.entrega,
+                            creado_por=u["email"], creado_en=ahora())
+            db.add(e); nuevos.append(e)
+    await db.flush()
+    for e in nuevos:
+        e.folio = f"REH-{e.id:06d}"
+        db.add(RehabHistorial(equipo_id=e.id, fecha=ahora(), usuario=u["email"], accion="PRECARGA", detalle=f"{env.folio} {txt(e.tarima_nombre) or 'suelto'}"))
+    await log(db, u["email"], "REHAB_IMPORTA", f"{env.folio}: {len(nuevos)} equipos de {archivo.filename}")
+    await db.commit()
+    return {"confirmado": True, "folio": env.folio, "id": env.id, **vista}
+
+
+# ───────────────────────── serializacion ─────────────────────────
+def _ser(e, en_envio=None):
+    return {"id": e.id, "folio": txt(e.folio), "envio": en_envio, "origen": txt(e.origen), "bulto": txt(e.bulto), "tarima": txt(e.tarima), "tarima_nombre": txt(e.tarima_nombre),
+            "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "serie": txt(e.serie), "referencia": txt(e.referencia),
+            "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
+            "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
+            "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "creado_en": iso(e.creado_en),
+            "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
+
+
+async def _folios_envio(db):
+    return {i: f for i, f in (await db.execute(select(RehabEnvio.id, RehabEnvio.folio))).all()}
+
+
+def _hist(db, e, u, accion, detalle=""):
+    db.add(RehabHistorial(equipo_id=e.id, fecha=ahora(), usuario=u["email"], accion=accion, detalle=txt(detalle)[:400]))
+
+
+# ───────────────────────── envios ─────────────────────────
+@router.get("/envios")
+async def envios(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    por = defaultdict(lambda: defaultdict(int))
+    for env_id, est, n in (await db.execute(select(RehabEquipo.envio_id, RehabEquipo.estado, func.count()).group_by(RehabEquipo.envio_id, RehabEquipo.estado))).all():
+        por[env_id][est] += n
+    out = []
+    for r in (await db.execute(select(RehabEnvio).order_by(RehabEnvio.id.desc()).limit(100))).scalars():
+        c = por[r.id]
+        tot = sum(c.values())
+        out.append({"id": r.id, "folio": r.folio, "archivo": txt(r.archivo), "entrega": txt(r.entrega), "nota": txt(r.nota), "creado_por": txt(r.creado_por), "creado_en": iso(r.creado_en),
+                    "total": tot, "por_recibir": c["por_recibir"], "ubicados": c["ubicado"], "faltantes": c["faltante"], "salidos": c["salido"],
+                    "abierto": (c["por_recibir"] + c["faltante"]) > 0})
+    return {"envios": out}
+
+
+@router.get("/envios/{eid}")
+async def envio(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    env = await db.get(RehabEnvio, eid)
+    if not env:
+        raise HTTPException(404, "Envio no encontrado")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.envio_id == eid).order_by(RehabEquipo.id))).scalars().all()
+    tar = {}
+    for e in eqs:
+        k = txt(e.tarima) or f"suelto-{e.id}"
+        t = tar.setdefault(k, {"tarima": txt(e.tarima), "nombre": txt(e.tarima_nombre) or "Suelto", "bulto": txt(e.bulto), "equipos": []})
+        t["equipos"].append(_ser(e, env.folio))
+    lista = list(tar.values())
+    for t in lista:
+        est = {x["estado"] for x in t["equipos"]}
+        t["pendiente"] = bool(est & {"por_recibir", "faltante"})
+        t["ubicacion"] = next((x["ubicacion"] for x in t["equipos"] if x["ubicacion"]), "")
+    return {"envio": {"id": env.id, "folio": env.folio, "archivo": txt(env.archivo), "entrega": txt(env.entrega), "creado_en": iso(env.creado_en)}, "tarimas": lista}
+
+
+# ───────────────────────── sugerencia de ubicacion ─────────────────────────
+async def sugerir_ubicacion(db, u, grado, esp=1, maximo=8, quitar=(), completo=False):
+    """Mejores ubicaciones para un equipo/tarima de `grado`: zona del grado, espacio libre (Odoo + rehabilitados),
+    sin mezclar grados en una ubicacion, cerca de equipos del mismo grado."""
+    zonas = ZONAS_GRADO.get(grado) or ()
+    cfg = await cargar_cfg(db)
+    odoo = defaultdict(int)
+    for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
+        odoo[txt(e.codigo)] += 1
+    reh = await ocupacion_rehab(db)
+    mismo_rack = {(txt(x.bodega), txt(x.rack)) for x in await ubs_visibles(db, u) if grado and grado in reh.get(txt(x.codigo), {}).get("grados", set())}
+    opciones, descartadas = [], defaultdict(int)
+    for x in await ubs_visibles(db, u):
+        if not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
+            continue
+        cod, b, r, n, z = txt(x.codigo), txt(x.bodega), txt(x.rack), txt(x.nivel), txt(x.zona).upper()
+        if cod in quitar:
+            continue
+        o = reh.get(cod, {"esp": 0, "grados": set(), "n": 0})
+        v = resolver_nivel(cfg, b, r, n)
+        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+        libres = cap - odoo.get(cod, 0) - o["esp"]
+        if libres < esp:
+            descartadas["sin espacio"] += 1; continue
+        if o["grados"] and grado not in o["grados"]:
+            descartadas["otro grado en la ubicacion"] += 1; continue
+        razones, pts = [], 0
+        if grado == "D" and AREA_D:
+            if any(cod.upper().startswith(p) for p in AREA_D):
+                pts += 120; razones.append("Area de no venta")
+            else:
+                descartadas["fuera del area de no venta"] += 1; continue
+        elif zonas and z == zonas[0]:
+            pts += 100; razones.append(f"Zona {z}")
+        elif zonas and z in zonas:
+            pts += 60; razones.append(f"Zona {z} (alternativa para el grado {grado})")
+        else:
+            pts += 10; razones.append(f"Zona {z or 'sin zona'} (no es la del grado {grado})")
+        if grado in o["grados"]:
+            pts += 20; razones.append(f"Ya hay equipos grado {grado} aqui")
+        elif (b, r) in mismo_rack:
+            pts += 8; razones.append(f"Mismo rack que otros {grado}")
+        if odoo.get(cod, 0):
+            pts -= 5; razones.append("Comparte con mercancia de Odoo")
+        if grado in ("AA", "A") and n in ("1", "2"):
+            pts += 5; razones.append(f"Nivel {n}, facil acceso")
+        if libres < cap:
+            pts += 4; razones.append("Completa una ubicacion usada")
+        opciones.append({"codigo": cod, "bodega": b, "rack": r, "lado": txt(x.lado), "tramo": txt(x.tramo), "nivel": n, "zona": z, "libres": libres,
+                         "razones": razones, "puntaje": pts, "_r": _rack_num(r)})
+    opciones.sort(key=lambda o: (-o["puntaje"], o["_r"], o["codigo"]))
+    for o in opciones:
+        o.pop("_r")
+    avisos = []
+    if grado == "D" and not AREA_D:
+        avisos.append("Los D van a un area de no venta. Define la variable REHAB_AREA_D (prefijos de ubicaciones) para sugerirla; por ahora se sugiere zona BRONCE: confirma con el supervisor")
+    return {"grado": grado, "espacios": esp, "avisos": avisos, "opciones": opciones if completo else opciones[:max(1, min(maximo, 20))], "candidatas": len(opciones), "descartadas": dict(descartadas)}
+
+
+@router.get("/sugerir")
+async def sugerir(grado: str, espacios_necesarios: int = 1, maximo: int = 8, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    g = norm_grado(grado)
+    if not g:
+        raise HTTPException(422, "Grado no valido: usa AA, A, B, C o D")
+    return await sugerir_ubicacion(db, u, g, max(1, espacios_necesarios), maximo)
+
+
+@router.get("/tarima")
+async def tarima(envio_id: int, tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Equipos de una tarima (o de un suelto) pendientes de recibir, y la sugerencia para el grado mas bajo que traiga."""
+    q = select(RehabEquipo).where(RehabEquipo.envio_id == envio_id)
+    q = q.where(RehabEquipo.tarima == tarima) if tarima else q.where(RehabEquipo.id == equipo_id)
+    eqs = (await db.execute(q.order_by(RehabEquipo.id))).scalars().all()
+    if not eqs:
+        raise HTTPException(404, "No encontre esa tarima")
+    folios = await _folios_envio(db)
+    pend = [e for e in eqs if e.estado in ("por_recibir", "faltante")]
+    grado = peor_grado([e.grado or e.grado_servicio for e in pend]) or "B"
+    esp = espacios({e.tarima for e in pend if e.tarima}, sum(1 for e in pend if not e.tarima)) or 1
+    sug = await sugerir_ubicacion(db, u, grado, esp)
+    return {"equipos": [_ser(e, folios.get(e.envio_id)) for e in eqs], "grado_sugerencia": grado, "sugerencia": sug,
+            "avisos": (["La tarima trae grados distintos: la sugerencia usa el mas bajo"] if len({e.grado_servicio for e in pend if e.grado_servicio}) > 1 else [])}
+
+
+# ───────────────────────── recibir y ubicar ─────────────────────────
+def _revisar_ficha(d, grado):
+    if grado in GRADOS_NOTA and len(txt(d.get("condicion"))) < 3:
+        raise HTTPException(422, f"Grado {grado}: la nota de condicion es obligatoria")
+
+
+async def _ubicacion_valida(db, u, escaneada):
+    esc = re.sub(r"[^A-Z0-9]", "", txt(escaneada).upper())
+    ub = next((x for x in await ubs_visibles(db, u) if re.sub(r"[^A-Z0-9]", "", txt(x.codigo).upper()) == esc), None) if esc else None
+    if not ub:
+        raise HTTPException(404, "No reconozco esa ubicacion en tus almacenes. Escanea la etiqueta del rack o pidele ayuda al supervisor")
+    return ub
+
+
+async def _colocar(db, u, equipos, ub, grado_ref, esp, motivo):
+    """Valida espacio, mezcla de grados y motivo de desvio; devuelve la sugerida."""
+    sug = await sugerir_ubicacion(db, u, grado_ref, esp, completo=True)
+    sugerida = sug["opciones"][0]["codigo"] if sug["opciones"] else ""
+    cod = txt(ub.codigo)
+    if cod not in {o["codigo"] for o in sug["opciones"]}:
+        reh = await ocupacion_rehab(db)
+        o = reh.get(cod, {"esp": 0, "grados": set()})
+        if o["grados"] and grado_ref not in o["grados"]:
+            raise HTTPException(409, f"Esa ubicacion ya tiene equipos grado {', '.join(sorted(o['grados']))}: no se mezclan grados")
+        raise HTTPException(409, "Esa ubicacion no tiene espacio libre para este grado")
+    if cod != sugerida and len(txt(motivo)) < 3:
+        raise HTTPException(409, "Es otra ubicacion distinta a la sugerida: indica el motivo (ocupada, danada, indicacion del jefe de almacen)")
+    return sugerida
+
+
+@router.post("/recibir")
+async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Confirma la llegada de los equipos de una tarima (o sueltos) de un envio, fija su grado final y los ubica.
+    body: {equipos:[{id, llego, grado, condicion}], escaneada, motivo}. Los que no llegaron quedan 'faltante'."""
+    items = body.get("equipos") or []
+    ids = [int(i.get("id")) for i in items if i.get("id")]
+    if not ids:
+        raise HTTPException(422, "No hay equipos que recibir")
+    eqs = {e.id: e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(ids)))).scalars()}
+    llegan, faltan = [], []
+    for i in items:
+        e = eqs.get(int(i.get("id") or 0))
+        if not e:
+            raise HTTPException(404, "Uno de los equipos no existe")
+        if e.estado not in ("por_recibir", "faltante"):
+            raise HTTPException(409, f"{e.folio} ya esta {e.estado}")
+        if i.get("llego"):
+            g = norm_grado(i.get("grado"))
+            if not g:
+                raise HTTPException(422, f"{e.folio}: indica el grado (AA, A, B, C o D)")
+            _revisar_ficha(i, g)
+            llegan.append((e, g, txt(i.get("condicion"))))
+        else:
+            faltan.append(e)
+    for e in faltan:
+        e.estado = "faltante"; _hist(db, e, u, "FALTANTE", "No llego con la tarima")
+    if not llegan:
+        await db.commit()
+        return {"recibidos": 0, "faltantes": len(faltan)}
+    ub = await _ubicacion_valida(db, u, body.get("escaneada"))
+    grado_ref = peor_grado([g for _, g, _ in llegan])
+    esp = espacios({e.tarima for e, _, _ in llegan if e.tarima}, sum(1 for e, _, _ in llegan if not e.tarima)) or 1
+    sugerida = await _colocar(db, u, llegan, ub, grado_ref, esp, body.get("motivo"))
+    for e, g, cond in llegan:
+        if txt(e.grado_servicio) and e.grado_servicio != g:
+            _hist(db, e, u, "GRADO", f"Servicio propuso {e.grado_servicio}, almacen confirma {g}")
+        e.grado, e.condicion, e.estado, e.ubicacion, e.sugerida = g, cond, "ubicado", txt(ub.codigo), sugerida
+        e.motivo = txt(body.get("motivo")) if txt(ub.codigo) != sugerida else ""
+        e.recibido_por, e.recibido_en = u["email"], ahora()
+        _hist(db, e, u, "UBICADO", f"{ub.codigo} (sugerida {sugerida}) grado {g}")
+    await log(db, u["email"], "REHAB_RECIBE", f"{len(llegan)} equipos -> {ub.codigo} grado {grado_ref}")
+    await db.commit()
+    return {"recibidos": len(llegan), "faltantes": len(faltan), "ubicacion": txt(ub.codigo), "sugerida": sugerida, "coincide": txt(ub.codigo) == sugerida}
+
+
+@router.post("/equipos")
+async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Alta directa en almacen (equipo suelto, sin relacion, o sobrante de un envio). body: {bulto, tarima, envio_id?, entrega, escaneada, motivo,
+    equipos:[{modelo, descripcion, serie, referencia, grado, condicion, cantidad}]}"""
+    items = body.get("equipos") or []
+    if not items:
+        raise HTTPException(422, "Agrega al menos un equipo")
+    bulto = "tarima" if txt(body.get("bulto")) == "tarima" else "suelto"
+    ya = await _series_existentes(db)
+    nuevos, series = [], set()
+    for i in items:
+        g = norm_grado(i.get("grado"))
+        if not g:
+            raise HTTPException(422, "Indica el grado de cada equipo (AA, A, B, C o D)")
+        if not (txt(i.get("modelo")) or txt(i.get("descripcion"))):
+            raise HTTPException(422, "Cada equipo necesita modelo o descripcion")
+        _revisar_ficha(i, g)
+        serie = txt(i.get("serie")).upper()
+        if serie and (serie in ya or serie in series):
+            raise HTTPException(409, f"La serie {serie} ya esta registrada")
+        series.add(serie)
+        cant = max(1, min(int(i.get("cantidad") or 1), 200)) if not serie else 1
+        nuevos += [(i, g, serie)] * cant
+    envio_id = int(body["envio_id"]) if body.get("envio_id") else None
+    env = await db.get(RehabEnvio, envio_id) if envio_id else None
+    if envio_id and not env:
+        raise HTTPException(404, "Envio no encontrado")
+    ub = await _ubicacion_valida(db, u, body.get("escaneada"))
+    grado_ref = peor_grado([g for _, g, _ in nuevos])
+    esp = (1 if bulto == "tarima" else espacios(set(), len(nuevos))) or 1
+    sugerida = await _colocar(db, u, nuevos, ub, grado_ref, esp, body.get("motivo"))
+    etiqueta = txt(body.get("tarima"))[:40]
+    base = (env.folio if env else "MAN") + "/" + (etiqueta or ahora().strftime("%d%H%M%S"))
+    creados = []
+    for i, g, serie in nuevos:
+        e = RehabEquipo(envio_id=envio_id, origen="sobrante" if env else "manual", bulto=bulto, tarima=base if bulto == "tarima" else "", tarima_nombre=etiqueta,
+                        modelo=txt(i.get("modelo"))[:80], descripcion=txt(i.get("descripcion"))[:250], serie=serie[:80], referencia=txt(i.get("referencia"))[:80],
+                        grado=g, condicion=txt(i.get("condicion")), estado="ubicado", ubicacion=txt(ub.codigo), sugerida=sugerida,
+                        motivo=txt(body.get("motivo")) if txt(ub.codigo) != sugerida else "", entrega=txt(body.get("entrega"))[:120],
+                        recibido_por=u["email"], recibido_en=ahora(), creado_por=u["email"], creado_en=ahora())
+        db.add(e); creados.append(e)
+    await db.flush()
+    for e in creados:
+        e.folio = f"REH-{e.id:06d}"
+        _hist(db, e, u, "ALTA", f"{'Sobrante de ' + env.folio if env else 'Alta manual'}; {ub.codigo} grado {e.grado}")
+    await log(db, u["email"], "REHAB_ALTA", f"{len(creados)} equipos -> {ub.codigo}")
+    await db.commit()
+    return {"creados": len(creados), "folios": [e.folio for e in creados], "ubicacion": txt(ub.codigo), "sugerida": sugerida, "coincide": txt(ub.codigo) == sugerida}
+
+
+# ───────────────────────── inventario ─────────────────────────
+@router.get("/equipos")
+async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = "", limite: int = 400, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    stmt = select(RehabEquipo)
+    if estado:
+        stmt = stmt.where(RehabEquipo.estado == estado)
+    else:
+        stmt = stmt.where(RehabEquipo.estado != "salido")
+    if norm_grado(grado):
+        stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
+    if txt(q):
+        t = f"%{txt(q)}%"
+        stmt = stmt.where(RehabEquipo.modelo.ilike(t) | RehabEquipo.serie.ilike(t) | RehabEquipo.folio.ilike(t) | RehabEquipo.descripcion.ilike(t) | RehabEquipo.ubicacion.ilike(t) | RehabEquipo.referencia.ilike(t))
+    filas = (await db.execute(stmt.order_by(RehabEquipo.id.desc()).limit(max(1, min(limite, 1000))))).scalars().all()
+    bod = {txt(x.codigo): txt(x.bodega) for x in await ubs_visibles(db, u)}
+    folios = await _folios_envio(db)
+    out = []
+    for e in filas:
+        if bodega and bod.get(txt(e.ubicacion)) != bodega:
+            continue
+        d = _ser(e, folios.get(e.envio_id)); d["bodega"] = bod.get(txt(e.ubicacion), "")
+        d["dias"] = (ahora() - e.recibido_en).days if e.recibido_en and e.estado == "ubicado" else None
+        out.append(d)
+    return {"equipos": out}
+
+
+@router.get("/resumen")
+async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido"))).scalars().all()
+    bod = {txt(x.codigo): txt(x.bodega) for x in await ubs_visibles(db, u)}
+    por_grado, por_bodega = defaultdict(int), defaultdict(int)
+    ub = [e for e in eqs if e.estado == "ubicado"]
+    for e in ub:
+        por_grado[e.grado or "?"] += 1
+        por_bodega[bod.get(txt(e.ubicacion), "Sin mapa")] += 1
+    dias = [(ahora() - e.recibido_en).days for e in ub if e.recibido_en]
+    viejos = sorted([e for e in ub if e.recibido_en], key=lambda e: e.recibido_en)[:5]
+    dif = [e for e in ub if e.sugerida and e.ubicacion != e.sugerida]
+    return {"ubicados": len(ub), "por_recibir": sum(1 for e in eqs if e.estado == "por_recibir"), "faltantes": sum(1 for e in eqs if e.estado == "faltante"),
+            "por_grado": {g: por_grado.get(g, 0) for g in GRADOS} | ({"?": por_grado["?"]} if por_grado.get("?") else {}), "por_bodega": dict(por_bodega),
+            "dias_promedio": round(sum(dias) / len(dias), 1) if dias else None,
+            "mas_antiguos": [{"folio": e.folio, "modelo": e.modelo, "grado": e.grado, "dias": (ahora() - e.recibido_en).days, "ubicacion": e.ubicacion} for e in viejos],
+            "distinta_a_sugerida": len(dif), "mas_de_30_dias": sum(1 for d in dias if d > 30)}
+
+
+@router.get("/equipos/{eid}/historial")
+async def historial(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    e = await db.get(RehabEquipo, eid)
+    if not e:
+        raise HTTPException(404, "Equipo no encontrado")
+    h = (await db.execute(select(RehabHistorial).where(RehabHistorial.equipo_id == eid).order_by(RehabHistorial.id.desc()))).scalars().all()
+    return {"equipo": _ser(e), "historial": [{"fecha": iso(x.fecha), "usuario": txt(x.usuario), "accion": txt(x.accion), "detalle": txt(x.detalle)} for x in h]}
+
+
+# ───────────────────────── supervisor: grado, ubicacion, salida ─────────────────────────
+async def _eq(db, eid):
+    e = await db.get(RehabEquipo, eid)
+    if not e:
+        raise HTTPException(404, "Equipo no encontrado")
+    return e
+
+
+@router.put("/equipos/{eid}/grado")
+async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    e = await _eq(db, eid)
+    g, motivo = norm_grado(body.get("grado")), txt(body.get("motivo"))
+    if not g:
+        raise HTTPException(422, "Grado no valido: usa AA, A, B, C o D")
+    if len(motivo) < 3:
+        raise HTTPException(422, "Indica el motivo del cambio de grado")
+    if g == e.grado:
+        raise HTTPException(409, "Ya tiene ese grado")
+    if g in GRADOS_NOTA and len(txt(body.get("condicion") or e.condicion)) < 3:
+        raise HTTPException(422, f"Grado {g}: la nota de condicion es obligatoria")
+    if e.estado == "ubicado":
+        otros = (await db.execute(select(RehabEquipo).where(RehabEquipo.ubicacion == e.ubicacion, RehabEquipo.estado == "ubicado", RehabEquipo.id != e.id, RehabEquipo.grado != g))).scalars().all()
+        if otros:
+            raise HTTPException(409, f"En {e.ubicacion} hay equipos de otro grado: reubica primero (no se mezclan grados)")
+    ant = e.grado
+    e.grado = g
+    if txt(body.get("condicion")):
+        e.condicion = txt(body["condicion"])
+    _hist(db, e, u, "GRADO", f"{ant or '-'} -> {g}: {motivo}")
+    await log(db, u["email"], "REHAB_GRADO", f"{e.folio} {ant}->{g}")
+    await db.commit()
+    return _ser(e)
+
+
+@router.put("/equipos/{eid}/ubicacion")
+async def reubicar(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    e = await _eq(db, eid)
+    if e.estado != "ubicado":
+        raise HTTPException(409, "Solo se reubica un equipo ya ubicado")
+    motivo = txt(body.get("motivo"))
+    if len(motivo) < 3:
+        raise HTTPException(422, "Indica el motivo del cambio de ubicacion")
+    ub = await _ubicacion_valida(db, u, body.get("escaneada"))
+    if txt(ub.codigo) == e.ubicacion:
+        raise HTTPException(409, "Ya esta en esa ubicacion")
+    opciones = {o["codigo"] for o in (await sugerir_ubicacion(db, u, e.grado, 1, completo=True))["opciones"]}
+    if txt(ub.codigo) not in opciones:
+        raise HTTPException(409, "Esa ubicacion no tiene espacio o ya tiene otro grado")
+    ant = e.ubicacion
+    e.ubicacion = txt(ub.codigo)
+    _hist(db, e, u, "REUBICA", f"{ant} -> {e.ubicacion}: {motivo}")
+    await log(db, u["email"], "REHAB_REUBICA", f"{e.folio} {ant}->{e.ubicacion}")
+    await db.commit()
+    return _ser(e)
+
+
+@router.post("/equipos/{eid}/salida")
+async def salida(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    e = await _eq(db, eid)
+    if e.estado == "salido":
+        raise HTTPException(409, "Ya tiene salida")
+    motivo = txt(body.get("motivo"))
+    if len(motivo) < 3:
+        raise HTTPException(422, "Indica el motivo de la salida (venta, regreso a Servicio, baja, traslado)")
+    ant = e.ubicacion
+    e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "salido", motivo[:200], txt(body.get("referencia"))[:80], u["email"], ahora()
+    e.migrado_odoo = bool(body.get("migrado_odoo"))
+    _hist(db, e, u, "SALIDA", f"{motivo}; ref {txt(body.get('referencia')) or '-'}; estaba en {ant or '-'}")
+    await log(db, u["email"], "REHAB_SALIDA", f"{e.folio} {motivo}")
+    await db.commit()
+    return _ser(e)
+
+
+@router.get("/exportar")
+async def exportar(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """CSV de lo que hay en almacen (para cargar a Odoo cuando se den de alta)."""
+    from routers.inventario import archivo_csv
+    filas = [["folio", "modelo", "descripcion", "serie", "grado", "estado", "ubicacion", "tarima", "referencia_servicio", "recibido_en", "condicion"]]
+    for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido").order_by(RehabEquipo.id))).scalars():
+        filas.append([e.folio, e.modelo, e.descripcion, e.serie, e.grado, e.estado, e.ubicacion, e.tarima_nombre, e.referencia, iso(e.recibido_en), txt(e.condicion).replace("\n", " ")])
+    return archivo_csv("equipos_rehabilitados.csv", filas)

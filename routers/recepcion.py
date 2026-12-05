@@ -184,6 +184,9 @@ async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(
         usadas = defaultdict(int)
         for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
             usadas[txt(e.codigo)] += 1
+        from services.rehab_core import ocupacion_rehab
+        for c_, o_ in (await ocupacion_rehab(db)).items():
+            usadas[c_] += o_["esp"]
         for x in (await db.execute(select(InvUbicacion).where(InvUbicacion.bodega == o["bodega"], InvUbicacion.rack == o["rack"], InvUbicacion.lado == o["lado"]))).scalars():
             if x not in visibles:
                 continue
@@ -274,6 +277,9 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
     usadas = defaultdict(int)
     for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
         usadas[txt(e.codigo)] += 1
+    from services.rehab_core import ocupacion_rehab
+    for c_, o_ in (await ocupacion_rehab(db)).items():
+        usadas[c_] += o_["esp"]
     zonas, plano = defaultdict(lambda: [0, 0]), set()
     for x in vis:
         plano.add(txt(x.codigo))

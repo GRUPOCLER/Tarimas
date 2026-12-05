@@ -276,6 +276,9 @@ async def sugerir(sku: str, piezas: int = 1, capas: int = 1, maximo: int = 5, db
     ocupadas, mismo, mismo_rack = defaultdict(int), set(), set()
     for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
         ocupadas[txt(e.codigo)] += 1       # una linea de producto = una tarima (supuesto)
+    from services.rehab_core import ocupacion_rehab        # equipos rehabilitados (aun sin Odoo) tambien ocupan espacio
+    for c, o in (await ocupacion_rehab(db)).items():
+        ocupadas[c] += o["esp"]
         if txt(e.producto).upper() == sku:
             mismo.add(txt(e.codigo))
     ubs = [x for x in await ubs_visibles(db, u) if txt(x.bodega) and (not txt(x.tipo) or txt(x.tipo) == "rack")]

@@ -137,13 +137,17 @@ async def api_mapa(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_use
     from routers.acomodo import cargar_cfg, resolver_nivel, TARIMAS_POR_DEFECTO
     cfg = await cargar_cfg(db)
     ex = await exist_por_codigo(db)
+    from services.rehab_core import ocupacion_rehab
+    reh = await ocupacion_rehab(db)
     items = []
     for r in (await db.execute(select(InvUbicacion))).scalars():
         prods = ex.get(txt(r.codigo), [])
+        rh = reh.get(txt(r.codigo))
         v = resolver_nivel(cfg, txt(r.bodega), txt(r.rack), txt(r.nivel))
         cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(r.capacidad) if r.capacidad else TARIMAS_POR_DEFECTO)
         items.append({"c": txt(r.codigo), "b": txt(r.bodega), "r": txt(r.rack), "v": txt(r.nivel), "m": txt(r.tramo), "l": txt(r.lado), "z": txt(r.zona), "x": pos(r.x), "y": pos(r.y), "w": pos(r.ancho), "h": pos(r.alto),
-                      "t": txt(r.tipo), "s": sum(p["cantidad"] for p in prods), "n": len(prods), "k": cap})
+                      "t": txt(r.tipo), "s": sum(p["cantidad"] for p in prods), "n": len(prods) + (rh["esp"] if rh else 0), "k": cap,
+                      **({"rh": rh["n"], "g": sorted(rh["grados"])} if rh else {})})
     return {"items": items, "sync": await estado_sync(db)}
 
 

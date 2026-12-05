@@ -756,3 +756,60 @@ class GuiaEnvio(Base):
     hoja       = Column(String(40))
     recibida_en= Column(DateTime, server_default=func.now())
     actualizada_en = Column(DateTime, server_default=func.now())
+
+
+# ── EQUIPOS REHABILITADOS (Servicio y Garantia -> almacen, aun sin Odoo) ──
+class RehabEnvio(Base):
+    """Relacion de equipos que Servicio y Garantia manda al almacen (Excel precargado). Registro propio; Odoo no se toca."""
+    __tablename__ = "rehab_envios"
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    folio      = Column(String(20), unique=True, index=True)      # ENV-0001
+    archivo    = Column(String(200))
+    entrega    = Column(String(120))                               # quien entrega por Servicio
+    nota       = Column(String(300))
+    creado_por = Column(String(60))
+    creado_en  = Column(DateTime)
+
+
+class RehabEquipo(Base):
+    """Un equipo rehabilitado. estado: por_recibir | ubicado | faltante | salido. La tarima solo agrupa (varios equipos, una ubicacion)."""
+    __tablename__ = "rehab_equipos"
+    id             = Column(Integer, primary_key=True, autoincrement=True)
+    folio          = Column(String(20), unique=True, index=True)   # REH-000001
+    envio_id       = Column(Integer, index=True)
+    origen         = Column(String(10), default="relacion")        # relacion | manual | sobrante
+    bulto          = Column(String(10), default="suelto")          # tarima | suelto
+    tarima         = Column(String(60), index=True)                # llave de tarima (ENV-0001/T1); vacio = suelto
+    tarima_nombre  = Column(String(40))                            # como la nombro Servicio
+    modelo         = Column(String(80), index=True)
+    descripcion    = Column(String(250))
+    serie          = Column(String(80), index=True)
+    referencia     = Column(String(80))                            # folio / orden de servicio
+    grado_servicio = Column(String(3))                             # propuesta de Servicio
+    grado          = Column(String(3), index=True)                 # el que confirma el almacen
+    condicion      = Column(Text)
+    obs_servicio   = Column(Text)
+    estado         = Column(String(12), default="por_recibir", index=True)
+    ubicacion      = Column(String(60), index=True)
+    sugerida       = Column(String(60))
+    motivo         = Column(String(200))                           # si la ubicacion no es la sugerida
+    entrega        = Column(String(120))
+    recibido_por   = Column(String(60))
+    recibido_en    = Column(DateTime)
+    salida_motivo  = Column(String(200))
+    salida_ref     = Column(String(80))
+    salida_por     = Column(String(60))
+    salida_en      = Column(DateTime)
+    migrado_odoo   = Column(Boolean, default=False)
+    creado_por     = Column(String(60))
+    creado_en      = Column(DateTime)
+
+
+class RehabHistorial(Base):
+    __tablename__ = "rehab_historial"
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    equipo_id = Column(Integer, index=True)
+    fecha     = Column(DateTime)
+    usuario   = Column(String(60))
+    accion    = Column(String(30))
+    detalle   = Column(String(400))
