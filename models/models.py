@@ -307,6 +307,8 @@ class OrdenVenta(Base):
     asig_prep        = Column(String(50), index=True)
     asig_prep_en     = Column(DateTime)
     asig_prep_por    = Column(String(50))
+    # OV ligada: si esta OV es complemento de otra, aqui va el num_ov de la principal (cada OV conserva sus lineas y su flujo)
+    complemento_de   = Column(String(30), index=True)
 
 
 class OVLinea(Base):

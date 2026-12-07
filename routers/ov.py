@@ -157,7 +157,7 @@ def _ov_ser(ov: OrdenVenta, lineas, ahora=None, ncajas=0) -> dict:
         "entrega_en": _iso(ov.entrega_en), "entrega_por": ov.entrega_por,
         "factura_folio": ov.factura_folio, "factura_uuid": ov.factura_uuid,
         "factura_fecha": ov.factura_fecha, "factura_en": _iso(ov.factura_en), "factura_por": ov.factura_por,
-        "cajas": ncajas,
+        "cajas": ncajas, "complemento_de": ov.complemento_de or "",
         "progreso": _prog(lineas),
         "asig_surtido": ov.asig_surtido, "asig_surtido_en": _iso(ov.asig_surtido_en), "asig_surtido_por": ov.asig_surtido_por,
         "asig_prep": ov.asig_prep, "asig_prep_en": _iso(ov.asig_prep_en), "asig_prep_por": ov.asig_prep_por,
@@ -359,6 +359,7 @@ async def _crear_ov(db, user, o: dict, pdf: Optional[bytes] = None, nombre_pdf: 
     if not num or not partidas:
         raise HTTPException(400, "Falta el número de OV o las partidas.")
     ya = await db.get(OrdenVenta, num)
+    enlace_previo = ya.complemento_de if ya else None
     if ya:
         if ya.estatus not in ("recibida", "cancelada"):
             raise HTTPException(409, f"La OV {num} ya está en el sistema ({ya.estatus.replace('_', ' ')}). No se puede cargar de nuevo; si cambió en SAP, cancélala y vuelve a cargarla.")
@@ -375,7 +376,7 @@ async def _crear_ov(db, user, o: dict, pdf: Optional[bytes] = None, nombre_pdf: 
         fecha_cancelacion=o.get("fecha_cancelacion"), referencia=o.get("referencia"),
         notas_json=json.dumps(o.get("notas") or [], ensure_ascii=False), permite_parcial=bool(o.get("permite_parcial")),
         almacen=(partidas[0].get("almacen") or ""), moneda=o.get("moneda"), total=o.get("total") or 0,
-        estatus="recibida", estatus_desde=ahora, creado_en=ahora, creado_por=user["sub"],
+        estatus="recibida", estatus_desde=ahora, creado_en=ahora, creado_por=user["sub"], complemento_de=enlace_previo,
     )
     db.add(ov)
     await db.flush()
@@ -501,6 +502,8 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     ubic = await _ubicaciones(db, ls)
     d["lineas"] = [{**_l(l), "ubicacion": ubic.get(l.codigo_norm, "")} for l in ls]
     d["fotos"] = await _fotos_lista(db, ov.id)
+    d["complementos"] = [{"num_ov": o.num_ov, "estatus": o.estatus, "cliente": o.cliente, "fecha_ov": o.fecha_ov, "piezas": sum(l.cantidad or 0 for l in await _lineas(db, o.id))}
+                         for o in (await db.execute(select(OrdenVenta).where(OrdenVenta.complemento_de == ov.id).order_by(OrdenVenta.num_ov))).scalars()]
     d["cajas_detalle"] = cajas_ser
     cr = (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov.id, OVCorreccion.estatus.in_(("pendiente", "aprobada"))).order_by(OVCorreccion.id.desc()))).scalars().first()
     d["correccion"] = {"id": cr.id, "estatus": cr.estatus, "solicitado_por": cr.solicitado_por, "solicitado_en": _iso(cr.solicitado_en), "motivo": cr.motivo,
@@ -1124,6 +1127,57 @@ async def prep_terminar(ov_id: str, body: CantidadIn = None, db: AsyncSession = 
     return {"ov": _ov_ser(ov, ls)}
 
 
+# ───────────────────────── OV complemento (dos OV ligadas) ─────────────────────────
+class ComplementoIn(BaseModel):
+    principal: str
+    forzar: bool = False      # permite ligar OV de clientes distintos
+    motivo: Optional[str] = None
+
+
+@router.post("/{ov_id}/complemento")
+async def ligar_complemento(ov_id: str, body: ComplementoIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Marca esta OV como complemento de otra. Cada OV conserva sus lineas, cajas y flujo; solo quedan ligadas y se ven juntas."""
+    _exigir(user, *ROLES_JEFE)
+    ov = await _get_ov(db, ov_id)
+    pid = body.principal.strip()
+    if not pid or pid == ov.id:
+        raise HTTPException(400, "Indica la OV principal (distinta a esta).")
+    ppal = await db.get(OrdenVenta, pid)
+    if not ppal:
+        raise HTTPException(404, f"No existe la OV {pid}. Cárgala primero.")
+    if ov.estatus == "cancelada" or ppal.estatus == "cancelada":
+        raise HTTPException(409, "No se puede ligar una OV cancelada.")
+    if ppal.complemento_de:
+        raise HTTPException(409, f"La OV {pid} ya es complemento de {ppal.complemento_de}. Liga esta OV a {ppal.complemento_de}.")
+    hijas = (await db.execute(select(func.count()).select_from(OrdenVenta).where(OrdenVenta.complemento_de == ov.id))).scalar()
+    if hijas:
+        raise HTTPException(409, f"La OV {ov.num_ov} ya tiene complementos; no puede ser complemento de otra.")
+    if ov.complemento_de and ov.complemento_de != ppal.id:
+        raise HTTPException(409, f"La OV {ov.num_ov} ya es complemento de {ov.complemento_de}. Desliga primero.")
+    if not body.forzar and (ov.cliente_codigo or ov.cliente) != (ppal.cliente_codigo or ppal.cliente):
+        raise HTTPException(409, f"Los clientes no coinciden ({ov.cliente} / {ppal.cliente}). Si es correcto, confirma para ligarlas.")
+    ov.complemento_de = ppal.id
+    _bit(db, ov.id, user, "ligar_complemento", body.motivo or f"Complemento de {ppal.num_ov}")
+    _bit(db, ppal.id, user, "ligar_complemento", body.motivo or f"Se ligó {ov.num_ov} como su complemento")
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
+@router.delete("/{ov_id}/complemento")
+async def desligar_complemento(ov_id: str, motivo: Optional[str] = None, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    _exigir(user, *ROLES_JEFE)
+    ov = await _get_ov(db, ov_id)
+    if not ov.complemento_de:
+        raise HTTPException(409, "Esta OV no es complemento de otra.")
+    ppal = ov.complemento_de
+    ov.complemento_de = None
+    _bit(db, ov.id, user, "desligar_complemento", motivo or f"Dejó de ser complemento de {ppal}")
+    if await db.get(OrdenVenta, ppal):
+        _bit(db, ppal, user, "desligar_complemento", motivo or f"Se desligó el complemento {ov.num_ov}")
+    await db.commit()
+    return await _detalle(db, ov, user)
+
+
 # ───────────────────────── etiquetas de caja ─────────────────────────
 def _barcode_url(data: str, height: int = 50) -> str:
     import urllib.parse
@@ -1137,6 +1191,7 @@ def _etq(d: dict, caja: dict, total: int) -> dict:
     ov = d["num_ov"]
     cod_caja = f"{ov}-C{caja['numero']}"
     prods = [{"clave": i["codigo"], "descripcion": i["descripcion"], "cantidad_total": i["cantidad"]} for i in caja["items"]]
+    resumen = {"piezas": sum(i["cantidad"] for i in caja["items"]), "partidas": len({i["codigo"] for i in caja["items"]})}
     ciudad = d.get("destino_ciudad") or ""
     return {
         "id_tarima": f"{ov}-C{caja['numero']}", "id_caja": caja["id"], "tipo_bulto": "caja",
@@ -1146,7 +1201,8 @@ def _etq(d: dict, caja: dict, total: int) -> dict:
         "doc_principal": "OV", "sin_palet": True, "referencia": d.get("referencia") or "",
         "peso_neto_kg": peso, "peso_palet_kg": 0, "peso_bruto_kg": peso,
         "largo_cm": 0, "ancho_cm": 0, "alto_cm": 0,
-        "productos": prods,
+        "productos": prods, "resumen_caja": resumen, "fecha_ov": d.get("fecha_ov") or "",
+        "complemento_de": d.get("complemento_de") or "", "complementos": [c["num_ov"] for c in d.get("complementos", [])],
         "barcode_entrega": ov, "barcode_entrega_url": _barcode_url(ov),
         "barcode_tarima": cod_caja, "barcode_tarima_url": _barcode_url(cod_caja),
         "impresa_veces": caja.get("impresa_veces") or 0,
