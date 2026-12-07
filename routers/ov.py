@@ -24,11 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from routers.guias import guias_de
-from models.models import (OVEnlace, OVAdjunto, OVConfig, Usuario, UsuarioModulo, OrdenVenta, OVLinea, OVEvento, OVEscaneo, OVCaja, OVCajaItem,
+from models.models import (OVEnlace, OVCuadrillaMiembro, OVCuadrilla, OVAdjunto, OVConfig, Usuario, UsuarioModulo, OrdenVenta, OVLinea, OVEvento, OVEscaneo, OVCaja, OVCajaItem,
                            CatalogoRefacciones, CatalogoItem, OVFoto, OVBitacora, OVCorreccion)
 from parsers.sap_ov_refacciones import (parsear_ov, parsear_entrega, parsear_factura, norm_codigo)
 from services.permisos import acceso_modulo
 from services.comunes import iso as _iso, exigir_roles
+from services import cuadrillas as _cq
 get_current_user = acceso_modulo("refacciones")
 
 router = APIRouter()
@@ -79,20 +80,26 @@ async def _nombres(db) -> dict:
     return {u.lower(): (n or u) for u, n in r.all()}
 
 
-async def _operadores(db) -> list:
-    """Usuarios activos con rol operador en Refacciones (a quienes se les puede asignar trabajo)."""
+async def _operadores(db, cuadrilla_id=None) -> list:
+    """Usuarios activos con rol operador en Refacciones (a quienes se les puede asignar trabajo). Con cuadrilla_id, solo los de ese equipo."""
     r = await db.execute(
         select(Usuario.usuario, Usuario.nombre_display)
         .join(UsuarioModulo, UsuarioModulo.usuario == Usuario.usuario)
         .where(UsuarioModulo.modulo == "refacciones", UsuarioModulo.rol == "operador", Usuario.activo == True)  # noqa: E712
         .order_by(Usuario.nombre_display, Usuario.usuario))
-    return [{"email": u.lower(), "usuario": u.lower(), "nombre": n or u} for u, n in r.all()]
+    pert = {}
+    for cid, u in (await db.execute(select(OVCuadrillaMiembro.cuadrilla_id, OVCuadrillaMiembro.usuario))).all():
+        pert.setdefault(u.lower(), []).append(cid)
+    out = [{"email": u.lower(), "usuario": u.lower(), "nombre": n or u, "cuadrillas": pert.get(u.lower(), [])} for u, n in r.all()]
+    return [o for o in out if cuadrilla_id in o["cuadrillas"]] if cuadrilla_id else out
 
 
 async def _puede_operar(db, ov, etapa: str, user) -> dict:
     """Los jefes siempre; el resto solo si es el responsable (o si la OV no tiene y no se exige asignacion)."""
     if _es_jefe(user):
         return {"ok": True}
+    if not _cq.visible(ov, await _cq.restriccion(db, user)):
+        return {"ok": False, "motivo": "Esta OV es de otra cuadrilla. Pide a un gerente que la reasigne si te corresponde."}
     asig = (getattr(ov, "asig_" + etapa) or "").lower()
     yo = (user.get("sub") or "").lower()
     if asig:
@@ -157,7 +164,7 @@ def _ov_ser(ov: OrdenVenta, lineas, ahora=None, ncajas=0) -> dict:
         "entrega_en": _iso(ov.entrega_en), "entrega_por": ov.entrega_por,
         "factura_folio": ov.factura_folio, "factura_uuid": ov.factura_uuid,
         "factura_fecha": ov.factura_fecha, "factura_en": _iso(ov.factura_en), "factura_por": ov.factura_por,
-        "cajas": ncajas, "complemento_de": ov.complemento_de or "",
+        "cajas": ncajas, "complemento_de": ov.complemento_de or "", "cuadrilla_id": ov.cuadrilla_id,
         "progreso": _prog(lineas),
         "asig_surtido": ov.asig_surtido, "asig_surtido_en": _iso(ov.asig_surtido_en), "asig_surtido_por": ov.asig_surtido_por,
         "asig_prep": ov.asig_prep, "asig_prep_en": _iso(ov.asig_prep_en), "asig_prep_por": ov.asig_prep_por,
@@ -360,6 +367,7 @@ async def _crear_ov(db, user, o: dict, pdf: Optional[bytes] = None, nombre_pdf: 
         raise HTTPException(400, "Falta el número de OV o las partidas.")
     ya = await db.get(OrdenVenta, num)
     enlace_previo = ya.complemento_de if ya else None
+    cuadrilla_previa = ya.cuadrilla_id if ya else None
     if ya:
         if ya.estatus not in ("recibida", "cancelada"):
             raise HTTPException(409, f"La OV {num} ya está en el sistema ({ya.estatus.replace('_', ' ')}). No se puede cargar de nuevo; si cambió en SAP, cancélala y vuelve a cargarla.")
@@ -377,6 +385,7 @@ async def _crear_ov(db, user, o: dict, pdf: Optional[bytes] = None, nombre_pdf: 
         notas_json=json.dumps(o.get("notas") or [], ensure_ascii=False), permite_parcial=bool(o.get("permite_parcial")),
         almacen=(partidas[0].get("almacen") or ""), moneda=o.get("moneda"), total=o.get("total") or 0,
         estatus="recibida", estatus_desde=ahora, creado_en=ahora, creado_por=user["sub"], complemento_de=enlace_previo,
+        cuadrilla_id=cuadrilla_previa or await _cq.cuadrilla_de_almacen(db, partidas[0].get("almacen")),
     )
     db.add(ov)
     await db.flush()
@@ -420,8 +429,13 @@ async def crear_ov_con_pdf(ov: str = Form(...), archivo: UploadFile = File(...),
 
 # ───────────────────────── tablero y detalle ─────────────────────────
 @router.get("")
-async def listar(ver: str = "activas", q: str = "", db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+async def listar(ver: str = "activas", q: str = "", cuadrilla: Optional[int] = None, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     st = select(OrdenVenta).order_by(OrdenVenta.creado_en.desc())
+    restr = await _cq.restriccion(db, user)
+    if restr is not None:
+        st = st.where((OrdenVenta.cuadrilla_id.is_(None)) | (OrdenVenta.cuadrilla_id.in_(restr or {-1})))
+    if cuadrilla:
+        st = st.where(OrdenVenta.cuadrilla_id == cuadrilla)
     if ver == "activas":
         st = st.where(OrdenVenta.estatus.notin_(_FINALES))
     elif ver in {e["id"] for e in ESTATUS}:
@@ -452,6 +466,7 @@ async def listar(ver: str = "activas", q: str = "", db: AsyncSession = Depends(g
     return {
         "estatus": ESTATUS,
         "conteo": conteo,
+        "cuadrillas": [{"id": c.id, "nombre": c.nombre} for c in await _cq.activas(db)],
         "ovs": lista,
         "nombres": await _nombres(db),
     }
@@ -502,6 +517,7 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     ubic = await _ubicaciones(db, ls)
     d["lineas"] = [{**_l(l), "ubicacion": ubic.get(l.codigo_norm, "")} for l in ls]
     d["fotos"] = await _fotos_lista(db, ov.id)
+    d["cuadrilla"] = ((await db.get(OVCuadrilla, ov.cuadrilla_id)).nombre if ov.cuadrilla_id and await db.get(OVCuadrilla, ov.cuadrilla_id) else "")
     d["complementos"] = [{"num_ov": o.num_ov, "estatus": o.estatus, "cliente": o.cliente, "fecha_ov": o.fecha_ov, "piezas": sum(l.cantidad or 0 for l in await _lineas(db, o.id))}
                          for o in (await db.execute(select(OrdenVenta).where(OrdenVenta.complemento_de == ov.id).order_by(OrdenVenta.num_ov))).scalars()]
     d["cajas_detalle"] = cajas_ser
@@ -580,7 +596,10 @@ async def _pesos(db, ls):
 
 @router.get("/{ov_id}")
 async def detalle(ov_id: str, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
-    return await _detalle(db, await _get_ov(db, ov_id), user)
+    ov = await _get_ov(db, ov_id)
+    if not _cq.visible(ov, await _cq.restriccion(db, user)):
+        raise HTTPException(403, "Esta OV es de otra cuadrilla.")
+    return await _detalle(db, ov, user)
 
 
 # ───────────────────────── surtido ─────────────────────────
@@ -1656,6 +1675,8 @@ async def asignar(ov_id: str, body: AsignarIn, db: AsyncSession = Depends(get_db
     if u:
         if u not in {o["usuario"] for o in await _operadores(db)}:
             raise HTTPException(400, "Ese usuario no está activo o no es operador de Refacciones.")
+        if ov.cuadrilla_id and (equipo := await _cq.miembros(db, ov.cuadrilla_id)) and u not in equipo:
+            raise HTTPException(409, "Ese operador no es de la cuadrilla de esta OV. Asígnala a alguien de su equipo o cambia la OV de cuadrilla.")
     e = body.etapa
     setattr(ov, f"asig_{e}", u or None)
     setattr(ov, f"asig_{e}_en", datetime.utcnow() if u else None)
@@ -1674,8 +1695,8 @@ async def asig_tablero(db: AsyncSession = Depends(get_db), user: dict = Depends(
         for l in (await db.execute(select(OVLinea).where(OVLinea.ov_id.in_(ids)))).scalars():
             por.setdefault(l.ov_id, []).append(l)
     ahora = datetime.utcnow()
-    return {"operadores": await _operadores(db), "ovs": [_ov_ser(o, por.get(o.id, []), ahora) for o in ovs],
-            "exigir": await _exigir_asignacion(db), "nombres": await _nombres(db)}
+    return {"operadores": await _operadores(db), "cuadrillas": [{"id": c.id, "nombre": c.nombre} for c in await _cq.activas(db)],
+            "ovs": [_ov_ser(o, por.get(o.id, []), ahora) for o in ovs], "exigir": await _exigir_asignacion(db), "nombres": await _nombres(db)}
 
 
 @router.post("/asignacion/config")

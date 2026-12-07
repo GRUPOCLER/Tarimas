@@ -309,6 +309,7 @@ class OrdenVenta(Base):
     asig_prep_por    = Column(String(50))
     # OV ligada: si esta OV es complemento de otra, aqui va el num_ov de la principal (cada OV conserva sus lineas y su flujo)
     complemento_de   = Column(String(30), index=True)
+    cuadrilla_id     = Column(Integer, index=True)           # equipo de Refacciones al que pertenece (ver OVCuadrilla)
 
 
 class OVLinea(Base):
@@ -815,3 +816,24 @@ class RehabHistorial(Base):
     usuario   = Column(String(60))
     accion    = Column(String(30))
     detalle   = Column(String(400))
+
+
+# ── CUADRILLAS DE REFACCIONES (equipos de surtido por almacen) ──
+class OVCuadrilla(Base):
+    """Equipo de trabajo de Refacciones. Se liga a uno o varios almacenes de SAP (como vienen en la OV); la OV cae sola en su cuadrilla."""
+    __tablename__ = "ov_cuadrillas"
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    nombre     = Column(String(80), nullable=False, unique=True)
+    almacenes  = Column(Text, default="")                 # valores de almacen de la OV, separados por coma
+    activa     = Column(Boolean, default=True)
+    creado_por = Column(String(50))
+    creado_en  = Column(DateTime, server_default=func.now())
+
+
+class OVCuadrillaMiembro(Base):
+    __tablename__ = "ov_cuadrilla_miembros"
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    cuadrilla_id = Column(Integer, ForeignKey("ov_cuadrillas.id"), index=True, nullable=False)
+    usuario      = Column(String(50), index=True, nullable=False)
+    es_jefe      = Column(Boolean, default=False)        # jefe de la cuadrilla (el gerente del que dependen)
+    __table_args__ = (UniqueConstraint("cuadrilla_id", "usuario", name="uq_cuadrilla_usuario"),)
