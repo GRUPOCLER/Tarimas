@@ -913,3 +913,23 @@ class PortalSucursal(Base):
     id      = Column(Integer, primary_key=True, autoincrement=True)
     usuario = Column(String(50), index=True, nullable=False)
     patron  = Column(String(120), nullable=False)
+
+
+class CatalogoEditor(Base):
+    """Operadores designados por un gerente/admin: editores del catalogo (cajas master, pesos, medidas) y/o revisores de cambios."""
+    __tablename__ = "catalogo_editores"
+    usuario      = Column(String(50), primary_key=True)
+    editor       = Column(Boolean, default=True)    # puede modificar el catalogo
+    revisor      = Column(Boolean, default=False)   # revisa los cambios y comenta por que se hicieron
+    designado_por = Column(String(50))
+    designado_en = Column(DateTime, server_default=func.now())
+
+
+class CatalogoComentario(Base):
+    """Comentario de un revisor sobre un cambio del historial del catalogo."""
+    __tablename__ = "catalogo_comentarios"
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    historial_id = Column(Integer, index=True, nullable=False)
+    por          = Column(String(50))
+    en           = Column(DateTime, server_default=func.now())
+    texto        = Column(Text)

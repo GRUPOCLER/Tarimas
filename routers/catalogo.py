@@ -24,13 +24,15 @@ GOOGLE_SHEET_CATALOGO_HOJA = os.getenv("GOOGLE_SHEET_CATALOGO_HOJA", "CATALOGO_V
 from services.permisos import usuario_actual
 
 
-async def get_current_user(user: dict = Depends(usuario_actual)):
+async def get_current_user(user: dict = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
     """Catalogo compartido: entra quien tenga Embarques o Refacciones. El rol efectivo es el mas alto de los dos."""
     roles = [user["modulos"].get(m) for m in ("embarques", "refacciones")]
     if not any(roles):
         raise HTTPException(status_code=403, detail="No tienes acceso a este modulo")
     rol = "admin" if "admin" in roles else "gerente" if "gerente" in roles else "operador"
-    return {**user, "rol": rol, "modulo": "embarques"}
+    from models.models import CatalogoEditor
+    d = await db.get(CatalogoEditor, (user.get("sub") or "").lower()) if rol == "operador" else None
+    return {**user, "rol": rol, "modulo": "embarques", "editor_catalogo": bool(d and d.editor), "revisor_catalogo": bool(d and d.revisor)}
 
 # Nombres de columna aceptados en el Excel/CSV — flexible por si el
 # archivo real trae variantes de mayusculas/espacios/acentos.
@@ -411,9 +413,59 @@ ETIQ_CAMPO = {
 }
 
 
-def _exigir_edicion(user):
+def _exigir_jefe(user):
     if user.get("rol") not in ("admin", "gerente"):
-        raise HTTPException(403, "Solo un gerente o administrador puede editar el catálogo.")
+        raise HTTPException(403, "Solo un gerente o administrador puede hacer esto.")
+
+
+def _puede_editar(user) -> bool:
+    """Gerentes y administradores, y los operadores que ellos designaron como editores del catalogo."""
+    return user.get("rol") in ("admin", "gerente") or bool(user.get("editor_catalogo"))
+
+
+def _puede_revisar(user) -> bool:
+    return user.get("rol") in ("admin", "gerente") or bool(user.get("revisor_catalogo"))
+
+
+def _exigir_edicion(user):
+    if not _puede_editar(user):
+        raise HTTPException(403, "No tienes permiso para editar el catálogo. Pídelo a un gerente o administrador.")
+
+
+@router.get("/editores")
+async def editores_listar(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Operadores con acceso a Embarques o Refacciones y sus permisos extra sobre el catalogo (editar / revisar cambios)."""
+    _exigir_jefe(user)
+    from models.models import Usuario, UsuarioModulo, CatalogoEditor
+    ed = {e.usuario: e for e in (await db.execute(select(CatalogoEditor))).scalars()}
+    mods = (await db.execute(select(UsuarioModulo.usuario).where(UsuarioModulo.modulo.in_(("embarques", "refacciones")), UsuarioModulo.rol == "operador").distinct())).scalars().all()
+    us = (await db.execute(select(Usuario).where(Usuario.usuario.in_(set(mods) | set(ed)), Usuario.activo == True).order_by(Usuario.usuario))).scalars().all()  # noqa: E712
+    return [{"usuario": u.usuario, "nombre": u.nombre_display or u.usuario, "editor": bool(u.usuario in ed and ed[u.usuario].editor),
+             "revisor": bool(u.usuario in ed and ed[u.usuario].revisor)} for u in us]
+
+
+class EditorIn(BaseModel):
+    editor: Optional[bool] = None
+    revisor: Optional[bool] = None
+
+
+@router.put("/editores/{usuario}")
+async def editores_cambiar(usuario: str, body: EditorIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    _exigir_jefe(user)
+    from models.models import CatalogoEditor
+    u = usuario.strip().lower()
+    r = await db.get(CatalogoEditor, u)
+    if not r:
+        r = CatalogoEditor(usuario=u, editor=False, revisor=False, designado_por=(user.get("sub") or "").lower())
+        db.add(r)
+    if body.editor is not None:
+        r.editor = body.editor
+    if body.revisor is not None:
+        r.revisor = body.revisor
+    if not r.editor and not r.revisor:
+        await db.delete(r)
+    await db.commit()
+    return {"ok": True}
 
 
 
@@ -512,18 +564,47 @@ async def gestion_listar(buscar: str = "", filtro: str = "todos", linea: str = "
         "refacciones": (await db.execute(select(func.count(CatalogoItem.sku)).where(CatalogoItem.linea == "refaccion"))).scalar() or 0,
     }
     return {"total": total, "pagina": pagina, "limite": limite, "items": items, "resumen": resumen,
-            "puede_editar": user.get("rol") in ("admin", "gerente")}
+            "puede_editar": _puede_editar(user), "es_jefe": user.get("rol") in ("admin", "gerente"), "puede_revisar": _puede_revisar(user)}
 
 
 @router.get("/gestion/historial")
-async def gestion_historial_global(sku: str = "", usuario: str = "", limite: int = 100,
+async def gestion_historial_global(sku: str = "", usuario: str = "", sin_comentar: bool = False, limite: int = 100,
                                    db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
-    q = select(CatalogoHistorial).order_by(CatalogoHistorial.creado_en.desc(), CatalogoHistorial.id.desc()).limit(max(1, min(limite, 500)))
+    from models.models import CatalogoComentario
+    q = select(CatalogoHistorial).order_by(CatalogoHistorial.creado_en.desc(), CatalogoHistorial.id.desc())
     if sku.strip():
         q = q.where(CatalogoHistorial.sku.ilike(f"%{sku.strip()}%"))
     if usuario.strip():
         q = q.where(CatalogoHistorial.usuario == usuario.strip())
-    return [_ser_hist(h) for h in (await db.execute(q)).scalars()]
+    if sin_comentar:
+        q = q.where(CatalogoHistorial.origen.in_(("manual", "alta", "adicional")),
+                    ~select(CatalogoComentario.id).where(CatalogoComentario.historial_id == CatalogoHistorial.id).exists())
+    hs = list((await db.execute(q.limit(max(1, min(limite, 500))))).scalars())
+    com = {}
+    if hs:
+        for c in (await db.execute(select(CatalogoComentario).where(CatalogoComentario.historial_id.in_([h.id for h in hs])).order_by(CatalogoComentario.id))).scalars():
+            com.setdefault(c.historial_id, []).append({"por": c.por, "en": _iso(c.en), "texto": c.texto})
+    return {"puede_comentar": _puede_revisar(user), "items": [{**_ser_hist(h), "comentarios": com.get(h.id, [])} for h in hs]}
+
+
+class ComentarioIn(BaseModel):
+    texto: str
+
+
+@router.post("/gestion/historial/{hid}/comentarios")
+async def historial_comentar(hid: int, body: ComentarioIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """El revisor designado (o un gerente/admin) anota por que se hizo el cambio."""
+    from models.models import CatalogoComentario
+    if not _puede_revisar(user):
+        raise HTTPException(403, "No tienes permiso para comentar los cambios del catálogo.")
+    t = (body.texto or "").strip()
+    if len(t) < 3:
+        raise HTTPException(400, "Escribe el comentario.")
+    if not await db.get(CatalogoHistorial, hid):
+        raise HTTPException(404, "Cambio no encontrado.")
+    db.add(CatalogoComentario(historial_id=hid, por=(user.get("sub") or "").lower(), texto=t[:1000]))
+    await db.commit()
+    return {"ok": True}
 
 
 async def _item_o_404(db, sku):
@@ -541,7 +622,7 @@ async def gestion_detalle(sku: str, db: AsyncSession = Depends(get_db), user: di
                            .order_by(CatalogoHistorial.creado_en.desc(), CatalogoHistorial.id.desc()).limit(200))).scalars()
     d = _ser_item(i)
     return {"item": d, "avisos": _avisos(d), "adicionales": [_ser_adic(a) for a in ad], "historial": [_ser_hist(h) for h in hi],
-            "puede_editar": user.get("rol") in ("admin", "gerente"), "etiquetas": ETIQ_CAMPO}
+            "puede_editar": _puede_editar(user), "es_jefe": user.get("rol") in ("admin", "gerente"), "puede_revisar": _puede_revisar(user), "etiquetas": ETIQ_CAMPO}
 
 
 class CatalogoEditarIn(BaseModel):
@@ -747,7 +828,7 @@ _estado_odoo = {"corriendo": False, "total": 0, "hechos": 0, "inicio": None, "fi
 @router.get("/gestion/odoo/diagnostico")
 async def odoo_diagnostico(sku: str = "", user: dict = Depends(get_current_user)):
     """Que campos de peso / medidas / empaques existen en este Odoo (y, opcional, lo que devuelve para un producto)."""
-    _exigir_edicion(user)
+    _exigir_jefe(user)
     from services import odoo as odoo_srv
     odoo_srv.reset_cache_campos()
     try:
@@ -812,7 +893,7 @@ async def _trabajo_sincronizar_odoo(usuario: str):
 @router.post("/gestion/odoo/sincronizar")
 async def odoo_sincronizar(fondo: BackgroundTasks, user: dict = Depends(get_current_user)):
     """Lee de Odoo (solo lectura) peso, volumen, medidas y empaques de todos los productos del catalogo."""
-    _exigir_edicion(user)
+    _exigir_jefe(user)
     if _estado_odoo["corriendo"]:
         raise HTTPException(409, "Ya hay una sincronización con Odoo en curso.")
     fondo.add_task(_trabajo_sincronizar_odoo, user["sub"])
@@ -911,7 +992,7 @@ def _csv(filas, cols) -> Response:
 async def exportar(tipo: str, incluir: str = "faltantes", db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
     """CSV para cargar a Odoo despues (importacion nativa de Odoo). Tipos: productos | empaques | no_en_odoo | completo.
     incluir=faltantes (solo donde Odoo no tiene el dato) o todo (tambien donde difiere)."""
-    _exigir_edicion(user)
+    _exigir_jefe(user)
     filas = await _filas_comparacion(db)
     snaps = await _snapshots_odoo(db)
     items = {i.sku: i for i in (await db.execute(select(CatalogoItem))).scalars()}
@@ -984,7 +1065,7 @@ async def importar_refacciones(archivo: UploadFile = File(...), simular: bool = 
     """Carga el archivo PESOS_Y_DIMENSIONES_REFACCIONES (hoja CONSOLIDADO): CODIGO, DESCRIPCION, PESO (gramos), LARGO, ANCHO, ALTO (cm).
     Solo toca la base de esta plataforma, nunca Odoo. Peso se convierte de g a kg. Respeta lo editado aqui y lo que ya viene de Odoo.
     simular=true devuelve el reporte sin guardar nada."""
-    _exigir_edicion(user)
+    _exigir_jefe(user)
     import openpyxl
     try:
         wb = openpyxl.load_workbook(io.BytesIO(await archivo.read()), data_only=True)
