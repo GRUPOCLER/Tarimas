@@ -180,3 +180,47 @@ async def mover_ov(ov_id: str, b: MoverIn, db: AsyncSession = Depends(get_db), u
                       motivo=f"{nom(antes)} -> {nom(ov.cuadrilla_id)}" + (f". {b.motivo}" if b.motivo else "") + (f". Se quitó la asignación de {', '.join(quitados)}" if quitados else "")))
     await db.commit()
     return {"ok": True, "cuadrilla_id": ov.cuadrilla_id, "asignaciones_quitadas": quitados}
+
+
+class PrepIn(BaseModel):
+    cuadrilla_id: Optional[int] = None      # None = que prepare la misma cuadrilla que surte
+    con_complementos: bool = False          # aplica lo mismo a las OV ligadas (principal y complementos)
+    motivo: Optional[str] = None
+
+
+@router.put("/ov/{ov_id}/preparacion")
+async def lugar_preparacion(ov_id: str, b: PrepIn, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Define que cuadrilla prepara/embala la OV (p. ej. todo en Mezzanine aunque se surta en otro almacen)."""
+    exigir_roles(user, "admin", "gerente")
+    ov = await db.get(OrdenVenta, ov_id)
+    if not ov:
+        raise HTTPException(404, "No existe esa OV.")
+    nueva = None
+    if b.cuadrilla_id:
+        nueva = await db.get(OVCuadrilla, b.cuadrilla_id)
+        if not nueva or not nueva.activa:
+            raise HTTPException(404, "Esa cuadrilla no existe o está desactivada.")
+    grupo = [ov]
+    if b.con_complementos:
+        raiz = ov.complemento_de or ov.id
+        grupo = list((await db.execute(select(OrdenVenta).where((OrdenVenta.id == raiz) | (OrdenVenta.complemento_de == raiz)))).scalars())
+    equipo = await cq.miembros(db, nueva.id) if nueva else set()
+    nombres = {c.id: c.nombre for c in (await db.execute(select(OVCuadrilla))).scalars()}
+    cambiadas, quitados = [], []
+    for o in grupo:
+        if o.estatus in ("entregada_sap", "facturada", "cancelada"):
+            continue
+        antes = cq.prep_de(o)
+        o.prep_cuadrilla_id = nueva.id if nueva and nueva.id != o.cuadrilla_id else None
+        despues = cq.prep_de(o)
+        a = (o.asig_prep or "").lower()
+        eq = equipo if nueva else (await cq.miembros(db, o.cuadrilla_id) if o.cuadrilla_id else set())
+        if a and eq and a not in eq:
+            o.asig_prep = o.asig_prep_en = o.asig_prep_por = None
+            quitados.append(f"{o.num_ov}: {a}")
+        if antes != despues:
+            db.add(OVBitacora(ov_id=o.id, por=user["sub"], accion="cuadrilla",
+                              motivo=f"Se prepara en: {nombres.get(despues, 'sin cuadrilla')} (antes {nombres.get(antes, 'sin cuadrilla')})" + (f". {b.motivo}" if b.motivo else "")))
+            cambiadas.append(o.num_ov)
+    await db.commit()
+    return {"ok": True, "cambiadas": cambiadas, "asignaciones_quitadas": quitados}

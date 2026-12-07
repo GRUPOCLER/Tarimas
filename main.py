@@ -10,7 +10,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas
+from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -29,6 +29,8 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS origen VARCHAR(12) DEFAULT 'hoja'"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS editado_por VARCHAR(50)"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS editado_en TIMESTAMP"))
+        await conn.execute(text("ALTER TABLE ordenes_venta ADD COLUMN IF NOT EXISTS prep_cuadrilla_id INTEGER"))
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ordenes_venta_prep_cuadrilla_id ON ordenes_venta (prep_cuadrilla_id)"))
         await conn.execute(text("ALTER TABLE ordenes_venta ADD COLUMN IF NOT EXISTS cuadrilla_id INTEGER"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ordenes_venta_cuadrilla_id ON ordenes_venta (cuadrilla_id)"))
         await conn.execute(text("ALTER TABLE ordenes_venta ADD COLUMN IF NOT EXISTS complemento_de VARCHAR(30)"))
@@ -232,6 +234,7 @@ app.include_router(odoo.router,      prefix="/api/odoo",      tags=["odoo"])
 app.include_router(admin.router,     prefix="/api/admin",     tags=["admin"])
 app.include_router(reimpresiones.router, prefix="/api/reimpresiones", tags=["reimpresiones"])
 app.include_router(analisis.router, prefix="/api/analisis", tags=["analisis"])
+app.include_router(ov_alertas.router, prefix="/api/ov-alertas", tags=["ov-alertas"])
 app.include_router(ov_cuadrillas.router, prefix="/api/ov-cuadrillas", tags=["ov-cuadrillas"])
 app.include_router(ov.router, prefix="/api/ov", tags=["ov"])
 app.include_router(ov_reportes.router, prefix="/api/ov-reportes", tags=["ov-reportes"])

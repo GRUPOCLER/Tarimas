@@ -38,8 +38,22 @@ async def restriccion(db, user):
     return {i for i in ids if i in activos}
 
 
+def prep_de(ov):
+    """Cuadrilla que prepara/embala la OV: la elegida para preparar o, si no hay, la misma que surte."""
+    return ov.prep_cuadrilla_id or ov.cuadrilla_id
+
+
 def visible(ov, restr) -> bool:
-    return restr is None or ov.cuadrilla_id is None or ov.cuadrilla_id in restr
+    """El operador ve la OV si es de su cuadrilla (surte o prepara) o si aun no tiene cuadrilla."""
+    return restr is None or (ov.cuadrilla_id is None and ov.prep_cuadrilla_id is None) or ov.cuadrilla_id in restr or ov.prep_cuadrilla_id in restr
+
+
+def puede_etapa(ov, restr, etapa) -> bool:
+    """Surtido lo hace la cuadrilla que surte; preparacion, la que prepara."""
+    if restr is None:
+        return True
+    c = ov.cuadrilla_id if etapa == "surtido" else prep_de(ov)
+    return c is None or c in restr
 
 
 async def miembros(db, cuadrilla_id) -> set:

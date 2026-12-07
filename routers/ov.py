@@ -98,8 +98,8 @@ async def _puede_operar(db, ov, etapa: str, user) -> dict:
     """Los jefes siempre; el resto solo si es el responsable (o si la OV no tiene y no se exige asignacion)."""
     if _es_jefe(user):
         return {"ok": True}
-    if not _cq.visible(ov, await _cq.restriccion(db, user)):
-        return {"ok": False, "motivo": "Esta OV es de otra cuadrilla. Pide a un gerente que la reasigne si te corresponde."}
+    if not _cq.puede_etapa(ov, await _cq.restriccion(db, user), etapa):
+        return {"ok": False, "motivo": f"{_ART[etapa].capitalize()} de esta OV le toca a otra cuadrilla. Pide a un gerente que la reasigne si te corresponde."}
     asig = (getattr(ov, "asig_" + etapa) or "").lower()
     yo = (user.get("sub") or "").lower()
     if asig:
@@ -164,7 +164,7 @@ def _ov_ser(ov: OrdenVenta, lineas, ahora=None, ncajas=0) -> dict:
         "entrega_en": _iso(ov.entrega_en), "entrega_por": ov.entrega_por,
         "factura_folio": ov.factura_folio, "factura_uuid": ov.factura_uuid,
         "factura_fecha": ov.factura_fecha, "factura_en": _iso(ov.factura_en), "factura_por": ov.factura_por,
-        "cajas": ncajas, "complemento_de": ov.complemento_de or "", "cuadrilla_id": ov.cuadrilla_id,
+        "cajas": ncajas, "complemento_de": ov.complemento_de or "", "cuadrilla_id": ov.cuadrilla_id, "prep_cuadrilla_id": ov.prep_cuadrilla_id,
         "progreso": _prog(lineas),
         "asig_surtido": ov.asig_surtido, "asig_surtido_en": _iso(ov.asig_surtido_en), "asig_surtido_por": ov.asig_surtido_por,
         "asig_prep": ov.asig_prep, "asig_prep_en": _iso(ov.asig_prep_en), "asig_prep_por": ov.asig_prep_por,
@@ -433,9 +433,10 @@ async def listar(ver: str = "activas", q: str = "", cuadrilla: Optional[int] = N
     st = select(OrdenVenta).order_by(OrdenVenta.creado_en.desc())
     restr = await _cq.restriccion(db, user)
     if restr is not None:
-        st = st.where((OrdenVenta.cuadrilla_id.is_(None)) | (OrdenVenta.cuadrilla_id.in_(restr or {-1})))
+        mias = restr or {-1}
+        st = st.where(((OrdenVenta.cuadrilla_id.is_(None)) & (OrdenVenta.prep_cuadrilla_id.is_(None))) | OrdenVenta.cuadrilla_id.in_(mias) | OrdenVenta.prep_cuadrilla_id.in_(mias))
     if cuadrilla:
-        st = st.where(OrdenVenta.cuadrilla_id == cuadrilla)
+        st = st.where((OrdenVenta.cuadrilla_id == cuadrilla) | (OrdenVenta.prep_cuadrilla_id == cuadrilla))
     if ver == "activas":
         st = st.where(OrdenVenta.estatus.notin_(_FINALES))
     elif ver in {e["id"] for e in ESTATUS}:
@@ -517,9 +518,20 @@ async def _detalle(db, ov: OrdenVenta, user=None) -> dict:
     ubic = await _ubicaciones(db, ls)
     d["lineas"] = [{**_l(l), "ubicacion": ubic.get(l.codigo_norm, "")} for l in ls]
     d["fotos"] = await _fotos_lista(db, ov.id)
-    d["cuadrilla"] = ((await db.get(OVCuadrilla, ov.cuadrilla_id)).nombre if ov.cuadrilla_id and await db.get(OVCuadrilla, ov.cuadrilla_id) else "")
-    d["complementos"] = [{"num_ov": o.num_ov, "estatus": o.estatus, "cliente": o.cliente, "fecha_ov": o.fecha_ov, "piezas": sum(l.cantidad or 0 for l in await _lineas(db, o.id))}
-                         for o in (await db.execute(select(OrdenVenta).where(OrdenVenta.complemento_de == ov.id).order_by(OrdenVenta.num_ov))).scalars()]
+    cn = {c.id: c.nombre for c in (await db.execute(select(OVCuadrilla))).scalars()}
+    nu = await _nombres(db)
+    d["cuadrilla"] = cn.get(ov.cuadrilla_id, "")
+    d["prep_cuadrilla"] = cn.get(_cq.prep_de(ov), "")
+    d["prep_en_otra"] = bool(ov.prep_cuadrilla_id and ov.prep_cuadrilla_id != ov.cuadrilla_id)
+
+    async def _par(o):
+        return {"num_ov": o.num_ov, "estatus": o.estatus, "cliente": o.cliente, "fecha_ov": o.fecha_ov,
+                "piezas": sum(l.cantidad or 0 for l in await _lineas(db, o.id)),
+                "cuadrilla": cn.get(o.cuadrilla_id, ""), "prep_cuadrilla": cn.get(_cq.prep_de(o), ""),
+                "asig_surtido": nu.get((o.asig_surtido or "").lower(), o.asig_surtido or ""), "asig_prep": nu.get((o.asig_prep or "").lower(), o.asig_prep or "")}
+    d["complementos"] = [await _par(o) for o in (await db.execute(select(OrdenVenta).where(OrdenVenta.complemento_de == ov.id).order_by(OrdenVenta.num_ov))).scalars()]
+    pr = await db.get(OrdenVenta, ov.complemento_de) if ov.complemento_de else None
+    d["principal"] = await _par(pr) if pr else None
     d["cajas_detalle"] = cajas_ser
     cr = (await db.execute(select(OVCorreccion).where(OVCorreccion.ov_id == ov.id, OVCorreccion.estatus.in_(("pendiente", "aprobada"))).order_by(OVCorreccion.id.desc()))).scalars().first()
     d["correccion"] = {"id": cr.id, "estatus": cr.estatus, "solicitado_por": cr.solicitado_por, "solicitado_en": _iso(cr.solicitado_en), "motivo": cr.motivo,
@@ -1675,8 +1687,9 @@ async def asignar(ov_id: str, body: AsignarIn, db: AsyncSession = Depends(get_db
     if u:
         if u not in {o["usuario"] for o in await _operadores(db)}:
             raise HTTPException(400, "Ese usuario no está activo o no es operador de Refacciones.")
-        if ov.cuadrilla_id and (equipo := await _cq.miembros(db, ov.cuadrilla_id)) and u not in equipo:
-            raise HTTPException(409, "Ese operador no es de la cuadrilla de esta OV. Asígnala a alguien de su equipo o cambia la OV de cuadrilla.")
+        eq_id = ov.cuadrilla_id if body.etapa == "surtido" else _cq.prep_de(ov)
+        if eq_id and (equipo := await _cq.miembros(db, eq_id)) and u not in equipo:
+            raise HTTPException(409, f"Ese operador no es de la cuadrilla que {'surte' if body.etapa == 'surtido' else 'prepara'} esta OV. Asígnala a alguien de su equipo o cambia la cuadrilla de la OV.")
     e = body.etapa
     setattr(ov, f"asig_{e}", u or None)
     setattr(ov, f"asig_{e}_en", datetime.utcnow() if u else None)

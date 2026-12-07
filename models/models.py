@@ -309,7 +309,8 @@ class OrdenVenta(Base):
     asig_prep_por    = Column(String(50))
     # OV ligada: si esta OV es complemento de otra, aqui va el num_ov de la principal (cada OV conserva sus lineas y su flujo)
     complemento_de   = Column(String(30), index=True)
-    cuadrilla_id     = Column(Integer, index=True)           # equipo de Refacciones al que pertenece (ver OVCuadrilla)
+    cuadrilla_id     = Column(Integer, index=True)           # equipo de Refacciones que surte la OV (ver OVCuadrilla)
+    prep_cuadrilla_id = Column(Integer, index=True)          # equipo que la prepara/embala; vacio = el mismo que surte (p. ej. todo se prepara en Mezzanine)
 
 
 class OVLinea(Base):
