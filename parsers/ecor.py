@@ -88,7 +88,12 @@ def parsear_ecor(texto: str) -> dict:
             # Odoo 19 imprime las cantidades sin decimales: la cantidad es el entero con que termina la fila de datos
             # (despues del lote o serie). Si la descripcion se parte en varias lineas, la fila de datos es la ultima que termina en entero.
             zl = zona.rstrip().split('\n')
-            for k in range(len(zl) - 1, -1, -1):
+            # El lote/serie suele partirse en dos renglones ("26 16 1826 ... 35" y abajo "6001652"): ese ultimo numero largo es
+            # del lote, no la cantidad. Se prefiere el ultimo renglon que termina en un entero de hasta 5 digitos.
+            cand = [k for k in range(len(zl)) if re.search(r'(?<![\w.,/-])\d{1,7}[ \t]*$', zl[k])]
+            cortos = [k for k in cand if len(re.search(r'(\d+)[ \t]*$', zl[k]).group(1)) <= 5]
+            orden_k = (cortos[::-1] + [k for k in cand[::-1] if k not in cortos])
+            for k in orden_k:
                 mi = re.search(r'(?<![\w.,/-])(\d{1,7})[ \t]*$', zl[k])
                 if mi:
                     nums = [float(mi.group(1))]
@@ -116,7 +121,10 @@ def parsear_ecor(texto: str) -> dict:
     acumulado = {}
     for clave, desc, ordenado, entregado, uom in filas:
         cant = (entregado or 0) if (not dos_cols or hay_entregado) else ordenado
-        if cant <= 0 or cant > 1000000:
+        if cant > 1000000:
+            avisos.append(f'{clave}: cantidad fuera de rango ({cant:g}); no se incluyo, revisa el PDF.')
+            continue
+        if cant <= 0:
             continue
         if abs(cant - round(cant)) > 0.001:
             avisos.append(f'{clave}: cantidad fraccionaria ({cant:g}); se redondeo.')
