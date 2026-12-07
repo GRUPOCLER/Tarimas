@@ -838,3 +838,78 @@ class OVCuadrillaMiembro(Base):
     usuario      = Column(String(50), index=True, nullable=False)
     es_jefe      = Column(Boolean, default=False)        # jefe de la cuadrilla (el gerente del que dependen)
     __table_args__ = (UniqueConstraint("cuadrilla_id", "usuario", name="uq_cuadrilla_usuario"),)
+
+
+# ── RECEPCION EN SUCURSAL RAIKER E INCIDENCIAS (malos surtidos) ──
+class OVRecepcion(Base):
+    """Lo que la sucursal Raiker confirma haber recibido de una OV (checklist por partida)."""
+    __tablename__ = "ov_recepciones"
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    ov_id         = Column(String(30), ForeignKey("ordenes_venta.id"), unique=True, index=True, nullable=False)
+    estado        = Column(String(20), default="completa")      # completa | con_diferencias
+    recibido_por  = Column(String(50))
+    recibido_en   = Column(DateTime)
+    actualizado_en = Column(DateTime)
+    observaciones = Column(Text)
+
+
+class OVRecepcionLinea(Base):
+    __tablename__ = "ov_recepcion_lineas"
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    recepcion_id = Column(Integer, ForeignKey("ov_recepciones.id"), index=True, nullable=False)
+    linea_id     = Column(Integer, index=True)
+    codigo       = Column(String(60))
+    descripcion  = Column(Text)
+    enviada      = Column(Integer, default=0)      # lo que salio de Refacciones (empacado)
+    recibida     = Column(Integer, default=0)
+    nota         = Column(String(200))
+
+
+class OVRecepcionFoto(Base):
+    """Evidencia que sube la sucursal (por partida o general). Misma reduccion que las fotos de preparacion."""
+    __tablename__ = "ov_recepcion_fotos"
+    id           = Column(String(12), primary_key=True, default=gen_id)
+    recepcion_id = Column(Integer, ForeignKey("ov_recepciones.id"), index=True, nullable=False)
+    linea_id     = Column(Integer)
+    nota         = Column(String(120))
+    nombre       = Column(String(150))
+    tam          = Column(Integer, default=0)
+    subido_en    = Column(DateTime, server_default=func.now())
+    subido_por   = Column(String(50))
+    contenido    = Column(LargeBinary)
+    miniatura    = Column(LargeBinary)
+
+
+class OVIncidencia(Base):
+    """Seguimiento de diferencias reportadas en la recepcion: sirve para comparar contra lo surtido y medir malos surtidos."""
+    __tablename__ = "ov_incidencias"
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    folio         = Column(String(12), unique=True, index=True)     # INC-0001
+    ov_id         = Column(String(30), ForeignKey("ordenes_venta.id"), index=True, nullable=False)
+    recepcion_id  = Column(Integer, index=True)
+    estado        = Column(String(12), default="abierta", index=True)   # abierta | en_revision | resuelta
+    causa         = Column(String(24))                                  # mal_surtido | faltante_origen | error_recepcion | dano_transporte | otra
+    faltan_piezas = Column(Integer, default=0)
+    sobran_piezas = Column(Integer, default=0)
+    creada_en     = Column(DateTime, server_default=func.now())
+    creada_por    = Column(String(50))
+    resuelta_en   = Column(DateTime)
+    resuelta_por  = Column(String(50))
+    resolucion    = Column(Text)
+
+
+class OVIncComentario(Base):
+    __tablename__ = "ov_inc_comentarios"
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    incidencia_id = Column(Integer, ForeignKey("ov_incidencias.id"), index=True, nullable=False)
+    en            = Column(DateTime, server_default=func.now())
+    por           = Column(String(50))
+    texto         = Column(Text)
+
+
+class PortalSucursal(Base):
+    """Limita a un usuario 'sucursal' a las OV Raiker cuyo destino contiene este texto (vacio = todas las de Raiker)."""
+    __tablename__ = "portal_sucursales"
+    id      = Column(Integer, primary_key=True, autoincrement=True)
+    usuario = Column(String(50), index=True, nullable=False)
+    patron  = Column(String(120), nullable=False)

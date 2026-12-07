@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import OrdenVenta, OVCuadrilla, OVCuadrillaMiembro, OVCorreccion, OVAdjunto, OVConfig
+from models.models import OrdenVenta, OVCuadrilla, OVCuadrillaMiembro, OVCorreccion, OVAdjunto, OVConfig, OVIncidencia
 from services.permisos import acceso_modulo
 from services import cuadrillas as cq
 
@@ -104,5 +104,11 @@ async def alertas(db: AsyncSession = Depends(get_db), user: dict = Depends(get_c
         for ov_id in (await db.execute(select(OVAdjunto.ov_id).where(OVAdjunto.tipo == "entrega_revision"))).scalars():
             if ov_id in vis:
                 out.append(_a("entrega_revision", "atencion", vis[ov_id].num_ov, f"Entrega en revisión: OV {vis[ov_id].num_ov}", "Un gerente debe revisar la entrega solicitada.", None))
+        # incidencias de recepcion (la sucursal reporto diferencias) que nadie ha cerrado
+        for i in (await db.execute(select(OVIncidencia).where(OVIncidencia.estado != "resuelta"))).scalars():
+            a = _a("incidencia", "urgente" if i.estado == "abierta" else "atencion", i.ov_id, f"Incidencia {i.folio}: OV {i.ov_id}",
+                   f"Sucursal reporta {i.faltan_piezas or 0} pza faltante(s) y {i.sobran_piezas or 0} sobrante(s). Estado: {i.estado.replace('_', ' ')}.", i.creada_en)
+            a["ruta"] = f"/ov/incidencias/{i.id}"
+            out.append(a)
     out.sort(key=lambda a: (NIVEL_ORD[a["nivel"]], a["desde"] or "9"))
     return {"alertas": out, "resumen": {k: sum(1 for a in out if a["nivel"] == k) for k in NIVEL_ORD}}

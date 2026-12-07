@@ -55,11 +55,16 @@ async def ver(token: str, request: Request, response: Response, db: AsyncSession
         raise HTTPException(404, "Esta liga no existe o ya no está vigente.")
     e.vistas = (e.vistas or 0) + 1
     e.ultima_vista = datetime.utcnow()
+    d = await armar_seguimiento(db, ov)
+    await db.commit()
+    return d
+
+
+async def armar_seguimiento(db, ov) -> dict:
+    """Lo que ve quien consulta una OV (cliente por liga, o vendedor desde el portal): etapas, avance, partidas y guias. Sin precios ni datos internos."""
     ls = list((await db.execute(select(OVLinea).where(OVLinea.ov_id == ov.id).order_by(OVLinea.linea))).scalars())
     evs = list((await db.execute(select(OVEvento).where(OVEvento.ov_id == ov.id).order_by(OVEvento.en, OVEvento.id))).scalars())
     cajas = list((await db.execute(select(OVCaja).where(OVCaja.ov_id == ov.id, OVCaja.estatus == "cerrada"))).scalars())
-    await db.commit()
-
     fechas = {}
     for ev in evs:
         fechas.setdefault(ev.estatus, ev.en)

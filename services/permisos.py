@@ -19,6 +19,8 @@ ROLES_INFO = {
     "gerente":     "Jefatura del modulo: autoriza, reabre, reimprime y registra operadores",
     "sap":         "Encargado SAP: carga OV y registra la entrega en SAP",
     "facturacion": "Facturacion: registra la factura",
+    "vendedor":    "Ventas: consulta el avance de una OV por su numero",
+    "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
 }
 
 MODULOS = {
@@ -36,6 +38,11 @@ MODULOS = {
         "nombre": "Refacciones", "ruta": "/ov", "disponible": True,
         "desc": "Control de OV: surtido, preparacion, entrega SAP, factura y etiquetas",
         "roles": ["operador", "gerente", "sap", "facturacion"],
+    },
+    "portal_ov": {
+        "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
+        "desc": "Vendedores: busca tu OV y sigue su avance. Sucursal Raiker: confirma lo recibido y reporta diferencias",
+        "roles": ["vendedor", "sucursal"],
     },
 }
 

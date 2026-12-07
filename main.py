@@ -10,7 +10,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas
+from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -234,6 +234,8 @@ app.include_router(odoo.router,      prefix="/api/odoo",      tags=["odoo"])
 app.include_router(admin.router,     prefix="/api/admin",     tags=["admin"])
 app.include_router(reimpresiones.router, prefix="/api/reimpresiones", tags=["reimpresiones"])
 app.include_router(analisis.router, prefix="/api/analisis", tags=["analisis"])
+app.include_router(portal_ov.router, prefix="/api/portal", tags=["portal"])
+app.include_router(incidencias.router, prefix="/api/incidencias", tags=["incidencias"])
 app.include_router(ov_alertas.router, prefix="/api/ov-alertas", tags=["ov-alertas"])
 app.include_router(ov_cuadrillas.router, prefix="/api/ov-cuadrillas", tags=["ov-cuadrillas"])
 app.include_router(ov.router, prefix="/api/ov", tags=["ov"])
