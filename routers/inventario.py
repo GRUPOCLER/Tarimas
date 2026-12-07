@@ -1,6 +1,6 @@
 """Inventario y Operaciones: mapa del almacen, existencias (Odoo, solo lectura) y conteos de auditoria.
 Port de la version Apps Script (Almacen.gs, Conteo.gs, Capturas.gs). Odoo NUNCA se modifica."""
-import asyncio, io, csv, json, os, re, uuid
+import asyncio, time, io, csv, json, os, re, uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy import select, delete, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -243,7 +243,9 @@ async def api_estado_sync(db: AsyncSession = Depends(get_db), u: dict = Depends(
 
 async def sincronizar(db, usuario, registrar=True):
     async with _lock_sync:
+        _t0 = time.perf_counter()
         quants = await O.existencias_odoo()
+        _t1 = time.perf_counter()
         mapa = {txt(c) for (c,) in (await db.execute(select(InvUbicacion.codigo))).all()}
         acum, sin_mapa = {}, set()
         for q in quants:
@@ -261,6 +263,9 @@ async def sincronizar(db, usuario, registrar=True):
             await log(db, usuario, "SYNC_ODOO", f"{len(quants)} quants")
         await db.commit()
         _auto["error"] = ""
+        from services import medicion
+        medicion.tarea("sync_odoo_lectura", (_t1 - _t0) * 1000, len(quants))
+        medicion.tarea("sync_odoo_guardado", (time.perf_counter() - _t1) * 1000, len(filas))
     return await estado_sync(db)
 
 

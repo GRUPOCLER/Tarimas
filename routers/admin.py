@@ -144,3 +144,13 @@ async def ver_logs(
         "detalle": l.detalle,
         "exito":   l.exito,
     } for l in result.scalars()]
+
+
+@router.get("/medicion")
+async def medicion(reiniciar: bool = False, minimo: int = 1, user: dict = Depends(solo_admin)):
+    """Resumen de rendimiento por ruta (p50/p95, tiempo en BD, consultas, tamano). Ver services/medicion.py."""
+    from services import medicion as _m
+    r = _m.resumen(minimo)
+    if reiniciar:
+        _m.reiniciar()
+    return r

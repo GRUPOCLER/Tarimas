@@ -8,6 +8,8 @@ from sqlalchemy import text
 load_dotenv()
 
 from database import engine, Base
+from services import medicion
+from services.medicion import Medidor
 from routers import auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab
 
 @asynccontextmanager
@@ -198,12 +200,14 @@ async def _asegurar_admins():
     except Exception as e:
         print(f"[admin] ADMIN_USUARIOS omitido: {type(e).__name__}: {e}")
 
+medicion.instalar(engine)
 app = FastAPI(
     title="Sistema Operativo GRUPO CLER",
     version="2.0.0",
     lifespan=lifespan
 )
 
+app.add_middleware(Medidor)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
