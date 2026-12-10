@@ -31,6 +31,24 @@ def resolver_nivel(cfg: dict, bodega, rack, nivel):
     return None
 
 
+def capacidad(x, v):
+    """Tarimas que caben en una ubicacion: medida del nivel > capacidad de la ubicacion > valor por defecto."""
+    return (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+
+
+async def ocupadas_por_ubicacion(db, con_rehab=True):
+    """{codigo: espacios usados} = lineas con existencia (Odoo, una linea = una tarima) + equipos rehabilitados ya ubicados.
+    Cuenta en SQL: no trae las existencias a memoria."""
+    from services.rehab_core import ocupacion_rehab
+    ocupadas = defaultdict(int)
+    for cod, n in (await db.execute(select(InvExistencia.codigo, func.count()).where(InvExistencia.cantidad > 0).group_by(InvExistencia.codigo))).all():
+        ocupadas[txt(cod)] += n
+    if con_rehab:
+        for c, o in (await ocupacion_rehab(db)).items():
+            ocupadas[c] += o["esp"]
+    return ocupadas
+
+
 async def cargar_cfg(db):
     return {(txt(r.bodega), txt(r.rack), txt(r.nivel)): r for r in (await db.execute(select(InvNivelRack))).scalars()}
 
@@ -273,14 +291,8 @@ async def sugerir(sku: str, piezas: int = 1, capas: int = 1, maximo: int = 5, db
     if peso_req is None: avisos.append("El producto no tiene peso en el catalogo: no se valida la carga del nivel")
     if not clase: avisos.append("El producto no tiene clase ORO, PLATA o BRONCE: se sugiere en cualquier zona")
     cfg = await cargar_cfg(db)
-    ocupadas, mismo, mismo_rack = defaultdict(int), set(), set()
-    for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-        ocupadas[txt(e.codigo)] += 1       # una linea de producto = una tarima (supuesto)
-    from services.rehab_core import ocupacion_rehab        # equipos rehabilitados (aun sin Odoo) tambien ocupan espacio
-    for c, o in (await ocupacion_rehab(db)).items():
-        ocupadas[c] += o["esp"]
-        if txt(e.producto).upper() == sku:
-            mismo.add(txt(e.codigo))
+    ocupadas = await ocupadas_por_ubicacion(db)
+    mismo, mismo_rack = {txt(c) for (c,) in (await db.execute(select(InvExistencia.codigo).where(InvExistencia.cantidad > 0, func.upper(InvExistencia.producto) == sku).distinct())).all()}, set()
     ubs = [x for x in await ubs_visibles(db, u) if txt(x.bodega) and (not txt(x.tipo) or txt(x.tipo) == "rack")]
     for x in ubs:
         if txt(x.codigo) in mismo:
@@ -290,7 +302,7 @@ async def sugerir(sku: str, piezas: int = 1, capas: int = 1, maximo: int = 5, db
     for x in ubs:
         cod, b, r, n, z = txt(x.codigo), txt(x.bodega), txt(x.rack), txt(x.nivel), txt(x.zona).upper()
         v = resolver_nivel(cfg, b, r, n)
-        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+        cap = capacidad(x, v)
         libres = cap - ocupadas.get(cod, 0)
         if libres <= 0:
             descartadas["sin espacio"] += 1; continue

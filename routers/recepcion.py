@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import InvUbicacion, InvExistencia, ProdClase, CatalogoItem, AcomodoRegistro
 from routers.inventario import inv_user, exige_gestor, log
-from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, ALTO_BASE_TARIMA_CM, TARIMAS_POR_DEFECTO, _rack_num
+from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, capacidad, ocupadas_por_ubicacion, ALTO_BASE_TARIMA_CM, _rack_num
 from services import inv_odoo
 from services.inv_core import txt, num, ahora, iso
 
@@ -179,19 +179,13 @@ async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(
         o = sug["opciones"][0]
         alt = {x["codigo"] for x in sug["opciones"][1:]}
         cfg = await cargar_cfg(db)
-        visibles = {x.codigo: x for x in await ubs_visibles(db, u)}
-        visibles = set(visibles.values())
-        usadas = defaultdict(int)
-        for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-            usadas[txt(e.codigo)] += 1
-        from services.rehab_core import ocupacion_rehab
-        for c_, o_ in (await ocupacion_rehab(db)).items():
-            usadas[c_] += o_["esp"]
+        visibles = set(await ubs_visibles(db, u))
+        usadas = await ocupadas_por_ubicacion(db)
         for x in (await db.execute(select(InvUbicacion).where(InvUbicacion.bodega == o["bodega"], InvUbicacion.rack == o["rack"], InvUbicacion.lado == o["lado"]))).scalars():
             if x not in visibles:
                 continue
             v = resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))
-            cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+            cap = capacidad(x, v)
             c = txt(x.codigo)
             mapa.append({"codigo": c, "tramo": txt(x.tramo), "nivel": txt(x.nivel),
                          "estado": "sugerida" if c == o["codigo"] else "alternativa" if c in alt else "ocupada" if usadas.get(c, 0) >= cap else "libre"})
@@ -274,19 +268,14 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
     sigue = round(100 * sum(1 for r in reg7 if r.real == r.sugerida) / len(reg7)) if reg7 else None
     horas = [(r.completado_en - r.recibido_en).total_seconds() / 3600 for r in reg7 if r.estado == "completado" and r.completado_en and r.recibido_en]
     cfg = await cargar_cfg(db)
-    usadas = defaultdict(int)
-    for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-        usadas[txt(e.codigo)] += 1
-    from services.rehab_core import ocupacion_rehab
-    for c_, o_ in (await ocupacion_rehab(db)).items():
-        usadas[c_] += o_["esp"]
+    usadas = await ocupadas_por_ubicacion(db)
     zonas, plano = defaultdict(lambda: [0, 0]), set()
     for x in vis:
         plano.add(txt(x.codigo))
         if not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
             continue
         v = resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))
-        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+        cap = capacidad(x, v)
         z = txt(x.zona).upper() or "SIN ZONA"
         zonas[z][0] += cap
         zonas[z][1] += min(cap, usadas.get(txt(x.codigo), 0))
