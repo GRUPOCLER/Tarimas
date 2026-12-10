@@ -108,10 +108,9 @@ def _ser_reg(r):
 async def _contexto(db):
     items = (await db.execute(select(CatalogoItem))).scalars().all()
     clases = {r.sku: r for r in (await db.execute(select(ProdClase))).scalars()}
-    regs = (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.estado != "cancelado"))).scalars().all()
-    hechas = defaultdict(int)
-    for r in regs:
-        hechas[(r.picking, _n(r.sku))] += r.piezas or 0
+    hechas = defaultdict(int)       # piezas ya acomodadas por (recibo, sku); se suma en SQL
+    for picking, sku, piezas in (await db.execute(select(AcomodoRegistro.picking, AcomodoRegistro.sku, func.coalesce(func.sum(AcomodoRegistro.piezas), 0)).where(AcomodoRegistro.estado != "cancelado").group_by(AcomodoRegistro.picking, AcomodoRegistro.sku))).all():
+        hechas[(picking, _n(sku))] += piezas
     return _catalogo_por_norm(items), {_n(k): v for k, v in clases.items()}, hechas
 
 
@@ -138,11 +137,15 @@ async def lista_recibos(refrescar: bool = False, db: AsyncSession = Depends(get_
 
 @router.get("/recibo")
 async def detalle_recibo(picking: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    return await _detalle(db, u, picking, await _contexto(db))
+
+
+async def _detalle(db, u, picking, ctx):
     recibos, _ = await _recibos_u(db, u)
     r = next((x for x in recibos if x["picking"] == picking), None)
     if not r:
         raise HTTPException(404, "No encuentro ese recibo (puede que ya tenga mas de 14 dias o no tenga equipos en genérica)")
-    cat, clases, hechas = await _contexto(db)
+    cat, clases, _ = ctx
     regs = {(x.picking, _n(x.sku), x.tarima_no): x for x in (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.picking == picking, AcomodoRegistro.estado != "cancelado"))).scalars()}
     lineas = []
     for l in r["lineas"]:
@@ -163,7 +166,8 @@ async def detalle_recibo(picking: str, db: AsyncSession = Depends(get_db), u: di
 @router.get("/tarima")
 async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """Armado de una tarima + ubicacion sugerida + mini mapa del rack."""
-    det = await detalle_recibo(picking, db, u)
+    ctx = await _contexto(db)                 # una sola carga para todo el armado
+    det = await _detalle(db, u, picking, ctx)
     l = next((x for x in det["lineas"] if _n(x["clave"]) == _n(sku)), None)
     if not l:
         raise HTTPException(404, "Ese equipo no esta en el recibo")
@@ -172,7 +176,7 @@ async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(
     t = next((x for x in l["tarimas"] if x["n"] == n), None)
     if not t:
         raise HTTPException(404, "Esa tarima no existe")
-    cat, _, _ = await _contexto(db)
+    cat = ctx[0]
     sug = await sugerir(sku=cat[_n(sku)].sku, piezas=t["piezas"], capas=t["capas"], maximo=6, db=db, u=u)
     mapa = []
     if sug["opciones"]:
