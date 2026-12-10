@@ -29,11 +29,6 @@ STOP_LINEA = ('REPRESENTANTE', 'COMENTARIOS', 'PÁGINA', 'PAGINA', 'DE ALMACÉN'
               'FECHA', 'HORA', 'NÚMERO', 'NUMERO', '#', 'UNIDAD', 'CTD')
 
 
-def detectar_sap_transaccion(texto: str) -> bool:
-    t = texto.upper()
-    return 'TRANSACCIÓN ENTRE ALMACENES' in t or 'TRANSACCION ENTRE ALMACENES' in t
-
-
 def _es_stop(linea: str) -> bool:
     l = linea.strip().upper()
     return (not l) or any(l.startswith(s) for s in STOP_LINEA)

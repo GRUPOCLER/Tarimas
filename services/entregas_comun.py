@@ -1,11 +1,10 @@
 """Helpers, esquemas (Pydantic) y serializadores compartidos por los routers de entregas (crud, tarimas, impresion)."""
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
+from fastapi import HTTPException
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sqlalchemy import select, func, delete
+from sqlalchemy import select
 
-from sqlalchemy.exc import IntegrityError
 
 from pydantic import BaseModel
 
@@ -13,14 +12,12 @@ from typing import Optional, List
 
 from datetime import datetime, timedelta
 
-import io, re, time, uuid, json
+import io, re, time, uuid
 
-from database import get_db
 
 from routers.guias import guias_de
-from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
+from models.models import Entrega, Producto, Tarima, DetalleTarima, LogAcceso, SolicitudReimpresion, CatalogoItem
 
-from services.auth import verificar_token
 
 from services.comunes import require_roles as _require_roles
 
@@ -206,7 +203,7 @@ async def _crear_adicionales_catalogo(db, id_e: str, productos) -> list:
     return creados
 
 def _extraer_texto_pdf(contenido: bytes) -> str:
-    import pdfplumber, io
+    import pdfplumber
     texto = ""
     with pdfplumber.open(io.BytesIO(contenido)) as pdf:
         for page in pdf.pages:
@@ -454,7 +451,7 @@ async def _controlar_impresion(db: AsyncSession, user: dict, veces_previas: int,
     if sol_rechazada and not (motivo or "").strip():
         raise HTTPException(
             status_code=403,
-            detail=f"Tu solicitud anterior fue rechazada" +
+            detail="Tu solicitud anterior fue rechazada" +
                    (f" ({sol_rechazada.comentario_resolucion})" if sol_rechazada.comentario_resolucion else "") +
                    ". Escribe un nuevo motivo para volver a solicitar."
         )

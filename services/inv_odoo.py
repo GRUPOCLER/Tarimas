@@ -1,6 +1,6 @@
 """Lecturas de Odoo para Inventario y Operaciones. SOLO LECTURA: aqui no hay create/write/unlink.
 Port de Odoo.gs (Apps Script). Timeout largo porque las existencias son miles de quants."""
-import os, re, httpx
+import os, re
 from datetime import datetime, timezone
 from services import odoo as _o
 

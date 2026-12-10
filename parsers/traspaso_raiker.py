@@ -17,13 +17,6 @@ RE_QTY_END = re.compile(r'(\d+\.\d{2})\s*$')
 STOP_WORDS = {'TOTALES', 'COMENTARIOS', 'CANTIDAD', 'PAGINA', 'PÁGINA', 'RESPONSABLE'}
 
 
-def detectar_traspaso_raiker(texto: str) -> bool:
-    t = texto.upper()
-    tiene_folio_retailone = 'RETAILONE' in t.replace(' ', '')
-    tiene_tipo = ('SALIDA POR TRASPASO' in t) or ('ENTRADA POR TRASPASO' in t)
-    return tiene_folio_retailone and tiene_tipo
-
-
 def parsear_traspaso_raiker(texto: str) -> dict:
     lineas = [l.strip() for l in texto.split('\n') if l.strip()]
 

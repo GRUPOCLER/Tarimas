@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import InvUbicacion, InvExistencia, ProdClase, CatalogoItem, AcomodoRegistro
 from routers.inventario import inv_user, exige_gestor, log
-from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, capacidad, ocupadas_por_ubicacion, ALTO_BASE_TARIMA_CM, _rack_num
+from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, capacidad, ocupadas_por_ubicacion, ALTO_BASE_TARIMA_CM
 from services import inv_odoo
 from services.inv_core import txt, num, ahora, iso
 

@@ -8,7 +8,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import InvUbicacion, InvExistencia, RehabEnvio, RehabEquipo, RehabHistorial
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial
 from routers.inventario import inv_user, exige_gestor, log
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso

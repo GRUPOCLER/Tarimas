@@ -2,7 +2,6 @@
 - Vendedor: busca su OV por numero exacto y ve el tracking (sin listas, sin precios). No hay avisos que generar: consulta cuando quiere.
 - Sucursal Raiker: confirma lo recibido por partida, adjunta evidencia y reporta diferencias; eso abre una incidencia para Refacciones.
 """
-import io
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -16,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models.models import (OrdenVenta, OVLinea, OVConfig, OVRecepcion, OVRecepcionLinea, OVRecepcionFoto,
-                           OVIncidencia, OVIncComentario, PortalSucursal)
+                           OVIncidencia, PortalSucursal)
 from services.permisos import acceso_modulo
 from routers.seguimiento import armar_seguimiento
 

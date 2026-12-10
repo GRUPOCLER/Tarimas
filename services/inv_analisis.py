@@ -1,8 +1,7 @@
 """Analisis de conteos: reporte, validacion contra movimientos de Odoo, mal surtido. Port de Conteo.gs.
 Trabaja con filas ORM (InvConteoUbic / InvConteoLinea) ya cargadas; solo analizarMovimientos consulta Odoo (lectura)."""
 import json
-from datetime import datetime
-from services.inv_core import *
+from services.inv_core import EPS, ahora, es_otra_un, iso, num, r1, r2, resumen_otras_un, txt
 from services import inv_odoo as O
 
 

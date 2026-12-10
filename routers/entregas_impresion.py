@@ -1,32 +1,27 @@
 """Etiquetas, lista de empaque (completa y parcial) y control de impresion/reimpresion."""
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
+from fastapi import APIRouter, Depends, HTTPException
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func
 
-from sqlalchemy.exc import IntegrityError
 
-from pydantic import BaseModel
 
-from typing import Optional, List
+from typing import Optional
 
 from datetime import datetime
 
-import io, re, time, uuid, json
+import re, json
 
 from database import get_db
 
-from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
+from models.models import Entrega, Producto, Tarima, DetalleTarima, LogAcceso, SolicitudReimpresion, CatalogoItem
 
-from services.auth import verificar_token
 
-from services.comunes import require_roles as _require_roles
 
 from services.comunes import iso as _iso
 
 # ── DEPENDENCIA DE AUTH ──────────────────────────────────────
-from services.permisos import acceso_modulo
 
 from services.entregas_comun import (
     MarcarImpresoIn,

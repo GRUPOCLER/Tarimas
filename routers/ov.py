@@ -1967,11 +1967,6 @@ def _procesar_foto(datos: bytes):
     return jpg(im, 1600, 78), jpg(im, 360, 70)
 
 
-def _foto_ser(f: OVFoto) -> dict:
-    return {"id": f.id, "caja_id": f.caja_id, "nota": f.nota or "", "nombre": f.nombre, "tam": f.tam or 0,
-            "en": _iso(f.subido_en), "por": f.subido_por}
-
-
 async def _fotos_lista(db, ov_id) -> list:
     r = await db.execute(select(OVFoto.id, OVFoto.caja_id, OVFoto.nota, OVFoto.nombre, OVFoto.tam, OVFoto.subido_en, OVFoto.subido_por)
                          .where(OVFoto.ov_id == ov_id).order_by(OVFoto.subido_en, OVFoto.id))

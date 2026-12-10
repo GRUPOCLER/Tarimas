@@ -1,6 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, BackgroundTasks, Response
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, BackgroundTasks, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete, or_
+from sqlalchemy import select, func, or_
 from pydantic import BaseModel
 from typing import Optional
 from urllib.parse import quote
@@ -9,7 +9,6 @@ from datetime import datetime
 
 from database import get_db
 from models.models import CatalogoItem, CatalogoHistorial, CatalogoAdicional, CatalogoOdoo
-from services.auth import verificar_token
 from services.comunes import iso as _iso
 
 router = APIRouter()

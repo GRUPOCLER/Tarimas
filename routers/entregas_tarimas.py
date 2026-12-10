@@ -1,32 +1,26 @@
 """Tarimas/cajas de una entrega: crear, asignar, quitar, dimensiones, cerrar, reapertura."""
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
+from fastapi import APIRouter, Depends, HTTPException
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sqlalchemy import select, func, delete
+from sqlalchemy import select
 
 from sqlalchemy.exc import IntegrityError
 
-from pydantic import BaseModel
 
-from typing import Optional, List
 
 from datetime import datetime
 
-import io, re, time, uuid, json
+import re
 
 from database import get_db
 
-from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
+from models.models import Entrega, Producto, Tarima, DetalleTarima, SolicitudReimpresion
 
-from services.auth import verificar_token
 
-from services.comunes import require_roles as _require_roles
 
-from services.comunes import iso as _iso
 
 # ── DEPENDENCIA DE AUTH ──────────────────────────────────────
-from services.permisos import acceso_modulo
 
 from services.entregas_comun import (
     AsignarLoteIn,
