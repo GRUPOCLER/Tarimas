@@ -796,6 +796,7 @@ class RehabEquipo(Base):
     estado         = Column(String(12), default="por_recibir", index=True)
     ubicacion      = Column(String(60), index=True)
     sugerida       = Column(String(60))
+    ubicacion_prevista = Column(String(60))                        # ubicacion que trae la relacion de Servicio/almacen (precarga); se confirma al recibir
     motivo         = Column(String(200))                           # si la ubicacion no es la sugerida
     entrega        = Column(String(120))
     recibido_por   = Column(String(60))

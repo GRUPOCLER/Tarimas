@@ -25,6 +25,7 @@ COLUMNAS = [
     ("serie", "Serie", ("serie", "no serie", "no de serie", "n de serie", "num de serie", "numero de serie", "numero serie", "n s", "ns", "num serie", "serial", "serie equipo")),
     ("referencia", "Referencia de servicio", ("referencia de servicio", "referencia", "orden de servicio", "folio de servicio", "folio servicio", "orden", "os", "folio")),
     ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
+    ("ubicacion", "Ubicacion", ("ubicacion", "ubicacion prevista", "ubicacion destino", "ubic", "rack", "lugar", "ubicacion de acomodo", "codigo de ubicacion")),
     ("observaciones", "Observaciones", ("observaciones", "observacion", "comentarios", "notas", "nota")),
     ("cantidad", "Cantidad", ("cantidad", "cant", "piezas", "pzas", "qty")),
 ]
@@ -64,7 +65,7 @@ def _filas_archivo(nombre, crudo):
         if len(hits) >= 2 and ("modelo" in hits or "descripcion" in hits or "serie" in hits):
             pos = i; break
     if pos is None:
-        raise HTTPException(422, "No encontre los encabezados. Usa la plantilla: Tarima, Modelo, Descripcion, Serie, Referencia de servicio, Grado propuesto, Observaciones, Cantidad")
+        raise HTTPException(422, "No encontre los encabezados. Usa la plantilla: Tarima, Modelo, Descripcion, Serie, Referencia de servicio, Grado propuesto, Ubicacion, Observaciones, Cantidad")
     cols = {}
     for j, c in enumerate(matriz[pos]):
         k = _ALIAS.get(_h(c))
@@ -90,7 +91,7 @@ async def plantilla(u: dict = Depends(inv_user)):
     ws.append([c[1] for c in COLUMNAS])
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F4E79"); c.alignment = Alignment(horizontal="center")
-    for col, w in zip("ABCDEFGH", (12, 18, 38, 22, 24, 16, 40, 10)):
+    for col, w in zip("ABCDEFGHI", (12, 18, 38, 22, 24, 16, 22, 40, 10)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
     ins = wb.create_sheet("Instrucciones")
@@ -99,6 +100,7 @@ async def plantilla(u: dict = Depends(inv_user)):
         ["Una fila por equipo. Los equipos que vienen en la misma tarima llevan el mismo valor en Tarima (T1, T2...). Si viene suelto, deja Tarima vacia."],
         ["Modelo o Descripcion: al menos uno. Serie: recomendada; no se repite en toda la plataforma."],
         ["Grado propuesto: AA, A, B, C o D (opcional). El almacen confirma el grado final al recibir."],
+        ["Ubicacion: codigo de la ubicacion donde se va a acomodar (opcional). Debe existir en el plano; al recibir la tarima ya aparece capturada y solo se confirma. Los equipos de una misma tarima llevan la misma ubicacion."],
         ["Cantidad: solo para equipos sin serie (se crean N equipos iguales). Vacia = 1."],
         [""], ["Grados"],
     ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
@@ -144,6 +146,31 @@ def _validar(filas, ya):
     return ok, errores
 
 
+async def _validar_ubicaciones(db, u, ok, errores):
+    """La ubicacion es opcional. Si viene: debe existir en el plano del usuario y ser la misma para toda la tarima.
+    Se guarda el codigo oficial (no como lo escribieron)."""
+    if not any(txt(f.get("ubicacion")) for f in ok):
+        return ok, errores
+    norm = lambda s: re.sub(r"[^A-Z0-9]", "", txt(s).upper())
+    mapa = {norm(x.codigo): txt(x.codigo) for x in await ubs_visibles(db, u)}
+    por_tarima, buenas = {}, []
+    for f in ok:
+        c = txt(f.get("ubicacion"))
+        if not c:
+            buenas.append(f); continue
+        oficial = mapa.get(norm(c))
+        if not oficial:
+            errores.append({"fila": f["_fila"], "motivo": f"La ubicacion {c} no existe en tus almacenes (revisa el codigo del rack)"}); continue
+        tar = txt(f.get("tarima"))
+        if tar:
+            previa = por_tarima.setdefault(tar, oficial)
+            if previa != oficial:
+                errores.append({"fila": f["_fila"], "motivo": f"La tarima {tar} trae dos ubicaciones ({previa} y {oficial}): una tarima va en una sola ubicacion"}); continue
+        buenas.append({**f, "ubicacion": oficial})
+    errores.sort(key=lambda e: e["fila"])
+    return buenas, errores
+
+
 @router.post("/envios/importar")
 async def importar(archivo: UploadFile = File(...), confirmar: bool = False, entrega: str = "", nota: str = "",
                    db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
@@ -158,11 +185,12 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
     if len(filas) > MAX_FILAS:
         raise HTTPException(422, f"El archivo trae {len(filas)} filas; el maximo por envio es {MAX_FILAS}")
     ok, errores = _validar(filas, await _series_existentes(db))
+    ok, errores = await _validar_ubicaciones(db, u, ok, errores)
     total = sum(f["cantidad"] for f in ok)
     tarimas = {txt(f.get("tarima")) for f in ok if txt(f.get("tarima"))}
     vista = {"filas": len(filas), "equipos": total, "tarimas": len(tarimas), "sueltos": sum(f["cantidad"] for f in ok if not txt(f.get("tarima"))),
              "errores": errores[:100], "total_errores": len(errores), "sin_columna": faltan,
-             "muestra": [{k: f.get(k, "") for k in ("tarima", "modelo", "descripcion", "serie", "referencia", "grado")} | {"cantidad": f["cantidad"]} for f in ok[:8]]}
+             "muestra": [{k: f.get(k, "") for k in ("tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion")} | {"cantidad": f["cantidad"]} for f in ok[:8]]}
     if not confirmar:
         return {"confirmado": False, **vista}
     if errores:
@@ -178,7 +206,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
         for _ in range(f["cantidad"]):
             e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40],
                             modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
-                            grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), estado="por_recibir", entrega=env.entrega,
+                            grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), ubicacion_prevista=txt(f.get("ubicacion"))[:60], estado="por_recibir", entrega=env.entrega,
                             creado_por=u["email"], creado_en=ahora())
             db.add(e); nuevos.append(e)
     await db.flush()
@@ -195,7 +223,7 @@ def _ser(e, en_envio=None):
     return {"id": e.id, "folio": txt(e.folio), "envio": en_envio, "origen": txt(e.origen), "bulto": txt(e.bulto), "tarima": txt(e.tarima), "tarima_nombre": txt(e.tarima_nombre),
             "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "serie": txt(e.serie), "referencia": txt(e.referencia),
             "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
-            "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
+            "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "ubicacion_prevista": txt(e.ubicacion_prevista), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
             "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "creado_en": iso(e.creado_en),
             "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
 
@@ -386,7 +414,9 @@ async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
     if not llegan:
         await db.commit()
         return {"recibidos": 0, "faltantes": len(faltan)}
-    ub = await _ubicacion_valida(db, u, body.get("escaneada"))
+    prev = {txt(e.ubicacion_prevista) for e, _, _ in llegan if txt(e.ubicacion_prevista)}
+    escaneada = body.get("escaneada") or (next(iter(prev)) if len(prev) == 1 else "")
+    ub = await _ubicacion_valida(db, u, escaneada)
     grado_ref = peor_grado([g for _, g, _ in llegan])
     esp = espacios({e.tarima for e, _, _ in llegan if e.tarima}, sum(1 for e, _, _ in llegan if not e.tarima)) or 1
     sugerida = await _colocar(db, u, llegan, ub, grado_ref, esp, body.get("motivo"))
