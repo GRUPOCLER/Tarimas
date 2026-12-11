@@ -15,7 +15,6 @@ if len(sys.argv) >= 4 and sys.argv[1] == "--diff":
         print("DIFERENTE:", k); print("   antes  :", json.dumps(a.get(k), ensure_ascii=False)[:400]); print("   despues:", json.dumps(b.get(k), ensure_ascii=False)[:400])
     print(f"{len(a)} llamadas comparadas, {len(mal)} diferencias"); sys.exit(1 if mal else 0)
 
-from sqlalchemy import text
 from database import engine, Base, AsyncSessionLocal
 import models.models as M
 from routers import inventario, inventario_rec, inventario_fin, acomodo, recepcion, rehab
@@ -148,6 +147,30 @@ async def main(etq):
         sueltos = [e for e in eqs if not e["tarima"]]
         s2 = (await c.get("/api/rehab/sugerir?grado=B")).json()["opciones"][0]["codigo"]
         ok(await call("POST", "/api/rehab/recibir", "rehab recibir suelto", json={"equipos": [{"id": sueltos[0]["id"], "llego": True, "grado": "B"}], "escaneada": s2}), "rehab recibir suelto")
+        # ----- auditoria como testigo
+        pend = (await c.get("/api/rehab/validaciones")).json(); assert pend["total"] == 3 and len(pend["grupos"]) == 2, pend
+        SNAP["validaciones pendientes"] = norm({k: v for k, v in pend.items()})
+        ids_t = [e["id"] for g in pend["grupos"] if g["tarima"] for e in g["equipos"]]; id_s = [e["id"] for g in pend["grupos"] if not g["tarima"] for e in g["equipos"]]
+        r = await call("POST", "/api/rehab/validar", "almacen no valida", json={"ids": ids_t, "resultado": "ok"}); assert r.status_code == 403
+        r = await call("GET", "/api/rehab/lista-precios", "precios sin validar"); assert r.json()["filas"] == [], r.json()
+        r = await call("POST", "/api/rehab/salida", "salida sin validar", data={"ids": str(id_s[0]), "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-9"}, files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}); assert r.status_code == 409 and "valida" in r.text, r.text
+        ACTOR.update(rol="auditor", sub="admin")      # mismo usuario que recibio: no puede ser su testigo
+        r = await call("POST", "/api/rehab/validar", "auditor no valida lo que el recibio", json={"ids": ids_t, "resultado": "ok"}); assert r.status_code == 403
+        ACTOR.update(rol="auditor", sub="aud@x.com")
+        r = await call("POST", "/api/rehab/validar", "diferencia sin nota", json={"ids": id_s, "resultado": "diferencia"}); assert r.status_code == 422
+        ok(await call("POST", "/api/rehab/validar", "validar tarima", json={"ids": ids_t, "resultado": "ok"}), "validar tarima")
+        ok(await call("POST", "/api/rehab/validar", "reportar diferencia", json={"ids": id_s, "resultado": "diferencia", "nota": "La serie no coincide"}), "diferencia")
+        r = await call("GET", "/api/rehab/validaciones?estado=diferencia", "lista con diferencia"); assert r.json()["total"] == 1
+        r = await call("POST", "/api/rehab/recibir", "auditor no recibe", json={"equipos": [{"id": 1, "llego": True, "grado": "A"}]}); assert r.status_code == 403
+        ok(await call("POST", "/api/rehab/validar", "revalidar tras corregir", json={"ids": id_s, "resultado": "ok", "nota": "corregido"}), "revalidar")
+        assert (await c.get("/api/rehab/validaciones")).json()["total"] == 0
+        r = await call("PUT", f"/api/rehab/equipos/{id_s[0]}/grado", "auditor no cambia grado", json={"grado": "A", "motivo": "x"}); assert r.status_code == 403
+        ACTOR.update(rol="almacen", sub="admin")
+        ok(await call("PUT", f"/api/rehab/equipos/{id_s[0]}/grado", "cambio de grado reabre la validacion", json={"grado": "A", "motivo": "ajuste"}), "grado")
+        assert (await c.get("/api/rehab/validaciones")).json()["total"] == 1
+        ACTOR.update(rol="auditor", sub="aud@x.com")
+        ok(await call("POST", "/api/rehab/validar", "validar de nuevo", json={"ids": id_s, "resultado": "ok"}), "validar de nuevo")
+        ACTOR.update(rol="almacen", sub="admin")
         # fotos + lista comercial
         r = ok(await call("POST", "/api/rehab/fotos", "foto tarima", data={"tarima": tk, "nota": "llego con cinta"}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "foto tarima"); fid = r.json()["id"]
         ok(await call("POST", "/api/rehab/fotos", "foto equipo suelto", data={"equipo_id": str(sueltos[0]["id"])}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "foto suelto")
@@ -169,7 +192,7 @@ async def main(etq):
         ws["E2"] = 12345.5; ws["E3"] = "$1,000"; bi2 = io.BytesIO(); wb.save(bi2)
         r = ok(await call("POST", "/api/rehab/precios/importar", "importar precios", files={"archivo": ("p.xlsx", bi2.getvalue())}), "importar precios"); assert r.json()["guardados"] == 2 and r.json()["sin_precio_en_archivo"] == 1, r.json()
         r = await call("PUT", "/api/rehab/precios", "precio invalido", json={"items": [{"codigo": "M1", "clasificacion": "A", "precio": "abc"}]}); assert r.status_code == 422
-        ok(await call("PUT", "/api/rehab/precios", "precio manual", json={"items": [{"codigo": "M3", "clasificacion": "B", "precio": "500"}]}), "precio manual")
+        ok(await call("PUT", "/api/rehab/precios", "precio manual", json={"items": [{"codigo": "M3", "clasificacion": "A", "precio": "500"}]}), "precio manual")
         r = await call("GET", "/api/rehab/lista-precios", "lista precios con precios"); lp = r.json(); assert [f["precio"] for f in lp["filas"]] == [12345.5, 1000.0, 500.0] and lp["sin_precio"] == 0, lp
         SNAP["excel precios"] = [[str(v) for v in row] for row in load_workbook(io.BytesIO((await c.get("/api/rehab/lista-precios/exportar")).content))["Lista de precios"].iter_rows(values_only=True)]
         r = await call("DELETE", f"/api/rehab/fotos/{fid}", "comercial no borra fotos"); assert r.status_code == 403

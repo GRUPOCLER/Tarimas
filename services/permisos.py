@@ -45,7 +45,7 @@ MODULOS = {
     "rehab": {
         "nombre": "Rehabilitados", "ruta": "/rehabilitados", "disponible": True,
         "desc": "Equipos rehabilitados: carga por Servicio, recepcion y ubicacion en almacen, salidas con factura y precios de Comercial",
-        "roles": ["sy", "almacen", "comercial"],
+        "roles": ["sy", "almacen", "comercial", "auditor"],
     },
     "portal_ov": {
         "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
@@ -66,7 +66,10 @@ async def modulos_de(db: AsyncSession, u: Usuario) -> dict:
     if u.rol == "admin":
         return {k: "admin" for k in MODULOS}
     r = await db.execute(select(UsuarioModulo).where(UsuarioModulo.usuario == u.usuario))
-    return {m.modulo: m.rol for m in r.scalars() if m.modulo in MODULOS}
+    mods = {m.modulo: m.rol for m in r.scalars() if m.modulo in MODULOS}
+    if mods.get("inventario") == "auditor" and "rehab" not in mods:
+        mods["rehab"] = "auditor"      # los auditores de Inventario tambien son testigos de la recepcion de rehabilitados
+    return mods
 
 async def usuario_actual(authorization: str = Header(None), db: AsyncSession = Depends(get_db)):
     """Usuario autenticado, leido de la BD en cada llamada: si se desactiva

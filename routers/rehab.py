@@ -36,6 +36,12 @@ def _exige(u, rol, quien):
 def exige_sy(u): _exige(u, "sy", "Servicio y Garantia")
 def exige_almacen(u): _exige(u, "almacen", "el jefe de almacen")
 def exige_comercial(u): _exige(u, "comercial", "Comercial")
+def exige_auditor(u): _exige(u, "auditor", "auditoria")
+
+
+def _libre(e):
+    """Un equipo se puede vender/dar salida/poner en lista de precios si ya lo valido un auditor (o es anterior al control)."""
+    return txt(e.validacion) in ("", "validado")
 MAX_FILAS = 3000
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
@@ -328,7 +334,7 @@ def _ser(e, en_envio=None):
             "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
             "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "ubicacion_prevista": txt(e.ubicacion_prevista), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
             "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "creado_en": iso(e.creado_en),
-            "fecha_carga": iso(e.creado_en), "origen_tipo": txt(e.origen_tipo), "origen_tipo_txt": ORIGENES.get(txt(e.origen_tipo), ""), "origen_folio": txt(e.origen_folio), "unidad_negocio": txt(e.unidad_negocio), "salida_doc_id": txt(e.salida_doc_id), "salida_tipo": txt(e.salida_tipo), "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
+            "fecha_carga": iso(e.creado_en), "origen_tipo": txt(e.origen_tipo), "origen_tipo_txt": ORIGENES.get(txt(e.origen_tipo), ""), "origen_folio": txt(e.origen_folio), "unidad_negocio": txt(e.unidad_negocio), "validacion": txt(e.validacion), "validado_por": txt(e.validado_por), "validado_en": iso(e.validado_en), "validacion_nota": txt(e.validacion_nota), "salida_doc_id": txt(e.salida_doc_id), "salida_tipo": txt(e.salida_tipo), "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
 
 
 async def _folios_envio(db):
@@ -534,6 +540,7 @@ async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
         e.grado, e.condicion, e.estado, e.ubicacion, e.sugerida = g, cond, "ubicado", txt(ub.codigo), sugerida
         e.motivo = txt(body.get("motivo")) if txt(ub.codigo) != sugerida else ""
         e.recibido_por, e.recibido_en = u["email"], ahora()
+        e.validacion, e.validado_por, e.validado_en, e.validacion_nota = "pendiente", "", None, ""
         _hist(db, e, u, "UBICADO", f"{ub.codigo} (sugerida {sugerida}) grado {g}")
     await log(db, u["email"], "REHAB_RECIBE", f"{len(llegan)} equipos -> {ub.codigo} grado {grado_ref}")
     await db.commit()
@@ -582,7 +589,7 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
                         modelo=txt(i.get("modelo"))[:80], descripcion=txt(i.get("descripcion"))[:250], serie=serie[:80], referencia=txt(i.get("referencia"))[:80],
                         grado=g, condicion=txt(i.get("condicion")), estado="ubicado", ubicacion=txt(ub.codigo), sugerida=sugerida,
                         motivo=txt(body.get("motivo")) if txt(ub.codigo) != sugerida else "", entrega=txt(body.get("entrega"))[:120],
-                        origen_tipo=og, origen_folio=fo, unidad_negocio=un,
+                        origen_tipo=og, origen_folio=fo, unidad_negocio=un, validacion="pendiente",
                         recibido_por=u["email"], recibido_en=ahora(), creado_por=u["email"], creado_en=ahora())
         db.add(e); creados.append(e)
     await db.flush()
@@ -636,7 +643,7 @@ async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user
             "por_grado": {g: por_grado.get(g, 0) for g in GRADOS} | ({"?": por_grado["?"]} if por_grado.get("?") else {}), "por_bodega": dict(por_bodega),
             "dias_promedio": round(sum(dias) / len(dias), 1) if dias else None,
             "mas_antiguos": [{"folio": e.folio, "modelo": e.modelo, "grado": e.grado, "dias": (ahora() - e.recibido_en).days, "ubicacion": e.ubicacion} for e in viejos],
-            "distinta_a_sugerida": len(dif), "mas_de_30_dias": sum(1 for d in dias if d > 30)}
+            "por_validar": sum(1 for e in ub if txt(e.validacion) == "pendiente"), "con_diferencia": sum(1 for e in ub if txt(e.validacion) == "diferencia"), "distinta_a_sugerida": len(dif), "mas_de_30_dias": sum(1 for d in dias if d > 30)}
 
 
 @router.get("/equipos/{eid}/historial")
@@ -676,6 +683,7 @@ async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db)
     if txt(body.get("condicion")):
         e.condicion = txt(body["condicion"])
     _hist(db, e, u, "GRADO", f"{ant or '-'} -> {g}: {motivo}")
+    _reabrir_validacion(db, e, u)
     await log(db, u["email"], "REHAB_GRADO", f"{e.folio} {ant}->{g}")
     await db.commit()
     return _ser(e)
@@ -699,9 +707,17 @@ async def reubicar(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: 
     ant = e.ubicacion
     e.ubicacion = txt(ub.codigo)
     _hist(db, e, u, "REUBICA", f"{ant} -> {e.ubicacion}: {motivo}")
+    _reabrir_validacion(db, e, u)
     await log(db, u["email"], "REHAB_REUBICA", f"{e.folio} {ant}->{e.ubicacion}")
     await db.commit()
     return _ser(e)
+
+
+def _reabrir_validacion(db, e, u):
+    """Si cambian grado o ubicacion despues de validar, auditoria debe volver a ser testigo."""
+    if txt(e.validacion) in ("validado", "diferencia"):
+        e.validacion, e.validado_por, e.validado_en = "pendiente", "", None
+        _hist(db, e, u, "REVALIDAR", "Cambio posterior a la validacion: auditoria debe volver a validar")
 
 
 DOC_TIPOS = {"factura": "Factura", "nota_venta": "Nota de venta"}
@@ -747,6 +763,9 @@ async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = 
     ya = [e.folio for e in eqs if e.estado == "salido"]
     if ya:
         raise HTTPException(409, "Ya tienen salida: " + ", ".join(ya))
+    sin_val = [e.folio for e in eqs if not _libre(e)]
+    if sin_val:
+        raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
     doc = RehabDocumento(tipo=tipo_doc, folio=folio_doc[:80], nombre=txt(archivo.filename or "documento")[:150], mime=mime, tam=len(datos), subido_por=u["email"], contenido=datos)
     db.add(doc); await db.flush()
     for e in eqs:
@@ -841,6 +860,7 @@ async def _lista_precios(db, estado="ubicado", grado=""):
         RehabEquipo.estado == (estado if estado in ("ubicado", "por_recibir", "faltante") else "ubicado"), RehabEquipo.modelo != "").group_by(RehabEquipo.modelo, RehabEquipo.grado)
     if norm_grado(grado):
         stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
+    stmt = stmt.where(func.coalesce(RehabEquipo.validacion, "").in_(("", "validado")))     # lo pendiente de auditoria no se vende
     filas = (await db.execute(stmt.order_by(RehabEquipo.modelo, RehabEquipo.grado))).all()
     precios = {(txt(m), txt(g)): (pr, iso(en)) for m, g, pr, en in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio, RehabPrecio.actualizado_en))).all()}
     desc, odoo_ok = await _descripciones([txt(f[0]) for f in filas])
@@ -1002,3 +1022,48 @@ async def fotos_borrar(fid: str, db: AsyncSession = Depends(get_db), u: dict = D
     await db.delete(f)
     await db.commit()
     return {"ok": True}
+
+
+# ───────────────────────── validacion de auditoria (testigo de la recepcion) ─────────────────────────
+@router.get("/validaciones")
+async def validaciones(estado: str = "pendiente", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Equipos recibidos que esperan al testigo de auditoria, agrupados por ubicacion y tarima. estado: pendiente | diferencia."""
+    est = "diferencia" if estado == "diferencia" else "pendiente"
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", RehabEquipo.validacion == est).order_by(RehabEquipo.recibido_en, RehabEquipo.id))).scalars().all()
+    bod = {txt(x.codigo): txt(x.bodega) for x in await ubs_visibles(db, u)}
+    grupos, orden = {}, []
+    for e in eqs:
+        k = (txt(e.ubicacion), txt(e.tarima) or f"eq{e.id}")
+        if k not in grupos:
+            grupos[k] = {"ubicacion": txt(e.ubicacion), "bodega": bod.get(txt(e.ubicacion), ""), "tarima": txt(e.tarima), "tarima_nombre": txt(e.tarima_nombre) or "Suelto",
+                         "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "equipos": [], "propio": txt(e.recibido_por) == u["email"]}
+            orden.append(k)
+        grupos[k]["equipos"].append(_ser(e))
+    return {"estado": est, "grupos": [grupos[k] for k in orden], "total": len(eqs)}
+
+
+@router.post("/validar")
+async def validar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Auditoria como testigo: confirma que lo recibido coincide (ok) o reporta una diferencia (con nota). Quien recibio no puede validar.
+    body: {ids:[...], resultado: 'ok'|'diferencia', nota}"""
+    exige_auditor(u)
+    ids = [int(i) for i in body.get("ids") or []]
+    if not ids or len(ids) > 300:
+        raise HTTPException(422, "Elige los equipos a validar")
+    res, nota = ("validado" if body.get("resultado") == "ok" else "diferencia"), txt(body.get("nota"))[:300]
+    if res == "diferencia" and len(nota) < 3:
+        raise HTTPException(422, "Describe la diferencia que encontraste")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(ids)))).scalars().all()
+    if len(eqs) != len(set(ids)):
+        raise HTTPException(404, "Alguno de los equipos no existe")
+    for e in eqs:
+        if e.estado != "ubicado" or txt(e.validacion) not in ("pendiente", "diferencia"):
+            raise HTTPException(409, f"{e.folio} no esta pendiente de validar")
+        if txt(e.recibido_por) == u["email"]:
+            raise HTTPException(403, f"{e.folio}: quien recibe no puede ser su propio testigo; debe validarlo otra persona de auditoria")
+    for e in eqs:
+        e.validacion, e.validado_por, e.validado_en, e.validacion_nota = res, u["email"], ahora(), nota
+        _hist(db, e, u, "VALIDADO" if res == "validado" else "DIFERENCIA", nota or "Coincide con lo recibido")
+    await log(db, u["email"], "REHAB_VALIDA", f"{len(eqs)} equipos: {res} {nota}")
+    await db.commit()
+    return {"ok": True, "resultado": res, "equipos": len(eqs)}

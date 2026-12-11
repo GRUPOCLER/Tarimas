@@ -799,6 +799,10 @@ class RehabEquipo(Base):
     origen_tipo    = Column(String(20))                            # devolucion | rehabilitacion | servicio | garantia | traslado | otro
     origen_folio   = Column(String(80))                            # folio del movimiento que justifica la existencia
     unidad_negocio = Column(String(60), index=True)                # unidad de negocio duena del producto
+    validacion     = Column(String(12))                            # '' (anterior al control) | pendiente | validado | diferencia: testigo de auditoria
+    validado_por   = Column(String(60))
+    validado_en    = Column(DateTime)
+    validacion_nota = Column(String(300))
     salida_doc_id  = Column(String(12))                            # factura / nota de venta que respalda la baja
     salida_tipo    = Column(String(20))
     id_carga       = Column(String(90), index=True)                # ID unico de carga: reimportar el mismo ID actualiza en vez de duplicar
