@@ -13,7 +13,7 @@ from routers.inventario import log, archivo_csv
 from services.permisos import usuario_actual
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
-from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, AREA_D, ORIGENES, UNIDADES, norm_origen, norm_unidad, norm_grado, peor_grado, espacios, ocupacion_rehab
+from services.rehab_core import ACEPTA_EXCESO, GRADOS, GRADO_TXT, ZONAS_GRADO, AREA_D, ORIGENES, UNIDADES, norm_origen, norm_unidad, norm_grado, peor_grado, espacios, ocupacion_rehab
 
 router = APIRouter()
 
@@ -517,7 +517,13 @@ async def _colocar(db, u, equipos, ub, grado_ref, esp, motivo):
         o = reh.get(cod, {"esp": 0, "grados": set()})
         if o["grados"] and grado_ref not in o["grados"]:
             raise HTTPException(409, f"Esa ubicacion ya tiene equipos grado {', '.join(sorted(o['grados']))}: no se mezclan grados")
-        raise HTTPException(409, "Esa ubicacion no tiene espacio libre para este grado")
+        if not ACEPTA_EXCESO:
+            raise HTTPException(409, "Esa ubicacion no tiene espacio libre para este grado")
+        if grado_ref == "D" and AREA_D and not any(cod.upper().startswith(p) for p in AREA_D):
+            raise HTTPException(409, "Los equipos grado D deben ir al area de no venta")
+        # temporal: se acepta mas de lo que cabe; no se exige motivo y queda en bitacora
+        await log(db, u["email"], "REHAB_EXCESO", f"{cod}: se ubican {esp} espacio(s) sin espacio libre (aceptado temporalmente)")
+        return sugerida
     if cod != sugerida and len(txt(motivo)) < 3:
         raise HTTPException(409, "Es otra ubicacion distinta a la sugerida: indica el motivo (ocupada, danada, indicacion del jefe de almacen)")
     return sugerida
@@ -1109,8 +1115,9 @@ async def buscar_ubicaciones(q: str = "", grado: str = "", espacios_necesarios: 
         libres = capacidad(x, resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))) - ocup.get(cod, 0) - o["esp"]
         mezcla = bool(g and o["grados"] and g not in o["grados"])
         zona = txt(x.zona).upper()
-        aviso = "Ocupada" if libres < max(1, espacios_necesarios) else f"Ya tiene grado {', '.join(sorted(o['grados']))}: no se mezclan" if mezcla else (f"Zona {zona or 'sin zona'}, no es la del grado {g}" if g and zonas and zona not in zonas else "")
-        out.append({"codigo": cod, "zona": zona, "libres": max(libres, 0), "ok": libres >= max(1, espacios_necesarios) and not mezcla, "aviso": aviso, "_p": (not cn.startswith(qn), cn)})
+        exceso = libres < max(1, espacios_necesarios) and ACEPTA_EXCESO and not mezcla
+        aviso = "Sin espacio libre: se acepta más de una tarima por ahora" if exceso else "Ocupada" if libres < max(1, espacios_necesarios) else f"Ya tiene grado {', '.join(sorted(o['grados']))}: no se mezclan" if mezcla else (f"Zona {zona or 'sin zona'}, no es la del grado {g}" if g and zonas and zona not in zonas else "")
+        out.append({"codigo": cod, "zona": zona, "libres": max(libres, 0), "ok": (libres >= max(1, espacios_necesarios) or exceso) and not mezcla, "aviso": aviso, "_p": (not cn.startswith(qn), cn)})
     out.sort(key=lambda o: (not o["ok"], o["_p"]))
     for o in out:
         o.pop("_p")

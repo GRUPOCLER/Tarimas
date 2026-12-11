@@ -17,6 +17,8 @@ GRADO_TXT = {
 # zona preferida primero; la segunda es alternativa aceptable
 ZONAS_GRADO = {"AA": ("ORO", "PLATA"), "A": ("ORO", "PLATA"), "B": ("PLATA", "BRONCE"), "C": ("BRONCE",), "D": ("BRONCE",)}
 SUELTOS_POR_ESPACIO = int(os.getenv("REHAB_SUELTOS_POR_ESPACIO", "1") or 1)   # equipos sueltos que caben en un espacio de tarima
+# TEMPORAL: acepta mas tarimas de las que caben en una ubicacion (sigue sin mezclar grados). Con REHAB_ACEPTA_EXCESO=0 vuelve a exigir espacio libre.
+ACEPTA_EXCESO = os.getenv("REHAB_ACEPTA_EXCESO", "1") != "0"
 AREA_D = [p.strip().upper() for p in os.getenv("REHAB_AREA_D", "").split(",") if p.strip()]   # prefijos de ubicaciones para los D
 
 
