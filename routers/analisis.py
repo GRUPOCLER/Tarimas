@@ -7,7 +7,7 @@ from sqlalchemy import select
 from datetime import datetime, timedelta, date
 from statistics import median
 from zoneinfo import ZoneInfo
-import re, json, time
+import re, time
 
 from database import get_db
 from models.models import Entrega, Producto, Tarima, DetalleTarima, CatalogoItem, SolicitudReimpresion, UsuarioAlmacen
@@ -116,7 +116,6 @@ async def resumen(
     k["anterior"] = {x: k2[x] for x in ("entregas", "piezas", "bultos", "kg")}
     k["delta"] = {x: _delta(k[x], k2[x]) for x in ("entregas", "piezas", "bultos", "kg")}
 
-    ent_por_id = {e.id_entrega: e for e in ents}
     prods_por_ent = {}
     for p in prods: prods_por_ent.setdefault(p.id_entrega, []).append(p)
     tars_por_ent = {}

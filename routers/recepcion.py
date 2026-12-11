@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import InvUbicacion, InvExistencia, ProdClase, CatalogoItem, AcomodoRegistro
 from routers.inventario import inv_user, exige_gestor, log
-from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, ALTO_BASE_TARIMA_CM, TARIMAS_POR_DEFECTO, _rack_num
+from routers.acomodo import sugerir, resumen, cargar_cfg, resolver_nivel, alcance, ubs_visibles, capacidad, ocupadas_por_ubicacion, ALTO_BASE_TARIMA_CM
 from services import inv_odoo
 from services.inv_core import txt, num, ahora, iso
 
@@ -108,10 +108,9 @@ def _ser_reg(r):
 async def _contexto(db):
     items = (await db.execute(select(CatalogoItem))).scalars().all()
     clases = {r.sku: r for r in (await db.execute(select(ProdClase))).scalars()}
-    regs = (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.estado != "cancelado"))).scalars().all()
-    hechas = defaultdict(int)
-    for r in regs:
-        hechas[(r.picking, _n(r.sku))] += r.piezas or 0
+    hechas = defaultdict(int)       # piezas ya acomodadas por (recibo, sku); se suma en SQL
+    for picking, sku, piezas in (await db.execute(select(AcomodoRegistro.picking, AcomodoRegistro.sku, func.coalesce(func.sum(AcomodoRegistro.piezas), 0)).where(AcomodoRegistro.estado != "cancelado").group_by(AcomodoRegistro.picking, AcomodoRegistro.sku))).all():
+        hechas[(picking, _n(sku))] += piezas
     return _catalogo_por_norm(items), {_n(k): v for k, v in clases.items()}, hechas
 
 
@@ -138,11 +137,15 @@ async def lista_recibos(refrescar: bool = False, db: AsyncSession = Depends(get_
 
 @router.get("/recibo")
 async def detalle_recibo(picking: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    return await _detalle(db, u, picking, await _contexto(db))
+
+
+async def _detalle(db, u, picking, ctx):
     recibos, _ = await _recibos_u(db, u)
     r = next((x for x in recibos if x["picking"] == picking), None)
     if not r:
         raise HTTPException(404, "No encuentro ese recibo (puede que ya tenga mas de 14 dias o no tenga equipos en genérica)")
-    cat, clases, hechas = await _contexto(db)
+    cat, clases, _ = ctx
     regs = {(x.picking, _n(x.sku), x.tarima_no): x for x in (await db.execute(select(AcomodoRegistro).where(AcomodoRegistro.picking == picking, AcomodoRegistro.estado != "cancelado"))).scalars()}
     lineas = []
     for l in r["lineas"]:
@@ -163,7 +166,8 @@ async def detalle_recibo(picking: str, db: AsyncSession = Depends(get_db), u: di
 @router.get("/tarima")
 async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """Armado de una tarima + ubicacion sugerida + mini mapa del rack."""
-    det = await detalle_recibo(picking, db, u)
+    ctx = await _contexto(db)                 # una sola carga para todo el armado
+    det = await _detalle(db, u, picking, ctx)
     l = next((x for x in det["lineas"] if _n(x["clave"]) == _n(sku)), None)
     if not l:
         raise HTTPException(404, "Ese equipo no esta en el recibo")
@@ -172,26 +176,20 @@ async def tarima(picking: str, sku: str, n: int = 1, db: AsyncSession = Depends(
     t = next((x for x in l["tarimas"] if x["n"] == n), None)
     if not t:
         raise HTTPException(404, "Esa tarima no existe")
-    cat, _, _ = await _contexto(db)
+    cat = ctx[0]
     sug = await sugerir(sku=cat[_n(sku)].sku, piezas=t["piezas"], capas=t["capas"], maximo=6, db=db, u=u)
     mapa = []
     if sug["opciones"]:
         o = sug["opciones"][0]
         alt = {x["codigo"] for x in sug["opciones"][1:]}
         cfg = await cargar_cfg(db)
-        visibles = {x.codigo: x for x in await ubs_visibles(db, u)}
-        visibles = set(visibles.values())
-        usadas = defaultdict(int)
-        for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-            usadas[txt(e.codigo)] += 1
-        from services.rehab_core import ocupacion_rehab
-        for c_, o_ in (await ocupacion_rehab(db)).items():
-            usadas[c_] += o_["esp"]
+        visibles = set(await ubs_visibles(db, u))
+        usadas = await ocupadas_por_ubicacion(db)
         for x in (await db.execute(select(InvUbicacion).where(InvUbicacion.bodega == o["bodega"], InvUbicacion.rack == o["rack"], InvUbicacion.lado == o["lado"]))).scalars():
             if x not in visibles:
                 continue
             v = resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))
-            cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+            cap = capacidad(x, v)
             c = txt(x.codigo)
             mapa.append({"codigo": c, "tramo": txt(x.tramo), "nivel": txt(x.nivel),
                          "estado": "sugerida" if c == o["codigo"] else "alternativa" if c in alt else "ocupada" if usadas.get(c, 0) >= cap else "libre"})
@@ -274,19 +272,14 @@ async def tablero(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
     sigue = round(100 * sum(1 for r in reg7 if r.real == r.sugerida) / len(reg7)) if reg7 else None
     horas = [(r.completado_en - r.recibido_en).total_seconds() / 3600 for r in reg7 if r.estado == "completado" and r.completado_en and r.recibido_en]
     cfg = await cargar_cfg(db)
-    usadas = defaultdict(int)
-    for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-        usadas[txt(e.codigo)] += 1
-    from services.rehab_core import ocupacion_rehab
-    for c_, o_ in (await ocupacion_rehab(db)).items():
-        usadas[c_] += o_["esp"]
+    usadas = await ocupadas_por_ubicacion(db)
     zonas, plano = defaultdict(lambda: [0, 0]), set()
     for x in vis:
         plano.add(txt(x.codigo))
         if not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
             continue
         v = resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))
-        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+        cap = capacidad(x, v)
         z = txt(x.zona).upper() or "SIN ZONA"
         zonas[z][0] += cap
         zonas[z][1] += min(cap, usadas.get(txt(x.codigo), 0))

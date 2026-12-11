@@ -1,14 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException, Header
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime
-import time
 
 from database import get_db
 from models.models import SolicitudReimpresion, LogAcceso
-from services.auth import verificar_token
 from services.comunes import require_roles as _require_roles
 
 router = APIRouter()

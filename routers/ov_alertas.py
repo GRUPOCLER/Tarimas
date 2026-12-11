@@ -94,7 +94,7 @@ async def alertas(db: AsyncSession = Depends(get_db), user: dict = Depends(get_c
                               f"Ya está surtida: {lst}. Falta surtir {o.num_ov} ({cn.get(o.cuadrilla_id, 'sin cuadrilla')}); su estatus es «{TXT[o.estatus]}».", o.estatus_desde))
         elif jefe and not faltan and len({cq.prep_de(o) for o in g if o.estatus == "surtida"}) > 1:
             lug = ", ".join(f"{o.num_ov}: {cn.get(cq.prep_de(o), 'sin cuadrilla')}" for o in g if o.estatus == "surtida")
-            out.append(_a("complemento_prep", "aviso", raiz, f"OV ligadas listas, se preparan en equipos distintos", f"{lug}. Define si se preparan juntas en un solo lugar.", None))
+            out.append(_a("complemento_prep", "aviso", raiz, "OV ligadas listas, se preparan en equipos distintos", f"{lug}. Define si se preparan juntas en un solo lugar.", None))
     # 6. cosas que solo resuelve un jefe
     if jefe:
         vis = {o.id: o for o in ovs if en_alcance(o)}

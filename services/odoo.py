@@ -437,31 +437,6 @@ async def cargar_traspaso(picking_id: int):
     }
 
 # ── PRODUCTOS COMERCIALIZABLES (para asignar ubicacion en el almacen) ──
-async def buscar_productos_venta(termino: str = "", limite: int = 50):
-    """Busca productos que se pueden vender (sale_ok=True) en Odoo, para
-    poder asignarles despues una ubicacion fisica en el mapa del CEDIS.
-    Solo se muestran productos con la etiqueta "Maquinaria" (product_tag_ids),
-    ya que este almacen es especificamente para ese tipo de producto."""
-    dominio = [["sale_ok", "=", True]]
-    etq = os.getenv("INVENTARIO_ETIQUETA", "Maquinaria").strip().strip("\"'")
-    if etq and etq.upper() not in ("TODOS", "TODAS", "NINGUNA", "NO", "-"):
-        dominio.append(["product_tag_ids.name", "=", etq])
-    if termino:
-        t = termino.strip()
-        dominio.append("|")
-        dominio.append(["default_code", "ilike", t])
-        dominio.append(["name", "ilike", t])
-    productos = await _rpc("product.product", "search_read",
-        [dominio],
-        {"fields": ["default_code", "name", "qty_available"], "limit": limite, "order": "name"}
-    )
-    return [{
-        "clave":           p.get("default_code") or "",
-        "nombre":          p.get("name") or "",
-        "existencia_odoo": p.get("qty_available", 0),
-    } for p in productos if p.get("default_code")]
-
-
 # ── DATOS DE PRODUCTO PARA EL CATALOGO (solo lectura) ──────────────────────
 # Odoo cambia nombres de campos y modelos entre versiones (v17 -> v19), asi que se consulta con fields_get qué
 # existe realmente en esta base y se lee solo eso. Nada se escribe en Odoo.

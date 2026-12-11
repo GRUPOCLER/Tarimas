@@ -1,16 +1,14 @@
 """Inventario: costos, otras unidades de negocio, reconteo externo por SKU, comprometido, comparar conteos, reporte final y firmas.
 Port de Final.gs, Comprometido.gs, RecoSKU.gs, Comparar.gs y Firmas.gs. Odoo NUNCA se modifica (solo lectura)."""
 import csv, io, json
-from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select, delete
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import (InvConteo, InvConteoUbic, InvConteoRonda, InvCosto, InvOtraUN, InvRecontoSKU, InvComprometido, InvExistencia, InvIncidencia)
-from routers.inventario import (inv_user, exige_gestor, log, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, archivo_csv, ser_conteo, progreso,
-                                incidencias_de, ser_inc, movimientos, TIPOS_INC)
-from services.inv_core import *
+from models.models import (InvConteo, InvCosto, InvOtraUN, InvRecontoSKU, InvComprometido, InvExistencia, InvIncidencia)
+from routers.inventario import (inv_user, exige_gestor, log, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, archivo_csv, incidencias_de, ser_inc, movimientos, TIPOS_INC)
+from services.inv_core import EPS, ahora, es_otra_un, iso, num, r1, r2, resumen_otras_un, txt
 from services import inv_odoo as O
 from services import inv_analisis as A
 

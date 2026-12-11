@@ -200,7 +200,6 @@ def parsear_entrega(contenido) -> dict:
         cab["rfc"] = m.group(1) if m else ""
         m = re.search(r"Autor:\s*(.+)", t1)
         cab["autor"] = m.group(1).strip() if m else ""
-        actual = None
         for pg in pdf.pages:
             ws = pg.extract_words(use_text_flow=False)
             filas = {}
@@ -285,15 +284,3 @@ def parsear_factura(contenido) -> dict:
         "total": _num(tot[-1]) if tot else 0,
     }
 
-
-def tipo_documento(contenido) -> str:
-    """'ov' | 'entrega' | 'factura' | ''  (por el contenido de la primera pagina)"""
-    with _abrir(contenido) as pdf:
-        t = (pdf.pages[0].extract_text() or "")
-    if "Confirmación de pedido" in t or "Confirmaci" in t and "pedido" in t:
-        return "ov"
-    if "Informe de lotes en documento" in t:
-        return "entrega"
-    if "Tipo de Comprobante" in t or "Folio Fiscal" in t or re.search(r"Factura\s+[A-Z]{1,4}\d{3,}", t):
-        return "factura"
-    return ""

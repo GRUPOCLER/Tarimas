@@ -28,11 +28,6 @@ RE_LOTE_FILA   = re.compile(r'#\s*Lote.*?\n.*?\n(\d+)\s+([\d\s]+?)\s+(\d+)\s*\n'
 RE_DESC_LIMPIA = re.compile(r'^\d{3}\s+([A-Z0-9ÁÉÍÓÚÑ/%.\- ]+?)(?=\s+[A-Z]\s+/\d|\s+[A-Z]{1,2}\s+\d)', re.M)
 
 
-def detectar_tdk_entrega(texto: str) -> bool:
-    t = texto.upper()
-    return 'TDK INTERNATIONAL' in t and 'NOTA DE' in t and 'ENTREGA' in t
-
-
 def parsear_tdk_entrega(texto: str) -> dict:
     m_ff = RE_FOLIO_FECHA.search(texto)
     folio = m_ff.group(1) if m_ff else str(int(time.time()))

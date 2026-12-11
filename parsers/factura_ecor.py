@@ -16,11 +16,6 @@ RE_DIRECCION        = re.compile(r'Direcci[oó]n:\s*(.+?)C[oó]digo postal del r
 RE_PRODUCTO         = re.compile(r'^(\d{6,10})\s+([A-Z0-9\-]{2,15})\s+([\d,]+\.\d{2,6})\s+H87\s+Unidades\s+')
 
 
-def detectar_factura_ecor(texto: str) -> bool:
-    t = texto.upper()
-    return 'EQUIPOS COREANOS' in t and 'FOLIO FISCAL' in t and 'CONCEPTOS' in t
-
-
 def parsear_factura_ecor(texto: str) -> dict:
     lineas = texto.split('\n')
 

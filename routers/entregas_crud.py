@@ -1,33 +1,26 @@
 """CRUD de entregas: listar, crear (manual/PDF), detalle, editar, fusion, completar, cambio de sistema."""
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sqlalchemy import select, func, delete
 
-from sqlalchemy.exc import IntegrityError
 
-from pydantic import BaseModel
 
-from typing import Optional, List
+from typing import Optional
 
 from datetime import datetime
 
-import io, re, time, uuid, json
 
 from database import get_db
 
 from routers.guias import guias_de
-from models.models import Entrega, Producto, Tarima, DetalleTarima, SistemaEnum, EstatusEntrega, LogAcceso, SolicitudReimpresion, SolicitudCambioSistema, CatalogoItem
+from models.models import Entrega, Producto, Tarima, DetalleTarima, EstatusEntrega, LogAcceso, SolicitudCambioSistema, CatalogoItem
 
-from services.auth import verificar_token
 
-from services.comunes import require_roles as _require_roles
 
-from services.comunes import iso as _iso
 
 # ── DEPENDENCIA DE AUTH ──────────────────────────────────────
-from services.permisos import acceso_modulo
 
 from services.entregas_comun import (
     ActualizarEntregaIn,

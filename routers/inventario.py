@@ -1,8 +1,8 @@
 """Inventario y Operaciones: mapa del almacen, existencias (Odoo, solo lectura) y conteos de auditoria.
 Port de la version Apps Script (Almacen.gs, Conteo.gs, Capturas.gs). Odoo NUNCA se modifica."""
-import asyncio, time, io, csv, json, os, re, uuid
+import asyncio, time, io, csv, os, re, uuid
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from sqlalchemy import select, delete, func, update
+from sqlalchemy import select, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db, AsyncSessionLocal
@@ -10,7 +10,7 @@ from models.models import (Usuario, UsuarioModulo, InvUbicacion, InvExistencia, 
                            InvConteoLinea, InvConteoRonda, InvConteoPausa, InvCosto, InvOtraUN, InvLog)
 from services.permisos import usuario_actual
 from services import inv_odoo as O
-from services.inv_core import *
+from services.inv_core import EPS, MAX_UBICACIONES_CONTEO, ahora, csv_texto, es_otra_un, grupo_de, iso, motivo_cantidad, norm, norm_clave, num, r1, r2, rack_de_codigo, sugerencia_clave, txt
 
 router = APIRouter()
 _lock_sync = asyncio.Lock()
@@ -832,7 +832,7 @@ async def api_mapa_conteo(id_: str, movimientos_: bool = False, db: AsyncSession
 
 @router.get("/conteos/{id_}/mapa/{codigo}")
 async def api_detalle_ubic_mapa(id_: str, codigo: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    c = await conteo_o_404(db, id_); gestor = es_gestor(u); codigo = txt(codigo)
+    await conteo_o_404(db, id_); gestor = es_gestor(u); codigo = txt(codigo)
     ub = (await db.execute(select(InvConteoUbic).where(InvConteoUbic.id_conteo == id_, InvConteoUbic.codigo == codigo))).scalar_one_or_none()
     ubi = await db.get(InvUbicacion, codigo)
     o = {"codigo": codigo, "en_conteo": bool(ub), "bodega": txt(ubi.bodega) if ubi else "", "zona": txt(ubi.zona) if ubi else "", "estado": ub.estado if ub else "fuera",

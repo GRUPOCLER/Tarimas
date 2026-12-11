@@ -5,10 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import InvConteoUbic, InvConteoLinea, InvConteoRonda, InvSync, InvLog
+from models.models import InvConteoLinea, InvConteoRonda, InvSync, InvLog
 from routers.inventario import (inv_user, exige_gestor, log, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, archivo_csv, ser_conteo,
                                 progreso, ubic_conteo, contadores_previos, valida_contador, movimientos, claves_conocidas)
-from services.inv_core import *
+from services.inv_core import EPS, MAX_RONDAS, ahora, dist_edicion, es_otra_un, iso, limite_dist, motivo_cantidad, norm, norm_clave, num, r1, r2, sg, sugerencia_clave, txt
 from services import inv_odoo as O
 
 router = APIRouter()

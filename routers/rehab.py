@@ -8,9 +8,9 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import InvUbicacion, InvExistencia, RehabEnvio, RehabEquipo, RehabHistorial
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial
 from routers.inventario import inv_user, exige_gestor, log
-from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, TARIMAS_POR_DEFECTO, _rack_num
+from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
 from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, GRADOS_NOTA, AREA_D, norm_grado, peor_grado, espacios, ocupacion_rehab
 
@@ -277,13 +277,12 @@ async def sugerir_ubicacion(db, u, grado, esp=1, maximo=8, quitar=(), completo=F
     sin mezclar grados en una ubicacion, cerca de equipos del mismo grado."""
     zonas = ZONAS_GRADO.get(grado) or ()
     cfg = await cargar_cfg(db)
-    odoo = defaultdict(int)
-    for e in (await db.execute(select(InvExistencia).where(InvExistencia.cantidad > 0))).scalars():
-        odoo[txt(e.codigo)] += 1
+    ubs = await ubs_visibles(db, u)
+    odoo = await ocupadas_por_ubicacion(db, con_rehab=False)
     reh = await ocupacion_rehab(db)
-    mismo_rack = {(txt(x.bodega), txt(x.rack)) for x in await ubs_visibles(db, u) if grado and grado in reh.get(txt(x.codigo), {}).get("grados", set())}
+    mismo_rack = {(txt(x.bodega), txt(x.rack)) for x in ubs if grado and grado in reh.get(txt(x.codigo), {}).get("grados", set())}
     opciones, descartadas = [], defaultdict(int)
-    for x in await ubs_visibles(db, u):
+    for x in ubs:
         if not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
             continue
         cod, b, r, n, z = txt(x.codigo), txt(x.bodega), txt(x.rack), txt(x.nivel), txt(x.zona).upper()
@@ -291,7 +290,7 @@ async def sugerir_ubicacion(db, u, grado, esp=1, maximo=8, quitar=(), completo=F
             continue
         o = reh.get(cod, {"esp": 0, "grados": set(), "n": 0})
         v = resolver_nivel(cfg, b, r, n)
-        cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(x.capacidad) if x.capacidad else TARIMAS_POR_DEFECTO)
+        cap = capacidad(x, v)
         libres = cap - odoo.get(cod, 0) - o["esp"]
         if libres < esp:
             descartadas["sin espacio"] += 1; continue
