@@ -41,6 +41,11 @@ def exige_comercial(u):
 def exige_auditor(u): _exige(u, "auditor", "auditoria")
 
 
+def no_sy(u):
+    if u["rol"] == "sy":
+        raise HTTPException(403, "Servicio y Garantia registra ventas pero no ve ni asigna la lista de precios")
+
+
 def exige_venta(u):
     if u["rol"] not in ("admin", "comercial", "gerente_comercial", "almacen", "sy"):
         raise HTTPException(403, "Las ventas las registran Servicio y Garantia, Comercial o el jefe de almacen")
@@ -115,7 +120,7 @@ def _filas_archivo(nombre, crudo):
         if any(d.values()):
             d["_fila"] = i
             filas.append(d)
-    return filas, [nombre for k, nombre, _ in COLUMNAS if k in ("unidad",) and k not in cols]
+    return filas, []
 
 
 # ───────────────────────── plantilla ─────────────────────────
@@ -128,7 +133,7 @@ async def plantilla(u: dict = Depends(reh_user)):
     ws = wb.active
     ws.title = "Relacion"
     ws.append([c[1] for c in COLUMNAS])
-    oblig = {"modelo", "unidad"}
+    oblig = {"modelo"}
     for c, (k, _, _) in zip(ws[1], COLUMNAS):
         c.font = Font(bold=True, color="FFFFFF"); c.alignment = Alignment(horizontal="center", wrap_text=True)
         c.fill = PatternFill("solid", fgColor="9C2B2B" if k in oblig else "1F4E79")      # rojo = obligatoria
@@ -143,7 +148,7 @@ async def plantilla(u: dict = Depends(reh_user)):
     for fila in [
         ["Relacion de equipos rehabilitados - como llenarla"], [""],
         ["Una fila por modelo. Si hay varias piezas iguales, pon la cantidad (vacia = 1). Los equipos de una misma tarima llevan el mismo valor en Tarima (T1, T2...); si vienen sueltos, deja Tarima vacia."],
-        ["Columnas en ROJO = obligatorias: Modelo y Unidad de negocio. Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
+        ["Columna en ROJO = obligatoria: Modelo. La Unidad de negocio es opcional: si aun no la tienes, se asigna despues en la plataforma (sin ella no se puede vender). Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
         ["Una tarima NO puede mezclar sociedades: todas las filas de una misma tarima llevan la misma Unidad de negocio; si no, el archivo no se carga."],
         ["Unidad de negocio: duena del producto. Elige de la lista: " + ", ".join(UNIDADES) + "."],
         ["NO se captura: serie, ID, ubicacion ni observaciones. La plataforma genera el ID de cada equipo al cargar; el almacen asigna la ubicacion y anota observaciones al recibir."],
@@ -208,8 +213,10 @@ def _validar(filas, ya):
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
         og, un = norm_origen(f.get("origen_tipo")) or "", norm_unidad(f.get("unidad"))
-        if not un:
-            errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + (txt(f.get("unidad")) or "vacia") + " (usa " + ", ".join(UNIDADES) + ")"}); continue
+        if not txt(f.get("unidad")):
+            un = ""
+        if txt(f.get("unidad")) and not un:
+            errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + txt(f.get("unidad")) + " (usa " + ", ".join(UNIDADES) + ", o dejala vacia)"}); continue
         serie = txt(f.get("serie")).upper()
         idc = re.sub(r"\s+", "", txt(f.get("id")).upper())[:80]
         if serie and cant > 1:
@@ -243,8 +250,12 @@ def _validar(filas, ya):
     # una tarima no mezcla sociedades: todas sus filas llevan la misma unidad de negocio
     por_tarima = {}
     for f in ok:
-        if txt(f.get("tarima")):
+        if txt(f.get("tarima")) and f["unidad"]:
             por_tarima.setdefault(txt(f["tarima"]).upper(), {}).setdefault(f["unidad"], []).append(f)
+    for f in ok:                      # una fila sin sociedad hereda la de su tarima (si las demas filas llevan una sola)
+        u1 = por_tarima.get(txt(f.get("tarima")).upper(), {})
+        if txt(f.get("tarima")) and not f["unidad"] and len(u1) == 1:
+            f["unidad"] = next(iter(u1))
     for tar, unidades_t in por_tarima.items():
         if len(unidades_t) > 1:
             for filas_u in unidades_t.values():
@@ -338,7 +349,9 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
                 e.modelo, e.descripcion, e.serie = txt(f.get("modelo"))[:80], txt(f.get("descripcion"))[:250], f["serie"][:80]
                 e.referencia, e.grado_servicio, e.obs_servicio = txt(f.get("origen_folio"))[:80], f["grado"], txt(f.get("observaciones"))
                 e.ubicacion_prevista = txt(f.get("ubicacion"))[:60]
-                e.origen_tipo, e.origen_folio, e.unidad_negocio = f["origen_tipo"], f["origen_folio"], f["unidad"]
+                e.origen_tipo, e.origen_folio = f["origen_tipo"], f["origen_folio"]
+                if f["unidad"]:
+                    e.unidad_negocio = f["unidad"]
                 cambiados.append(e)
             # un equipo ya recibido/ubicado no se toca: lo fisico manda sobre el Excel
     await db.flush()
@@ -579,8 +592,9 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
     exige_almacen(u)
     og, un, fo = norm_origen(body.get("origen_tipo")), norm_unidad(body.get("unidad_negocio")), txt(body.get("origen_folio"))[:80]
     og = og or ""
-    if not un:
-        raise HTTPException(422, "Indica la unidad de negocio duena del equipo")
+    if txt(body.get("unidad_negocio")) and not un:
+        raise HTTPException(422, "Unidad de negocio no valida")
+    un = un or ""
     items = body.get("equipos") or []
     if not items:
         raise HTTPException(422, "Agrega al menos un equipo")
@@ -825,9 +839,44 @@ async def _precios_lista(db):
     return {(txt(m), txt(g)): pr for m, g, pr in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio))).all() if pr is not None}
 
 
+@router.put("/unidad")
+async def asignar_unidad(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Asigna la sociedad (unidad de negocio) a equipos o a una tarima completa que se cargaron sin ella. body: {ids:[...], unidad}.
+    Una tarima no mezcla sociedades: se asigna a todos sus equipos. Cambiar una sociedad ya asignada solo lo hace el administrador."""
+    if u["rol"] not in ("admin", "sy", "almacen"):
+        raise HTTPException(403, "La sociedad la asigna Servicio y Garantia o el jefe de almacen")
+    un = norm_unidad(body.get("unidad"))
+    if not un:
+        raise HTTPException(422, "Elige la unidad de negocio: " + ", ".join(UNIDADES))
+    try:
+        idl = sorted({int(x) for x in (body.get("ids") or [])})
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Equipos no validos")
+    if not idl or len(idl) > 500:
+        raise HTTPException(422, "Elige entre 1 y 500 equipos")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
+    if len(eqs) != len(idl):
+        raise HTTPException(404, "Alguno de los equipos no existe")
+    tarimas = {txt(e.tarima) for e in eqs if e.tarima}
+    if tarimas:                      # la sociedad aplica a toda la tarima
+        eqs = list({e.id: e for e in eqs + (await db.execute(select(RehabEquipo).where(RehabEquipo.tarima.in_(tarimas)))).scalars().all()}.values())
+    cambia = [e.folio for e in eqs if txt(e.unidad_negocio) and txt(e.unidad_negocio) != un]
+    if cambia and u["rol"] != "admin":
+        raise HTTPException(403, "Estos equipos ya tienen otra sociedad; solo el administrador la cambia: " + ", ".join(cambia[:6]))
+    n = 0
+    for e in eqs:
+        if txt(e.unidad_negocio) != un:
+            _hist(db, e, u, "SOCIEDAD", f"{txt(e.unidad_negocio) or 'sin asignar'} -> {un}")
+            e.unidad_negocio = un; n += 1
+    await log(db, u["email"], "REHAB_SOCIEDAD", f"{n} equipos -> {un}")
+    await db.commit()
+    return {"ok": True, "actualizados": n}
+
+
 @router.get("/valor-tarimas")
 async def valor_tarimas(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Valor de cada tarima a precio de lista (suma de los precios de sus equipos en almacen); el descuento se simula en pantalla."""
+    no_sy(u)
     precios = await _precios_lista(db)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))))).scalars().all()
     por = {}
@@ -892,6 +941,9 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     sin_val = [e.folio for e in eqs if not _libre(e)]
     if sin_val:
         raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
+    sin_soc = [e.folio for e in eqs if not txt(e.unidad_negocio)]
+    if sin_soc:
+        raise HTTPException(409, "Asigna la sociedad (unidad de negocio) antes de vender: " + ", ".join(sin_soc[:8]))
     soc = sorted({txt(e.unidad_negocio) for e in eqs if e.unidad_negocio})
     if len(soc) > 1:
         raise HTTPException(409, "Una factura o nota es de una sola sociedad; separa la venta por sociedad (" + ", ".join(soc) + ")")
@@ -1052,6 +1104,7 @@ async def _lista_precios(db, estado="ubicado", grado=""):
 @router.get("/lista-precios")
 async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Codigo, descripcion (Odoo), cantidad y clasificacion de lo cargado, con el precio de venta capturado."""
+    no_sy(u)
     filas, odoo_ok = await _lista_precios(db, estado, grado)
     return {"filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio"] is None)}
 
@@ -1087,6 +1140,7 @@ async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dic
 @router.get("/lista-precios/exportar")
 async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Excel: Codigo, Descripcion, Cantidad, Clasificacion, Precio de venta (en amarillo; Comercial lo llena y se puede volver a cargar)."""
+    no_sy(u)
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     filas, _ = await _lista_precios(db, estado, grado)

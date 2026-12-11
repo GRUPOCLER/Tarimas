@@ -130,12 +130,13 @@ async def main(etq):
         _ws = _lw(io.BytesIO(r.content))["Relacion"]
         assert [x.value for x in _ws[1]] == ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Unidad de negocio"], [x.value for x in _ws[1]]
         ACTOR["rol"] = "sy"
-        r = await call("POST", "/api/rehab/envios/importar", "archivo sin columnas obligatorias", files={"archivo": ("r.xlsx", xl([["Tarima", "Modelo", "Descripcion"], ["T1", "M1", "d"]]))}); assert r.status_code == 422 and "faltan columnas" in r.text.lower(), r.text
+        r = await call("POST", "/api/rehab/envios/importar", "archivo sin columna de sociedad (opcional)", files={"archivo": ("r.xlsx", xl([["Tarima", "Modelo", "Descripcion"], ["T1", "M1", "d"]]))}); assert r.status_code == 200 and r.json()["total_errores"] == 0, r.text
+        r = await call("POST", "/api/rehab/envios/importar", "archivo sin columna modelo", files={"archivo": ("r.xlsx", xl([["Tarima", "Descripcion"], ["T1", "d"]]))}); assert r.json()["total_errores"] == 1, r.text
         ACTOR["rol"] = "almacen"
         r = await call("POST", "/api/rehab/envios/importar?confirmar=true", "almacen no puede importar", files={"archivo": ("r.xlsx", xl(rows))}); assert r.status_code == 403
         ACTOR["rol"] = "sy"
         malas = [H, fila("T1", "M1", "d", 1, "A", "", "", ""), fila("T1", "M2", "d", 1, "A", "Compra", "X", "Marte"), fila("T1", "", "d", 1, "A")]
-        r = await call("POST", "/api/rehab/envios/importar", "importar sin origen", files={"archivo": ("r.xlsx", xl(malas))}); assert r.json()["total_errores"] == 3, r.json()
+        r = await call("POST", "/api/rehab/envios/importar", "importar sin origen", files={"archivo": ("r.xlsx", xl(malas))}); assert r.json()["total_errores"] == 2, r.json()
         ACTOR["rol"] = "admin"
         ACTOR["rol"] = "sy"
         r = ok(await call("POST", "/api/rehab/envios/importar?confirmar=true", "rehab importar", files={"archivo": ("r.xlsx", xl(rows))}), "rehab importar"); eid = r.json()["id"]
@@ -229,7 +230,7 @@ async def main(etq):
         con_id.append(["ECOR-3"] + fila("", "M6", "d3", "", "AA"))
         r = await call("POST", "/api/rehab/envios/importar?confirmar=true", "ID repetido en el archivo", files={"archivo": ("r.xlsx", xl(con_id))}); assert r.status_code == 422
         j = (await c.post("/api/rehab/envios/importar", files={"archivo": ("r.xlsx", xl(con_id[:3]))})).json(); assert j["confirmado"] is False and j["muestra"][0]["accion"] == "actualizar", j
-        assert (await c.get("/api/rehab/lista-precios")).status_code == 200
+        assert (await c.get("/api/rehab/lista-precios")).status_code == 403
         # ----- comercial no recibe ni da salidas; autocompletar ubicacion; salida con factura
         ACTOR["rol"] = "comercial"
         r = await call("POST", "/api/rehab/recibir", "comercial no recibe", json={"equipos": [{"id": 1, "llego": True, "grado": "A"}]}); assert r.status_code == 403
@@ -306,7 +307,23 @@ async def main(etq):
         # ----- alta manual sin tipo ni folio de movimiento
         ACTOR["rol"] = "almacen"
         r = await call("POST", "/api/rehab/equipos", "alta manual sin folio", json={"bulto": "suelto", "unidad_negocio": "ECOR", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code != 500 and "folio" not in r.text.lower(), r.text
-        r = await call("POST", "/api/rehab/equipos", "alta manual sin unidad", json={"bulto": "suelto", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code == 422 and "unidad" in r.text.lower(), r.text
+        ub_b = (await c.get("/api/rehab/sugerir?grado=B")).json()["opciones"][0]["codigo"]
+        r = ok(await call("POST", "/api/rehab/equipos", "alta manual sin sociedad (se asigna despues)", json={"bulto": "suelto", "equipos": [{"modelo": "ZZ2", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ub_b}), "alta sin sociedad")
+        ns = next(x for x in (await c.get("/api/rehab/equipos?q=ZZ2")).json()["equipos"]); assert ns["unidad_negocio"] == "", ns
+        r = await call("PUT", "/api/rehab/unidad", "asignar sociedad invalida", json={"ids": [ns["id"]], "unidad": "Marte"}); assert r.status_code == 422
+        ACTOR["rol"] = "comercial"
+        r = await call("PUT", "/api/rehab/unidad", "comercial no asigna sociedad", json={"ids": [ns["id"]], "unidad": "ECOR"}); assert r.status_code == 403
+        ACTOR["rol"] = "almacen"
+        r = ok(await call("PUT", "/api/rehab/unidad", "almacen asigna sociedad", json={"ids": [ns["id"]], "unidad": "ECOR"}), "asignar sociedad"); assert r.json()["actualizados"] == 1
+        r = await call("PUT", "/api/rehab/unidad", "almacen no cambia sociedad ya asignada", json={"ids": [ns["id"]], "unidad": "Korei"}); assert r.status_code == 403
+        ACTOR["rol"] = "admin"
+        ok(await call("PUT", "/api/rehab/unidad", "admin cambia sociedad", json={"ids": [ns["id"]], "unidad": "Korei"}), "admin cambia")
+        # SY vende pero no ve ni asigna la lista de precios
+        ACTOR["rol"] = "sy"
+        for ruta in ("/api/rehab/lista-precios", "/api/rehab/lista-precios/exportar", "/api/rehab/valor-tarimas"):
+            r = await call("GET", ruta, "sy sin lista de precios " + ruta); assert r.status_code == 403, (ruta, r.status_code)
+        r = await call("PUT", "/api/rehab/precios", "sy no captura precios", json={"items": []}); assert r.status_code == 403
+        ACTOR["rol"] = "admin"
         # ----- una tarima no mezcla sociedades; una factura es de una sola sociedad
         ACTOR["rol"] = "sy"
         mez = [H, fila("TX", "M1", "d", 1, "A", un="ECOR"), fila("TX", "M2", "d", 1, "A", un="Korei")]
