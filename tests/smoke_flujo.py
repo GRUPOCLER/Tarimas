@@ -142,10 +142,22 @@ async def main(etq):
         r = await call("POST", "/api/rehab/fotos", "foto sin destino", files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}); assert r.status_code == 422
         await call("GET", f"/api/rehab/fotos?tarima={tk}", "GET fotos tarima")
         r = await c.get(f"/api/rehab/fotos/{fid}?mini=true"); assert r.status_code == 200 and r.content[:2] == b"\xff\xd8"
-        r = await c.get("/api/rehab/lista-comercial"); assert r.status_code == 200, r.text
+        # lista de precios con cruce a Odoo simulado
+        await call("GET", "/api/rehab/lista-precios", "lista precios sin odoo")
+        async def desc_falsa(claves): return {"M1": ("M1", "Equipo M1 (nombre en Odoo)")}
+        inv_odoo.descripciones_odoo = desc_falsa; inv_odoo.configurado = lambda: True
+        r = await call("GET", "/api/rehab/lista-precios", "lista precios con odoo"); lp = r.json()
+        assert lp["odoo_conectado"] and lp["sin_odoo"] == 2 and lp["filas"][0]["descripcion"] == "Equipo M1 (nombre en Odoo)", lp
+        r = await c.get("/api/rehab/lista-precios/exportar"); assert r.status_code == 200, r.text
         from openpyxl import load_workbook
-        wb = load_workbook(io.BytesIO(r.content)); assert wb.sheetnames == ["Equipos", "Resumen por modelo", "Condiciones por grado"], wb.sheetnames
-        SNAP["lista comercial"] = {"filas": [[str(x) if x is not None else "" for x in row] for row in wb["Equipos"].iter_rows(values_only=True)][:1] + sorted([[str(v) for v in row][:6] + [str(row[12])] for row in wb["Equipos"].iter_rows(min_row=2, values_only=True)]), "resumen": [list(map(str, row)) for row in wb["Resumen por modelo"].iter_rows(values_only=True)]}
+        wb = load_workbook(io.BytesIO(r.content)); ws = wb["Lista de precios"]
+        assert [x.value for x in ws[1]] == ["Codigo", "Descripcion", "Cantidad", "Clasificacion", "Precio de venta"]
+        ws["E2"] = 12345.5; ws["E3"] = "$1,000"; bi2 = io.BytesIO(); wb.save(bi2)
+        r = ok(await call("POST", "/api/rehab/precios/importar", "importar precios", files={"archivo": ("p.xlsx", bi2.getvalue())}), "importar precios"); assert r.json()["guardados"] == 2 and r.json()["sin_precio_en_archivo"] == 1, r.json()
+        r = await call("PUT", "/api/rehab/precios", "precio invalido", json={"items": [{"codigo": "M1", "clasificacion": "A", "precio": "abc"}]}); assert r.status_code == 422
+        ok(await call("PUT", "/api/rehab/precios", "precio manual", json={"items": [{"codigo": "M3", "clasificacion": "B", "precio": "500"}]}), "precio manual")
+        r = await call("GET", "/api/rehab/lista-precios", "lista precios con precios"); lp = r.json(); assert [f["precio"] for f in lp["filas"]] == [12345.5, 1000.0, 500.0] and lp["sin_precio"] == 0, lp
+        SNAP["excel precios"] = [[str(v) for v in row] for row in load_workbook(io.BytesIO((await c.get("/api/rehab/lista-precios/exportar")).content))["Lista de precios"].iter_rows(values_only=True)]
         ok(await call("DELETE", f"/api/rehab/fotos/{fid}", "borrar foto"), "borrar foto")
         await call("GET", "/api/rehab/equipos", label="GET rehab equipos despues"); await call("GET", "/api/rehab/resumen", label="GET rehab resumen despues")
         await call("GET", "/api/acomodo/sugerir?sku=EQ1&piezas=10&capas=1", label="GET sugerir con rehabilitados"); await call("GET", "/api/recepcion/tablero", label="GET tablero con rehabilitados")

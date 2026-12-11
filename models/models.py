@@ -866,6 +866,16 @@ class OVRecepcionLinea(Base):
     nota         = Column(String(200))
 
 
+class RehabPrecio(Base):
+    """Precio de venta que captura Comercial por codigo de producto y clasificacion (grado) de rehabilitados."""
+    __tablename__ = "rehab_precios"
+    modelo         = Column(String(80), primary_key=True)
+    grado          = Column(String(3), primary_key=True)
+    precio         = Column(Float)
+    actualizado_por = Column(String(60))
+    actualizado_en = Column(DateTime)
+
+
 class RehabFoto(Base):
     """Foto de una tarima o equipo rehabilitado recibido (evidencia de como llego). Misma reduccion que las demas fotos."""
     __tablename__ = "rehab_fotos"

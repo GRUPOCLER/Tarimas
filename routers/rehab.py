@@ -8,7 +8,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio
 from routers.inventario import inv_user, exige_gestor, log
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
@@ -622,59 +622,129 @@ async def exportar(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_use
 
 
 
-# ───────────────────────── lista para Comercial ─────────────────────────
-@router.get("/lista-comercial")
-async def lista_comercial(grado: str = "", estado: str = "ubicado", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    """Excel para que Comercial arme la lista de precios: un renglon por equipo, resumen por modelo y grado, y el significado de cada grado.
-    La columna 'Precio de lista' va vacia para que Comercial la llene."""
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
-    stmt = select(RehabEquipo).where(RehabEquipo.estado == (estado if estado in ("ubicado", "por_recibir", "faltante") else "ubicado"))
+# ───────────────────────── lista de precios (Comercial) ─────────────────────────
+_ODOO_DESC = {"t": 0, "d": {}}
+
+
+async def _descripciones(modelos):
+    """Descripcion oficial de Odoo por codigo (cache 10 min). Sin Odoo o sin coincidencia: se usa la de la relacion de Servicio."""
+    import time
+    from services import inv_odoo
+    if not inv_odoo.configurado():
+        return {}, False
+    if time.time() - _ODOO_DESC["t"] > 600 or any(inv_odoo.norm_sku(m) not in _ODOO_DESC["d"] and inv_odoo.norm_sku(m) not in _ODOO_DESC.setdefault("no", set()) for m in modelos):
+        try:
+            nuevo = await inv_odoo.descripciones_odoo(modelos)
+        except Exception:
+            return _ODOO_DESC["d"], False
+        _ODOO_DESC["d"].update(nuevo); _ODOO_DESC["t"] = time.time()
+        _ODOO_DESC["no"] = {inv_odoo.norm_sku(m) for m in modelos} - set(nuevo)
+    return _ODOO_DESC["d"], True
+
+
+async def _lista_precios(db, estado="ubicado", grado=""):
+    from services import inv_odoo
+    stmt = select(RehabEquipo.modelo, RehabEquipo.grado, func.count(), func.min(RehabEquipo.descripcion)).where(
+        RehabEquipo.estado == (estado if estado in ("ubicado", "por_recibir", "faltante") else "ubicado"), RehabEquipo.modelo != "").group_by(RehabEquipo.modelo, RehabEquipo.grado)
     if norm_grado(grado):
         stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
-    eqs = (await db.execute(stmt.order_by(RehabEquipo.modelo, RehabEquipo.grado, RehabEquipo.id))).scalars().all()
-    fotos = defaultdict(int)
-    for t, n in (await db.execute(select(RehabFoto.tarima, func.count()).where(RehabFoto.tarima != "").group_by(RehabFoto.tarima))).all():
-        fotos[("t", t)] = n
-    for i, n in (await db.execute(select(RehabFoto.equipo_id, func.count()).where(RehabFoto.equipo_id.isnot(None)).group_by(RehabFoto.equipo_id))).all():
-        fotos[("e", i)] = n
-    hoy = ahora()
-    wb = Workbook()
-    ws = wb.active; ws.title = "Equipos"
-    cab = ["Folio", "Tarima", "Modelo", "Descripcion", "Serie", "Grado", "Condicion del grado", "Nota de condicion", "Fecha de carga", "Fecha de recepcion", "Dias en almacen", "Ubicacion", "Fotos", "Precio de lista", "Observaciones de Comercial"]
-    ws.append(cab)
-    for e in eqs:
-        d = lambda x: x.strftime("%Y-%m-%d") if x else ""
-        ws.append([txt(e.folio), txt(e.tarima_nombre) or "Suelto", txt(e.modelo), txt(e.descripcion), txt(e.serie), txt(e.grado), GRADO_TXT.get(e.grado, ""), txt(e.condicion),
-                   d(e.creado_en), d(e.recibido_en), (hoy - e.recibido_en).days if e.recibido_en else "", txt(e.ubicacion),
-                   fotos[("t", txt(e.tarima))] if txt(e.tarima) else fotos[("e", e.id)], None, None])
-    res = wb.create_sheet("Resumen por modelo")
-    res.append(["Modelo", "Descripcion", "Grado", "Condicion del grado", "Cantidad", "Precio de lista"])
-    agr = {}
-    for e in eqs:
-        k = (txt(e.modelo), txt(e.grado))
-        a = agr.setdefault(k, [txt(e.modelo), txt(e.descripcion), txt(e.grado), GRADO_TXT.get(e.grado, ""), 0, None]); a[4] += 1
-    for a in sorted(agr.values(), key=lambda x: (x[0], x[2])):
-        res.append(a)
-    gr = wb.create_sheet("Condiciones por grado")
-    gr.append(["Grado", "Que significa"])
-    for g in GRADOS:
-        gr.append([g, GRADO_TXT[g]])
-    head, amarillo = PatternFill("solid", fgColor="1F3A5F"), PatternFill("solid", fgColor="FFF2B3")
-    for sh, ncol, precio in ((ws, len(cab), 14), (res, 6, 6), (gr, 2, 0)):
-        for c in sh[1]:
-            c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), head, Alignment(wrap_text=True, vertical="center")
-        sh.freeze_panes = "A2"
-        for i in range(1, ncol + 1):
-            sh.column_dimensions[chr(64 + i)].width = 16
-        if precio:
-            for r in range(2, sh.max_row + 1):
-                sh.cell(r, precio).fill = amarillo
-    for sh, col, w in ((ws, "D", 38), (ws, "G", 40), (ws, "H", 30), (ws, "O", 28), (res, "B", 38), (res, "D", 44), (gr, "B", 60)):
-        sh.column_dimensions[col].width = w
+    filas = (await db.execute(stmt.order_by(RehabEquipo.modelo, RehabEquipo.grado))).all()
+    precios = {(txt(m), txt(g)): (pr, iso(en)) for m, g, pr, en in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio, RehabPrecio.actualizado_en))).all()}
+    desc, odoo_ok = await _descripciones([txt(f[0]) for f in filas])
+    out = []
+    for m, g, n, d_local in filas:
+        o = desc.get(inv_odoo.norm_sku(m))
+        out.append({"codigo": txt(m), "descripcion": o[1] if o and o[1] else txt(d_local), "en_odoo": bool(o), "cantidad": n, "clasificacion": txt(g),
+                    "clasificacion_txt": GRADO_TXT.get(g, ""), "precio": precios.get((txt(m), txt(g)), (None, ""))[0]})
+    return out, odoo_ok
+
+
+@router.get("/lista-precios")
+async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Codigo, descripcion (Odoo), cantidad y clasificacion de lo cargado, con el precio de venta capturado."""
+    filas, odoo_ok = await _lista_precios(db, estado, grado)
+    return {"filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio"] is None)}
+
+
+@router.put("/precios")
+async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """body: {items:[{codigo, clasificacion, precio}]}. precio vacio = quitar el precio."""
+    exige_gestor(u)
+    n = 0
+    for i in body.get("items") or []:
+        m, g = txt(i.get("codigo"))[:80], norm_grado(i.get("clasificacion"))
+        if not m or not g:
+            continue
+        raw = txt(i.get("precio")).replace(",", "").replace("$", "")
+        try:
+            pr = float(raw) if raw else None
+        except ValueError:
+            raise HTTPException(422, f"Precio no valido para {m} ({g}): {raw}")
+        if pr is not None and pr < 0:
+            raise HTTPException(422, f"El precio de {m} ({g}) no puede ser negativo")
+        r = await db.get(RehabPrecio, (m, g))
+        if not r:
+            if pr is None:
+                continue
+            r = RehabPrecio(modelo=m, grado=g); db.add(r)
+        r.precio, r.actualizado_por, r.actualizado_en = pr, u["email"], ahora()
+        n += 1
+    await log(db, u["email"], "REHAB_PRECIOS", f"{n} precios")
+    await db.commit()
+    return {"ok": True, "guardados": n}
+
+
+@router.get("/lista-precios/exportar")
+async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Excel: Codigo, Descripcion, Cantidad, Clasificacion, Precio de venta (en amarillo; Comercial lo llena y se puede volver a cargar)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    filas, _ = await _lista_precios(db, estado, grado)
+    wb = Workbook(); ws = wb.active; ws.title = "Lista de precios"
+    ws.append(["Codigo", "Descripcion", "Cantidad", "Clasificacion", "Precio de venta"])
+    for f in filas:
+        ws.append([f["codigo"], f["descripcion"], f["cantidad"], f["clasificacion"], f["precio"]])
+    for c in ws[1]:
+        c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F"), Alignment(vertical="center")
+    for r in range(2, ws.max_row + 1):
+        ws.cell(r, 5).fill = PatternFill("solid", fgColor="FFF2B3"); ws.cell(r, 5).number_format = '"$"#,##0.00'
+    for col, w in (("A", 18), ("B", 52), ("C", 10), ("D", 15), ("E", 16)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    g = wb.create_sheet("Clasificacion")
+    g.append(["Clasificacion", "Que significa"])
+    for k in GRADOS:
+        g.append([k, GRADO_TXT[k]])
+    g.column_dimensions["B"].width = 60
     b = io.BytesIO(); wb.save(b)
     return Response(b.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": 'attachment; filename="lista_rehabilitados_comercial.xlsx"'})
+                    headers={"Content-Disposition": 'attachment; filename="lista_precios_rehabilitados.xlsx"'})
+
+
+@router.post("/precios/importar")
+async def precios_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Carga los precios que Comercial lleno en el Excel exportado (columnas Codigo, Clasificacion, Precio de venta)."""
+    exige_gestor(u)
+    from openpyxl import load_workbook
+    try:
+        ws = load_workbook(io.BytesIO(await archivo.read()), data_only=True, read_only=True).worksheets[0]
+    except Exception:
+        raise HTTPException(422, "No pude abrir el Excel. Usa el archivo descargado de la lista de precios (.xlsx)")
+    filas = list(ws.iter_rows(values_only=True))
+    if not filas:
+        raise HTTPException(422, "El archivo esta vacio")
+    cab = [_h(c) for c in filas[0]]
+    try:
+        ic, ig, ip = cab.index("codigo"), cab.index("clasificacion"), next(i for i, c in enumerate(cab) if c.startswith("precio"))
+    except (ValueError, StopIteration):
+        raise HTTPException(422, "Faltan columnas: Codigo, Clasificacion y Precio de venta")
+    items, ignoradas = [], 0
+    for r in filas[1:]:
+        if not txt(r[ic] if ic < len(r) else "") or r[ip] is None or txt(r[ip]) == "":
+            ignoradas += 1; continue
+        items.append({"codigo": r[ic], "clasificacion": r[ig], "precio": r[ip]})
+    r = await precios_guardar({"items": items}, db, u)
+    return {**r, "sin_precio_en_archivo": ignoradas}
 
 
 # ───────────────────────── fotos de tarimas / equipos recibidos ─────────────────────────

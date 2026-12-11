@@ -265,6 +265,18 @@ async def costos_odoo(claves):
     return encontrados
 
 
+async def descripciones_odoo(claves):
+    """Nombre del producto en Odoo por clave (default_code). {NORM(clave): (clave_odoo, nombre)}. Solo lectura."""
+    res = {}
+    claves = sorted({c for c in claves if c})
+    for t in _trozos(claves, 300):
+        for p in await rpc("product.product", "search_read", [[["default_code", "in", t]]], {"fields": ["default_code", "name"], "context": {"active_test": False}}):
+            k = (p.get("default_code") or "").strip()
+            if k and norm_sku(k) not in res:
+                res[norm_sku(k)] = (k, (p.get("name") or "").strip())
+    return res
+
+
 def _sin_acentos(t):
     import unicodedata
     return "".join(c for c in unicodedata.normalize("NFD", str(t or "")) if unicodedata.category(c) != "Mn").upper()
