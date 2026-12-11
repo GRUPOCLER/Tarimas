@@ -1,0 +1,142 @@
+"""Pruebas de humo + flujo de Tarimas (Inventario y Operaciones, Recepcion y acomodo, Rehabilitados).
+Uso: python harness.py <etiqueta>  -> corre todo, guarda /tmp/snap_<etiqueta>.json. Compara con: python harness.py --diff antes despues"""
+import os, sys, io, re, json, asyncio, datetime as dt
+REPO = os.environ.get("TARIMAS_REPO", "/home/claude/tarimas")
+os.environ["DATABASE_URL"] = "postgresql://postgres@127.0.0.1:5544/tar_t"
+os.environ.pop("ODOO_URL", None)
+sys.path.insert(0, REPO)
+import httpx
+from fastapi import FastAPI
+
+if len(sys.argv) >= 4 and sys.argv[1] == "--diff":
+    a, b = (json.load(open(f"/tmp/snap_{x}.json")) for x in sys.argv[2:4])
+    mal = [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+    for k in mal:
+        print("DIFERENTE:", k); print("   antes  :", json.dumps(a.get(k), ensure_ascii=False)[:400]); print("   despues:", json.dumps(b.get(k), ensure_ascii=False)[:400])
+    print(f"{len(a)} llamadas comparadas, {len(mal)} diferencias"); sys.exit(1 if mal else 0)
+
+from sqlalchemy import text
+from database import engine, Base, AsyncSessionLocal
+import models.models as M
+from routers import inventario, inventario_rec, inventario_fin, acomodo, recepcion, rehab
+from services.permisos import usuario_actual
+from services import inv_odoo
+
+app = FastAPI()
+for r, p in ((inventario.router, "inventario"), (inventario_rec.router, "inventario"), (inventario_fin.router, "inventario"),
+             (acomodo.router, "acomodo"), (recepcion.router, "recepcion"), (rehab.router, "rehab")):
+    app.include_router(r, prefix=f"/api/{p}")
+async def fake(): return {"sub": "admin", "rol": "admin", "modulos": {"inventario": "admin"}}
+app.dependency_overrides[usuario_actual] = fake
+
+# Odoo simulado (solo lectura)
+FECHA = dt.datetime(2026, 12, 8, 10, 0)
+async def recibos_falsos(forzar=False):
+    return ([{"picking": "WH/IN/001", "fecha": FECHA, "recibido_por": "ana", "almacen_id": None,
+              "lineas": [{"clave": "EQ1", "nombre": "Equipo uno", "cantidad": 5}, {"clave": "EQ2", "nombre": "Equipo dos", "cantidad": 3}]}], "")
+recepcion._recibos = recibos_falsos
+
+def norm(o):
+    s = json.dumps(o, ensure_ascii=False, sort_keys=True, default=str)
+    s = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?", "<dt>", s)
+    s = re.sub(r"CNT-[0-9A-F]{8}", "CNT-<id>", s)
+    s = re.sub(r"\d{4}-\d{2}-\d{2}", "<d>", s)
+    return json.loads(s)
+
+SNAP = {}
+FALLAS = []
+CONSULTAS = {}
+_n = [0]
+from sqlalchemy import event
+@event.listens_for(engine.sync_engine, "before_cursor_execute")
+def _cuenta(conn, cur, stmt, params, ctx, many): _n[0] += 1
+async def main(etq):
+    async with engine.begin() as c:
+        await c.run_sync(Base.metadata.drop_all); await c.run_sync(Base.metadata.create_all)
+    async with AsyncSessionLocal() as s:
+        s.add(M.Usuario(usuario="admin", password_hash="x", rol="admin", activo=True))
+        s.add(M.Usuario(usuario="aud@x.com", password_hash="x", rol="operador", activo=True)); await s.flush()
+        s.add(M.UsuarioModulo(usuario="aud@x.com", modulo="inventario", rol="auditor"))
+        cods = []
+        for rack in (1, 2):
+            for tr in ("01", "02"):
+                for niv in ("01", "02", "03"):
+                    cod = f"ADIS3R{rack}AC{tr}N{niv}"; cods.append(cod)
+                    s.add(M.InvUbicacion(codigo=cod, bodega="ADIS", rack=str(rack), lado="A", tramo=tr, nivel=niv, zona="ORO" if rack == 1 else "BRONCE", capacidad=2, tipo="rack"))
+        s.add(M.InvUbicacion(codigo="PISO1", bodega="", rack="", zona="", tipo="plano"))
+        for i, (cod, sku, q) in enumerate([(cods[0], "EQ1", 3), (cods[0], "EQ2", 1), (cods[1], "EQ1", 2), (cods[6], "EQ3", 4), (cods[7], "EQ2", 2)]):
+            s.add(M.InvExistencia(codigo=cod, producto=sku, producto_desc=f"Producto {sku}", cantidad=q, reservado=0))
+        for sku, pe, al in (("EQ1", 20.0, 40.0), ("EQ2", 35.0, 60.0), ("EQ3", 10.0, 30.0)):
+            s.add(M.CatalogoItem(sku=sku, descripcion=f"Producto {sku}", peso_unit=pe, lr_unit=50, an_unit=40, al_unit=al, m3_unit=0.1, cm_cant=0))
+        s.add(M.ProdClase(sku="EQ1", clase="ORO", piezas_tarima=10)); s.add(M.ProdClase(sku="EQ2", clase="BRONCE"))
+        s.add(M.InvNivelRack(bodega="ADIS", rack="*", nivel="*", alto_libre_cm=150, carga_max_kg=800, tarimas_max=2))
+        await s.commit()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=60) as c:
+        async def call(m, url, label=None, **kw):
+            _n[0] = 0
+            r = await c.request(m, url, **kw)
+            k = re.sub(r"CNT-[0-9A-F]{8}", "CNT-<id>", label or f"{m} {url}")
+            try: body = r.json()
+            except Exception: body = {"_texto": r.text[:300]}
+            SNAP[k] = {"status": r.status_code, "body": norm(body)}; CONSULTAS[k] = _n[0]
+            if r.status_code >= 500 and "ODOO_URL" not in r.text: FALLAS.append(f"{k} -> {r.status_code} {r.text[:200]}")
+            return r
+        def ok(r, msg):
+            if r.status_code >= 300: FALLAS.append(f"{msg}: {r.status_code} {r.text[:250]}")
+            return r
+        # ----- Inventario: lectura y conteo completo
+        for u in ("/yo", "/usuarios", "/mapa", "/listar", "/listar/csv", "/filtros", "/producto?clave=EQ1", f"/ubicacion/{cods[0]}", "/sync", "/incidencias/opciones", "/conteos", "/comparar"):
+            await call("GET", "/api/inventario" + u)
+        r = ok(await call("POST", "/api/inventario/conteos", "crear conteo", json={"nombre": "Conteo prueba", "bodega": "ADIS", "solo_con_existencia": True}), "crear conteo"); cid = r.json()["id"]
+        P = f"/api/inventario/conteos/{cid}"
+        for u in ("", "/grupos", "/ubicaciones", f"/ubicacion/{cods[0]}", "/reporte", "/reporte/csv", "/totales-sku/csv", "/movimientos", "/mapa", f"/mapa/{cods[0]}", "/incidencias", "/final", "/no-esperados",
+                  "/comprometido", "/reconteo-sku", "/firmas", "/anterior", "/reconteo/candidatos", "/reconteo/seguimiento", "/capturas/validar"):
+            await call("GET", P + u, label=f"GET conteo{u}")
+        ok(await call("POST", P + "/asignar", json={"email": "aud@x.com", "grupos": ["ADIS3R1 · ADIS"]}), "asignar")
+        ub = (await c.get(P + "/ubicaciones?limite=500")).json()
+        lista = ub if isinstance(ub, list) else ub.get("ubicaciones", ub.get("items", []))
+        for x in lista:
+            cod = x["codigo"]; det = (await c.get(P + f"/ubicacion/{cod}")).json()
+            lineas = det.get("lineas", [])
+            ok(await call("POST", P + "/capturar", f"capturar {cod}", json={"codigo": cod, "lineas": [{"producto": l["producto"], "contado": l.get("esperado") or 0} for l in lineas], "confirmar": True}), f"capturar {cod}")
+        for u in ("/reporte", "/final", "/ubicaciones?estado=contada", "/reconteo/candidatos"):
+            await call("GET", P + u, label=f"GET conteo despues{u}")
+        ok(await call("POST", P + "/cerrar", json={}), "cerrar conteo")
+        await call("GET", P, label="GET conteo cerrado")
+        # ----- Acomodo / recepcion
+        for u in ("/alcance", "/niveles", "/resumen", "/sugerir?sku=EQ1&piezas=10&capas=1", "/sugerir?sku=EQ2&piezas=3&capas=1", "/sugerir?sku=NOEXISTE"):
+            await call("GET", "/api/acomodo" + u)
+        await call("GET", "/api/recepcion/recibos"); await call("GET", "/api/recepcion/recibo?picking=WH/IN/001")
+        await call("GET", "/api/recepcion/tarima?picking=WH/IN/001&sku=EQ1&n=1"); await call("GET", "/api/recepcion/tarima?picking=WH/IN/001&sku=EQ2&n=1")
+        t = (await c.get("/api/recepcion/tarima?picking=WH/IN/001&sku=EQ1&n=1")).json()
+        sug = t["sugerencia"]["opciones"][0]["codigo"]
+        ok(await call("POST", "/api/recepcion/registrar", json={"picking": "WH/IN/001", "sku": "EQ1", "tarima_no": 1, "escaneada": sug}), "registrar sugerida")
+        r = await call("POST", "/api/recepcion/registrar", "registrar distinta sin motivo", json={"picking": "WH/IN/001", "sku": "EQ2", "tarima_no": 1, "escaneada": cods[11]}); assert r.status_code == 409, r.text
+        r = ok(await call("POST", "/api/recepcion/registrar", "registrar distinta", json={"picking": "WH/IN/001", "sku": "EQ2", "tarima_no": 1, "escaneada": cods[11], "motivo": "Ocupada"}), "registrar distinta")
+        await call("GET", "/api/recepcion/tablero"); await call("GET", "/api/recepcion/recibos", label="GET recibos despues"); await call("GET", "/api/acomodo/resumen", label="GET resumen despues")
+        await call("GET", "/api/acomodo/sugerir?sku=EQ1&piezas=10&capas=1", label="GET sugerir despues")
+        ok(await call("POST", f"/api/recepcion/registros/{r.json()['id']}/avisar"), "avisar")
+        # ----- Rehabilitados
+        def xl(rows):
+            from openpyxl import Workbook
+            wb = Workbook(); ws = wb.active
+            for x in rows: ws.append(x)
+            b = io.BytesIO(); wb.save(b); return b.getvalue()
+        H = ["Tarima", "Modelo", "Descripcion", "Serie", "Referencia de servicio", "Grado propuesto", "Ubicacion", "Observaciones", "Cantidad"]
+        rows = [H, ["T1", "M1", "d", "S1", "R", "A", cods[3], "", ""], ["T1", "M2", "d", "S2", "R", "A", cods[3], "", ""], ["", "M3", "d", "S3", "R", "B", "", "", ""]]
+        r = ok(await call("POST", "/api/rehab/envios/importar?confirmar=true", "rehab importar", files={"archivo": ("r.xlsx", xl(rows))}), "rehab importar"); eid = r.json()["id"]
+        for u in ("/plantilla", "/envios", f"/envios/{eid}", "/sugerir?grado=A", "/sugerir?grado=C", "/equipos", "/resumen", "/exportar"):
+            if u != "/plantilla": await call("GET", "/api/rehab" + u)
+        d = (await c.get(f"/api/rehab/envios/{eid}")).json(); eqs = [e for t in d["tarimas"] for e in t["equipos"]]
+        ok(await call("POST", "/api/rehab/recibir", "rehab recibir tarima (ubicacion de la relacion)", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "motivo": "Indicacion del jefe de almacen"}), "rehab recibir")
+        sueltos = [e for e in eqs if not e["tarima"]]
+        s2 = (await c.get("/api/rehab/sugerir?grado=B")).json()["opciones"][0]["codigo"]
+        ok(await call("POST", "/api/rehab/recibir", "rehab recibir suelto", json={"equipos": [{"id": sueltos[0]["id"], "llego": True, "grado": "B"}], "escaneada": s2}), "rehab recibir suelto")
+        await call("GET", "/api/rehab/equipos", label="GET rehab equipos despues"); await call("GET", "/api/rehab/resumen", label="GET rehab resumen despues")
+        await call("GET", "/api/acomodo/sugerir?sku=EQ1&piezas=10&capas=1", label="GET sugerir con rehabilitados"); await call("GET", "/api/recepcion/tablero", label="GET tablero con rehabilitados")
+    json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
+    json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
+    print(f"{len(SNAP)} llamadas, {len(FALLAS)} fallas, {sum(CONSULTAS.values())} consultas SQL en total")
+    for f in FALLAS: print("  FALLA:", f)
+    sys.exit(1 if FALLAS else 0)
+asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "x"))
