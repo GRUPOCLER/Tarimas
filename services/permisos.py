@@ -20,7 +20,7 @@ ROLES_INFO = {
     "sap":         "Encargado SAP: carga OV y registra la entrega en SAP",
     "facturacion": "Facturacion: registra la factura",
     "vendedor":    "Ventas: consulta el avance de una OV por su numero",
-    "sy":          "Servicio y Garantia: carga la relacion de equipos rehabilitados con su unidad de negocio",
+    "sy":          "Servicio y Garantia: carga la relacion de equipos rehabilitados con su unidad de negocio y registra las ventas",
     "almacen":     "Jefe de almacen: valida lo que llega, toma evidencia, asigna ubicacion y da las salidas con factura",
     "gerente_comercial": "Gerente comercial: igual que Comercial y autoriza la cancelacion de ventas de rehabilitados",
     "comercial":   "Comercial: consulta el stock de rehabilitados y captura los precios de venta",

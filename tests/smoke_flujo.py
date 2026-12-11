@@ -272,7 +272,11 @@ async def main(etq):
         r = await call("POST", "/api/rehab/venta", "venta descuento invalido", data={"ids": ia, "descuento_pct": "150", "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 422, r.text
         r = await call("POST", "/api/rehab/venta", "venta archivo invalido", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}, files={"archivo": ("x.exe", b"MZ nada", "application/octet-stream")}); assert r.status_code == 400, r.text
         ACTOR["rol"] = "sy"
-        r = await call("POST", "/api/rehab/venta", "sy no vende", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 403
+        ACTOR["rol"] = "auditor"
+        r = await call("POST", "/api/rehab/venta", "auditor no vende", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 403
+        ACTOR["rol"] = "sy"
+        assert (await call("GET", "/api/rehab/venta/disponibles", "sy ve disponibles para vender")).status_code == 200
+        r = await call("POST", "/api/rehab/venta/cancelar", "sy no cancela ventas", json={"folio": "X", "tipo": "factura", "motivo": "no autorizado"}); assert r.status_code == 403
         ACTOR["rol"] = "comercial"
         r = ok(await call("POST", "/api/rehab/venta", "venta con 10% y solo folio", data={"ids": ia, "descuento_pct": "10", "tipo_doc": "factura", "folio_doc": "FV-1", "cliente": "Cliente X"}), "venta"); assert r.json()["total"] == 900.0 and r.json()["documento"] is None, r.json()
         r = await call("POST", "/api/rehab/venta", "venta repetida con archivo", data={"ids": ia, "tipo_doc": "nota_venta", "folio_doc": "NV-1"}, files={"archivo": pdf}); assert r.status_code == 409, r.text

@@ -42,8 +42,8 @@ def exige_auditor(u): _exige(u, "auditor", "auditoria")
 
 
 def exige_venta(u):
-    if u["rol"] not in ("admin", "comercial", "gerente_comercial", "almacen"):
-        raise HTTPException(403, "Las ventas las registra Comercial o el jefe de almacen")
+    if u["rol"] not in ("admin", "comercial", "gerente_comercial", "almacen", "sy"):
+        raise HTTPException(403, "Las ventas las registran Servicio y Garantia, Comercial o el jefe de almacen")
 
 
 def _libre(e):
