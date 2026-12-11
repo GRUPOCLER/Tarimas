@@ -16,9 +16,38 @@ GRADO_TXT = {
 }
 # zona preferida primero; la segunda es alternativa aceptable
 ZONAS_GRADO = {"AA": ("ORO", "PLATA"), "A": ("ORO", "PLATA"), "B": ("PLATA", "BRONCE"), "C": ("BRONCE",), "D": ("BRONCE",)}
-GRADOS_NOTA = ("C", "D")             # nota de condicion obligatoria
 SUELTOS_POR_ESPACIO = int(os.getenv("REHAB_SUELTOS_POR_ESPACIO", "1") or 1)   # equipos sueltos que caben en un espacio de tarima
 AREA_D = [p.strip().upper() for p in os.getenv("REHAB_AREA_D", "").split(",") if p.strip()]   # prefijos de ubicaciones para los D
+
+
+# Respaldo para auditoria: de donde sale cada equipo y a que unidad de negocio pertenece
+ORIGENES = {"devolucion": "Devolución", "rehabilitacion": "Rehabilitación", "servicio": "Servicio", "garantia": "Garantía", "traslado": "Traslado", "otro": "Otro"}
+UNIDADES = {  # nombre oficial: alias aceptados (se comparan sin acentos ni simbolos)
+    "Raiker": ("raiker",), "ECOR": ("ecor", "equipos coreanos"), "Korei": ("korei",), "TDK Machinery": ("tdk", "tdk machinery"),
+    "Hyundai Energy": ("hyundai", "hyundai energy", "hyundai potencia", "hyundai energy potencia", "potencia"),
+    "Surtidora del Pastelero": ("surtidora", "surtidora del pastelero", "pastelero"), "Reliant": ("reliant",),
+}
+
+
+def _k(v):
+    import unicodedata, re
+    return re.sub(r"[^a-z0-9]", "", "".join(c for c in unicodedata.normalize("NFD", txt(v).lower()) if unicodedata.category(c) != "Mn"))
+
+
+def norm_origen(v):
+    k = _k(v)
+    for c, nombre in ORIGENES.items():
+        if k in (c, _k(nombre)):
+            return c
+    return ""
+
+
+def norm_unidad(v):
+    k = _k(v)
+    for nombre, alias in UNIDADES.items():
+        if k == _k(nombre) or k in {_k(a) for a in alias}:
+            return nombre
+    return ""
 
 
 def norm_grado(v):

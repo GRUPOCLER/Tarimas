@@ -20,6 +20,9 @@ ROLES_INFO = {
     "sap":         "Encargado SAP: carga OV y registra la entrega en SAP",
     "facturacion": "Facturacion: registra la factura",
     "vendedor":    "Ventas: consulta el avance de una OV por su numero",
+    "sy":          "Servicio y Garantia: carga la relacion de equipos rehabilitados con su folio de origen y unidad de negocio",
+    "almacen":     "Jefe de almacen: valida lo que llega, toma evidencia, asigna ubicacion y da las salidas con factura",
+    "comercial":   "Comercial: consulta el stock de rehabilitados y captura los precios de venta",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
 }
 
@@ -38,6 +41,11 @@ MODULOS = {
         "nombre": "Refacciones", "ruta": "/ov", "disponible": True,
         "desc": "Control de OV: surtido, preparacion, entrega SAP, factura y etiquetas",
         "roles": ["operador", "gerente", "sap", "facturacion"],
+    },
+    "rehab": {
+        "nombre": "Rehabilitados", "ruta": "/rehabilitados", "disponible": True,
+        "desc": "Equipos rehabilitados: carga por Servicio, recepcion y ubicacion en almacen, salidas con factura y precios de Comercial",
+        "roles": ["sy", "almacen", "comercial"],
     },
     "portal_ov": {
         "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,

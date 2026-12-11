@@ -28,6 +28,10 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS ubicacion_prevista VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS id_carga VARCHAR(90)"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rehab_equipos_id_carga ON rehab_equipos (id_carga)"))
+        for col, tipo in (("origen_tipo", "VARCHAR(20)"), ("origen_folio", "VARCHAR(80)"), ("unidad_negocio", "VARCHAR(60)"), ("salida_doc_id", "VARCHAR(12)"), ("salida_tipo", "VARCHAR(20)")):
+            await conn.execute(text(f"ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS {col} {tipo}"))
+        # primer arranque del modulo Rehabilitados: la jefatura de Inventario pasa a ser jefe de almacen del modulo nuevo
+        await conn.execute(text("INSERT INTO usuario_modulos (usuario, modulo, rol) SELECT usuario, 'rehab', 'almacen' FROM usuario_modulos WHERE modulo = 'inventario' AND rol = 'gerente' AND NOT EXISTS (SELECT 1 FROM usuario_modulos WHERE modulo = 'rehab')"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS campos_manuales TEXT"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS origen VARCHAR(12) DEFAULT 'hoja'"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS editado_por VARCHAR(50)"))

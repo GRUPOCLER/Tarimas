@@ -796,6 +796,11 @@ class RehabEquipo(Base):
     estado         = Column(String(12), default="por_recibir", index=True)
     ubicacion      = Column(String(60), index=True)
     sugerida       = Column(String(60))
+    origen_tipo    = Column(String(20))                            # devolucion | rehabilitacion | servicio | garantia | traslado | otro
+    origen_folio   = Column(String(80))                            # folio del movimiento que justifica la existencia
+    unidad_negocio = Column(String(60), index=True)                # unidad de negocio duena del producto
+    salida_doc_id  = Column(String(12))                            # factura / nota de venta que respalda la baja
+    salida_tipo    = Column(String(20))
     id_carga       = Column(String(90), index=True)                # ID unico de carga: reimportar el mismo ID actualiza en vez de duplicar
     ubicacion_prevista = Column(String(60))                        # ubicacion que trae la relacion de Servicio/almacen (precarga); se confirma al recibir
     motivo         = Column(String(200))                           # si la ubicacion no es la sugerida
@@ -875,6 +880,20 @@ class RehabPrecio(Base):
     precio         = Column(Float)
     actualizado_por = Column(String(60))
     actualizado_en = Column(DateTime)
+
+
+class RehabDocumento(Base):
+    """Factura o nota de venta que respalda la baja de uno o varios equipos rehabilitados."""
+    __tablename__ = "rehab_documentos"
+    id        = Column(String(12), primary_key=True, default=gen_id)
+    tipo      = Column(String(20))                      # factura | nota_venta
+    folio     = Column(String(80))
+    nombre    = Column(String(150))
+    mime      = Column(String(60))
+    tam       = Column(Integer, default=0)
+    subido_en = Column(DateTime, server_default=func.now())
+    subido_por = Column(String(60))
+    contenido = Column(LargeBinary)
 
 
 class RehabFoto(Base):

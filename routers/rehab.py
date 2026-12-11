@@ -1,20 +1,41 @@
 """Equipos rehabilitados: Servicio y Garantia los pasa al almacen y aun no estan en Odoo.
 Flujo: relacion en Excel (precarga) -> envio "por recibir" -> el almacen confirma, califica (AA a D) y ubica con escaneo -> inventario propio.
 Registro propio de la plataforma: Odoo NUNCA se modifica. La ocupacion de ubicaciones suma estos equipos (ver services.rehab_core)."""
-import io, re, unicodedata, csv
+import io, os, re, unicodedata, csv
 from collections import defaultdict
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio
-from routers.inventario import inv_user, exige_gestor, log
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio, RehabDocumento
+from routers.inventario import log
+from services.permisos import usuario_actual
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
-from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, GRADOS_NOTA, AREA_D, norm_grado, peor_grado, espacios, ocupacion_rehab
+from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, AREA_D, ORIGENES, UNIDADES, norm_origen, norm_unidad, norm_grado, peor_grado, espacios, ocupacion_rehab
 
 router = APIRouter()
+
+EVIDENCIA_OBLIGATORIA = os.getenv("REHAB_EVIDENCIA_OBLIGATORIA", "1") != "0"   # el jefe de almacen debe subir foto antes de aceptar
+
+
+# ───────────────────────── accesos: modulo propio, 3 roles ─────────────────────────
+async def reh_user(user: dict = Depends(usuario_actual)):
+    rol = user["modulos"].get("rehab")
+    if not rol:
+        raise HTTPException(403, "No tienes acceso al modulo Rehabilitados")
+    return {**user, "rol": rol, "email": txt(user["sub"]).lower(), "modulo": "rehab"}
+
+
+def _exige(u, rol, quien):
+    if u["rol"] not in ("admin", rol):
+        raise HTTPException(403, f"Esta accion es de {quien}")
+
+
+def exige_sy(u): _exige(u, "sy", "Servicio y Garantia")
+def exige_almacen(u): _exige(u, "almacen", "el jefe de almacen")
+def exige_comercial(u): _exige(u, "comercial", "Comercial")
 MAX_FILAS = 3000
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
@@ -27,6 +48,9 @@ COLUMNAS = [
     ("referencia", "Referencia de servicio", ("referencia de servicio", "referencia", "orden de servicio", "folio de servicio", "folio servicio", "orden", "os", "folio")),
     ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
     ("ubicacion", "Ubicacion", ("ubicacion", "ubicacion prevista", "ubicacion destino", "ubic", "rack", "lugar", "ubicacion de acomodo", "codigo de ubicacion")),
+    ("origen_tipo", "Tipo de movimiento", ("tipo de movimiento", "tipo movimiento", "movimiento", "tipo de origen", "origen", "motivo de ingreso")),
+    ("origen_folio", "Folio del movimiento", ("folio del movimiento", "folio movimiento", "folio de origen", "folio origen", "documento de origen", "folio justificante", "folio soporte")),
+    ("unidad", "Unidad de negocio", ("unidad de negocio", "unidad", "empresa", "duenio", "dueno", "propietario", "razon social")),
     ("observaciones", "Observaciones", ("observaciones", "observacion", "comentarios", "notas", "nota")),
     ("cantidad", "Cantidad", ("cantidad", "cant", "piezas", "pzas", "qty")),
 ]
@@ -83,7 +107,7 @@ def _filas_archivo(nombre, crudo):
 
 # ───────────────────────── plantilla ─────────────────────────
 @router.get("/plantilla")
-async def plantilla(u: dict = Depends(inv_user)):
+async def plantilla(u: dict = Depends(reh_user)):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     wb = Workbook()
@@ -92,7 +116,7 @@ async def plantilla(u: dict = Depends(inv_user)):
     ws.append([c[1] for c in COLUMNAS])
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F4E79"); c.alignment = Alignment(horizontal="center")
-    for col, w in zip("ABCDEFGHIJ", (14, 12, 18, 38, 22, 24, 16, 22, 40, 10)):
+    for col, w in zip("ABCDEFGHIJKLM", (14, 12, 18, 38, 22, 24, 16, 22, 40, 10, 22, 22, 24)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
     ins = wb.create_sheet("Instrucciones")
@@ -103,11 +127,18 @@ async def plantilla(u: dict = Depends(inv_user)):
         ["Grado propuesto: AA, A, B, C o D (opcional). El almacen confirma el grado final al recibir."],
         ["Ubicacion: codigo de la ubicacion donde se va a acomodar (opcional). Debe existir en el plano; al recibir la tarima ya aparece capturada y solo se confirma. Los equipos de una misma tarima llevan la misma ubicacion."],
         ["ID (opcional pero recomendado): un codigo unico por equipo (ej. ECOR-0001). Si vuelves a cargar el archivo, los equipos con el mismo ID se ACTUALIZAN en lugar de duplicarse; solo los que aun estan por recibir. Sin ID se usa la serie; sin serie, se identifica por tarima + modelo + descripcion + referencia."],
+        ["Tipo de movimiento (OBLIGATORIO): por que existe este equipo en almacen. Valores: " + ", ".join(ORIGENES.values()) + "."],
+        ["Folio del movimiento (OBLIGATORIO): folio del documento que justifica el ingreso (folio de devolucion, orden de servicio, orden de rehabilitacion, traspaso...). Es el respaldo si hay una auditoria."],
+        ["Unidad de negocio (OBLIGATORIO): duena del producto. Valores: " + ", ".join(UNIDADES) + "."],
         ["Cantidad: solo para equipos sin serie (se crean N equipos iguales). Vacia = 1."],
         [""], ["Grados"],
     ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
         ins.append(fila)
-    ins["A1"].font = Font(bold=True, size=13); ins["A10"].font = Font(bold=True); ins.column_dimensions["A"].width = 100
+    ins["A1"].font = Font(bold=True, size=13)
+    for c in ins["A"]:
+        if c.value == "Grados":
+            c.font = Font(bold=True)
+    ins.column_dimensions["A"].width = 100
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": 'attachment; filename="plantilla_equipos_rehabilitados.xlsx"'})
@@ -156,6 +187,13 @@ def _validar(filas, ya):
         g = txt(f.get("grado"))
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
+        og, un = norm_origen(f.get("origen_tipo")), norm_unidad(f.get("unidad"))
+        if not og:
+            errores.append({"fila": n, "motivo": "Tipo de movimiento no valido: " + (txt(f.get("origen_tipo")) or "vacio") + " (usa " + ", ".join(ORIGENES.values()) + ")"}); continue
+        if len(txt(f.get("origen_folio"))) < 2:
+            errores.append({"fila": n, "motivo": "Falta el folio del movimiento que justifica el ingreso"}); continue
+        if not un:
+            errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + (txt(f.get("unidad")) or "vacia") + " (usa " + ", ".join(UNIDADES) + ")"}); continue
         serie = txt(f.get("serie")).upper()
         idc = re.sub(r"\s+", "", txt(f.get("id")).upper())[:80]
         if serie and cant > 1:
@@ -185,7 +223,7 @@ def _validar(filas, ya):
             if not idc:
                 unidades = [ya[serie]]           # misma serie, sin ID: es el mismo equipo
         claves.update(unidades)
-        ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant, "claves": unidades, "id": idc})
+        ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant, "claves": unidades, "id": idc, "origen_tipo": og, "unidad": un, "origen_folio": txt(f.get("origen_folio"))[:80]})
     return ok, errores
 
 
@@ -216,9 +254,9 @@ async def _validar_ubicaciones(db, u, ok, errores):
 
 @router.post("/envios/importar")
 async def importar(archivo: UploadFile = File(...), confirmar: bool = False, entrega: str = "", nota: str = "",
-                   db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    """Sin confirmar: solo valida y muestra la vista previa. Con confirmar=true crea el envio y sus equipos 'por recibir'."""
-    exige_gestor(u)
+                   db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Sin confirmar: solo valida y muestra la vista previa. Con confirmar=true crea el envio y sus equipos 'por recibir'. Lo hace Servicio y Garantia."""
+    exige_sy(u)
     crudo = await archivo.read()
     if len(crudo) > 8 * 1024 * 1024:
         raise HTTPException(413, "El archivo pesa mas de 8 MB")
@@ -239,7 +277,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
     vista = {"filas": len(filas), "equipos": total, "tarimas": len(tarimas), "sueltos": sum(f["cantidad"] for f in ok if not txt(f.get("tarima"))),
              "nuevos": nuevos_n, "actualizados": actualiza_n, "ya_recibidos": omitidos_n,
              "errores": errores[:100], "total_errores": len(errores), "sin_columna": faltan,
-             "muestra": [{k: f.get(k, "") for k in ("id", "tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion")} | {"cantidad": f["cantidad"], "clave": f["claves"][0], "accion": "nuevo" if f["claves"][0] not in existentes else "actualizar" if existentes[f["claves"][0]].estado in ("por_recibir", "faltante") else "ya recibido"} for f in ok[:8]]}
+             "muestra": [{k: f.get(k, "") for k in ("id", "tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion", "origen_tipo", "origen_folio", "unidad")} | {"cantidad": f["cantidad"], "clave": f["claves"][0], "accion": "nuevo" if f["claves"][0] not in existentes else "actualizar" if existentes[f["claves"][0]].estado in ("por_recibir", "faltante") else "ya recibido"} for f in ok[:8]]}
     if not confirmar:
         return {"confirmado": False, **vista}
     if errores:
@@ -260,7 +298,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
                 e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40], id_carga=k,
                                 modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
                                 grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), ubicacion_prevista=txt(f.get("ubicacion"))[:60], estado="por_recibir", entrega=env.entrega,
-                                creado_por=u["email"], creado_en=ahora())
+                                origen_tipo=f["origen_tipo"], origen_folio=f["origen_folio"], unidad_negocio=f["unidad"], creado_por=u["email"], creado_en=ahora())
                 db.add(e); nuevos.append(e)
             elif e.estado in ("por_recibir", "faltante"):
                 pref = folios.get(e.envio_id) or ""
@@ -269,6 +307,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
                 e.modelo, e.descripcion, e.serie = txt(f.get("modelo"))[:80], txt(f.get("descripcion"))[:250], f["serie"][:80]
                 e.referencia, e.grado_servicio, e.obs_servicio = txt(f.get("referencia"))[:80], f["grado"], txt(f.get("observaciones"))
                 e.ubicacion_prevista = txt(f.get("ubicacion"))[:60]
+                e.origen_tipo, e.origen_folio, e.unidad_negocio = f["origen_tipo"], f["origen_folio"], f["unidad"]
                 cambiados.append(e)
             # un equipo ya recibido/ubicado no se toca: lo fisico manda sobre el Excel
     await db.flush()
@@ -289,7 +328,7 @@ def _ser(e, en_envio=None):
             "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
             "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "ubicacion_prevista": txt(e.ubicacion_prevista), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
             "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "creado_en": iso(e.creado_en),
-            "fecha_carga": iso(e.creado_en), "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
+            "fecha_carga": iso(e.creado_en), "origen_tipo": txt(e.origen_tipo), "origen_tipo_txt": ORIGENES.get(txt(e.origen_tipo), ""), "origen_folio": txt(e.origen_folio), "unidad_negocio": txt(e.unidad_negocio), "salida_doc_id": txt(e.salida_doc_id), "salida_tipo": txt(e.salida_tipo), "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
 
 
 async def _folios_envio(db):
@@ -302,7 +341,7 @@ def _hist(db, e, u, accion, detalle=""):
 
 # ───────────────────────── envios ─────────────────────────
 @router.get("/envios")
-async def envios(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def envios(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     por = defaultdict(lambda: defaultdict(int))
     for env_id, est, n in (await db.execute(select(RehabEquipo.envio_id, RehabEquipo.estado, func.count()).group_by(RehabEquipo.envio_id, RehabEquipo.estado))).all():
         por[env_id][est] += n
@@ -317,7 +356,7 @@ async def envios(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)
 
 
 @router.get("/envios/{eid}")
-async def envio(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def envio(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     env = await db.get(RehabEnvio, eid)
     if not env:
         raise HTTPException(404, "Envio no encontrado")
@@ -394,7 +433,7 @@ async def sugerir_ubicacion(db, u, grado, esp=1, maximo=8, quitar=(), completo=F
 
 
 @router.get("/sugerir")
-async def sugerir(grado: str, espacios_necesarios: int = 1, maximo: int = 8, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def sugerir(grado: str, espacios_necesarios: int = 1, maximo: int = 8, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     g = norm_grado(grado)
     if not g:
         raise HTTPException(422, "Grado no valido: usa AA, A, B, C o D")
@@ -402,7 +441,7 @@ async def sugerir(grado: str, espacios_necesarios: int = 1, maximo: int = 8, db:
 
 
 @router.get("/tarima")
-async def tarima(envio_id: int, tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def tarima(envio_id: int, tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Equipos de una tarima (o de un suelto) pendientes de recibir, y la sugerencia para el grado mas bajo que traiga."""
     q = select(RehabEquipo).where(RehabEquipo.envio_id == envio_id)
     q = q.where(RehabEquipo.tarima == tarima) if tarima else q.where(RehabEquipo.id == equipo_id)
@@ -419,9 +458,7 @@ async def tarima(envio_id: int, tarima: str = "", equipo_id: int = 0, db: AsyncS
 
 
 # ───────────────────────── recibir y ubicar ─────────────────────────
-def _revisar_ficha(d, grado):
-    if grado in GRADOS_NOTA and len(txt(d.get("condicion"))) < 3:
-        raise HTTPException(422, f"Grado {grado}: la nota de condicion es obligatoria")
+
 
 
 async def _ubicacion_valida(db, u, escaneada):
@@ -449,9 +486,10 @@ async def _colocar(db, u, equipos, ub, grado_ref, esp, motivo):
 
 
 @router.post("/recibir")
-async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Confirma la llegada de los equipos de una tarima (o sueltos) de un envio, fija su grado final y los ubica.
-    body: {equipos:[{id, llego, grado, condicion}], escaneada, motivo}. Los que no llegaron quedan 'faltante'."""
+    body: {equipos:[{id, llego, grado, condicion?}], escaneada, motivo}. Los que no llegaron quedan 'faltante'. Lo hace el jefe de almacen."""
+    exige_almacen(u)
     items = body.get("equipos") or []
     ids = [int(i.get("id")) for i in items if i.get("id")]
     if not ids:
@@ -468,7 +506,6 @@ async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
             g = norm_grado(i.get("grado"))
             if not g:
                 raise HTTPException(422, f"{e.folio}: indica el grado (AA, A, B, C o D)")
-            _revisar_ficha(i, g)
             llegan.append((e, g, txt(i.get("condicion"))))
         else:
             faltan.append(e)
@@ -477,6 +514,14 @@ async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
     if not llegan:
         await db.commit()
         return {"recibidos": 0, "faltantes": len(faltan)}
+    if EVIDENCIA_OBLIGATORIA:
+        tars = {e.tarima for e, _, _ in llegan if e.tarima}
+        con_foto = {t for (t,) in (await db.execute(select(RehabFoto.tarima).where(RehabFoto.tarima.in_(tars)).distinct())).all()} if tars else set()
+        sueltos = [e for e, _, _ in llegan if not e.tarima]
+        con_foto_eq = {i for (i,) in (await db.execute(select(RehabFoto.equipo_id).where(RehabFoto.equipo_id.in_([e.id for e in sueltos])).distinct())).all()} if sueltos else set()
+        sin = [t.split("/", 1)[-1] for t in sorted(tars - con_foto)] + [e.folio for e in sueltos if e.id not in con_foto_eq]
+        if sin:
+            raise HTTPException(422, "Falta la foto de evidencia de: " + ", ".join(sin) + ". Toma al menos una foto antes de aceptar.")
     prev = {txt(e.ubicacion_prevista) for e, _, _ in llegan if txt(e.ubicacion_prevista)}
     escaneada = body.get("escaneada") or (next(iter(prev)) if len(prev) == 1 else "")
     ub = await _ubicacion_valida(db, u, escaneada)
@@ -496,9 +541,13 @@ async def recibir(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
 
 
 @router.post("/equipos")
-async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Alta directa en almacen (equipo suelto, sin relacion, o sobrante de un envio). body: {bulto, tarima, envio_id?, entrega, escaneada, motivo,
-    equipos:[{modelo, descripcion, serie, referencia, grado, condicion, cantidad}]}"""
+    equipos:[{modelo, descripcion, serie, referencia, grado, condicion, cantidad}], origen_tipo, origen_folio, unidad_negocio}"""
+    exige_almacen(u)
+    og, un, fo = norm_origen(body.get("origen_tipo")), norm_unidad(body.get("unidad_negocio")), txt(body.get("origen_folio"))[:80]
+    if not og or len(fo) < 2 or not un:
+        raise HTTPException(422, "Indica el tipo de movimiento, el folio que lo justifica y la unidad de negocio duena del equipo")
     items = body.get("equipos") or []
     if not items:
         raise HTTPException(422, "Agrega al menos un equipo")
@@ -511,7 +560,6 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
             raise HTTPException(422, "Indica el grado de cada equipo (AA, A, B, C o D)")
         if not (txt(i.get("modelo")) or txt(i.get("descripcion"))):
             raise HTTPException(422, "Cada equipo necesita modelo o descripcion")
-        _revisar_ficha(i, g)
         serie = txt(i.get("serie")).upper()
         if serie and (serie in ya or serie in series):
             raise HTTPException(409, f"La serie {serie} ya esta registrada")
@@ -534,6 +582,7 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
                         modelo=txt(i.get("modelo"))[:80], descripcion=txt(i.get("descripcion"))[:250], serie=serie[:80], referencia=txt(i.get("referencia"))[:80],
                         grado=g, condicion=txt(i.get("condicion")), estado="ubicado", ubicacion=txt(ub.codigo), sugerida=sugerida,
                         motivo=txt(body.get("motivo")) if txt(ub.codigo) != sugerida else "", entrega=txt(body.get("entrega"))[:120],
+                        origen_tipo=og, origen_folio=fo, unidad_negocio=un,
                         recibido_por=u["email"], recibido_en=ahora(), creado_por=u["email"], creado_en=ahora())
         db.add(e); creados.append(e)
     await db.flush()
@@ -547,7 +596,7 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
 
 # ───────────────────────── inventario ─────────────────────────
 @router.get("/equipos")
-async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = "", limite: int = 400, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = "", limite: int = 400, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     stmt = select(RehabEquipo)
     if estado:
         stmt = stmt.where(RehabEquipo.estado == estado)
@@ -572,7 +621,7 @@ async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = 
 
 
 @router.get("/resumen")
-async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido"))).scalars().all()
     bod = {txt(x.codigo): txt(x.bodega) for x in await ubs_visibles(db, u)}
     por_grado, por_bodega = defaultdict(int), defaultdict(int)
@@ -591,7 +640,7 @@ async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user
 
 
 @router.get("/equipos/{eid}/historial")
-async def historial(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def historial(eid: int, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     e = await db.get(RehabEquipo, eid)
     if not e:
         raise HTTPException(404, "Equipo no encontrado")
@@ -608,8 +657,8 @@ async def _eq(db, eid):
 
 
 @router.put("/equipos/{eid}/grado")
-async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    exige_gestor(u)
+async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    exige_almacen(u)
     e = await _eq(db, eid)
     g, motivo = norm_grado(body.get("grado")), txt(body.get("motivo"))
     if not g:
@@ -618,8 +667,6 @@ async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db)
         raise HTTPException(422, "Indica el motivo del cambio de grado")
     if g == e.grado:
         raise HTTPException(409, "Ya tiene ese grado")
-    if g in GRADOS_NOTA and len(txt(body.get("condicion") or e.condicion)) < 3:
-        raise HTTPException(422, f"Grado {g}: la nota de condicion es obligatoria")
     if e.estado == "ubicado":
         otros = (await db.execute(select(RehabEquipo).where(RehabEquipo.ubicacion == e.ubicacion, RehabEquipo.estado == "ubicado", RehabEquipo.id != e.id, RehabEquipo.grado != g))).scalars().all()
         if otros:
@@ -635,8 +682,8 @@ async def cambiar_grado(eid: int, body: dict, db: AsyncSession = Depends(get_db)
 
 
 @router.put("/equipos/{eid}/ubicacion")
-async def reubicar(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    exige_gestor(u)
+async def reubicar(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    exige_almacen(u)
     e = await _eq(db, eid)
     if e.estado != "ubicado":
         raise HTTPException(409, "Solo se reubica un equipo ya ubicado")
@@ -657,31 +704,113 @@ async def reubicar(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: 
     return _ser(e)
 
 
-@router.post("/equipos/{eid}/salida")
-async def salida(eid: int, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    exige_gestor(u)
-    e = await _eq(db, eid)
-    if e.estado == "salido":
-        raise HTTPException(409, "Ya tiene salida")
-    motivo = txt(body.get("motivo"))
+DOC_TIPOS = {"factura": "Factura", "nota_venta": "Nota de venta"}
+_MAGIC = ((b"%PDF", "application/pdf"), (b"\xff\xd8", "image/jpeg"), (b"\x89PNG", "image/png"))
+
+
+def _mime_doc(datos):
+    for m, t in _MAGIC:
+        if datos[:len(m)] == m:
+            return t
+    return "image/webp" if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP" else ""
+
+
+@router.post("/salida")
+async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = Form(...), folio_doc: str = Form(...), archivo: UploadFile = File(...),
+                 db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Da de baja uno o varios equipos con UN documento de respaldo (factura o nota de venta): folio + archivo obligatorios."""
+    exige_almacen(u)
+    try:
+        idl = sorted({int(x) for x in re.split(r"[,\s]+", ids) if x})
+    except ValueError:
+        raise HTTPException(422, "Equipos no validos")
+    if not idl or len(idl) > 200:
+        raise HTTPException(422, "Elige entre 1 y 200 equipos")
+    if tipo_doc not in DOC_TIPOS:
+        raise HTTPException(422, "Indica si el respaldo es factura o nota de venta")
+    folio_doc, motivo = txt(folio_doc), txt(motivo)
+    if len(folio_doc) < 2:
+        raise HTTPException(422, "Captura el folio de la factura o nota de venta")
     if len(motivo) < 3:
         raise HTTPException(422, "Indica el motivo de la salida (venta, regreso a Servicio, baja, traslado)")
-    ant = e.ubicacion
-    e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "salido", motivo[:200], txt(body.get("referencia"))[:80], u["email"], ahora()
-    e.migrado_odoo = bool(body.get("migrado_odoo"))
-    _hist(db, e, u, "SALIDA", f"{motivo}; ref {txt(body.get('referencia')) or '-'}; estaba en {ant or '-'}")
-    await log(db, u["email"], "REHAB_SALIDA", f"{e.folio} {motivo}")
+    datos = await archivo.read()
+    if not datos:
+        raise HTTPException(422, "Adjunta la factura o nota de venta (PDF o foto)")
+    if len(datos) > 10 * 1024 * 1024:
+        raise HTTPException(400, "El archivo pesa mas de 10 MB")
+    mime = _mime_doc(datos)
+    if not mime:
+        raise HTTPException(400, "El respaldo debe ser PDF o imagen (JPG, PNG o WEBP)")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
+    if len(eqs) != len(idl):
+        raise HTTPException(404, "Alguno de los equipos no existe")
+    ya = [e.folio for e in eqs if e.estado == "salido"]
+    if ya:
+        raise HTTPException(409, "Ya tienen salida: " + ", ".join(ya))
+    doc = RehabDocumento(tipo=tipo_doc, folio=folio_doc[:80], nombre=txt(archivo.filename or "documento")[:150], mime=mime, tam=len(datos), subido_por=u["email"], contenido=datos)
+    db.add(doc); await db.flush()
+    for e in eqs:
+        ant = e.ubicacion
+        e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "salido", motivo[:200], folio_doc[:80], u["email"], ahora()
+        e.salida_doc_id, e.salida_tipo = doc.id, tipo_doc
+        _hist(db, e, u, "SALIDA", f"{motivo}; {DOC_TIPOS[tipo_doc]} {folio_doc}; estaba en {ant or '-'}")
+    await log(db, u["email"], "REHAB_SALIDA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; {motivo}")
     await db.commit()
-    return _ser(e)
+    return {"ok": True, "salidas": len(eqs), "documento": doc.id}
+
+
+@router.get("/documentos/{did}")
+async def documento(did: str, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    d = await db.get(RehabDocumento, did)
+    if not d:
+        raise HTTPException(404, "Documento no encontrado")
+    return Response(d.contenido, media_type=d.mime, headers={"Content-Disposition": f'inline; filename="{re.sub(r"[^A-Za-z0-9._-]", "_", d.nombre or "documento")}"', "Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/documentos/{did}/info")
+async def documento_info(did: str, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    d = await db.get(RehabDocumento, did)
+    if not d:
+        raise HTTPException(404, "Documento no encontrado")
+    return {"id": d.id, "tipo": d.tipo, "tipo_txt": DOC_TIPOS.get(d.tipo, ""), "folio": txt(d.folio), "nombre": txt(d.nombre), "mime": d.mime, "tam": d.tam, "subido_por": txt(d.subido_por), "subido_en": iso(d.subido_en)}
+
+
+@router.get("/ubicaciones")
+async def buscar_ubicaciones(q: str = "", grado: str = "", espacios_necesarios: int = 1, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Autocompletar al capturar la ubicacion: coincidencias con lo que se lleva escrito, con su espacio y si es adecuada para el grado."""
+    qn = re.sub(r"[^A-Z0-9]", "", txt(q).upper())
+    if len(qn) < 2:
+        return {"opciones": []}
+    cfg = await cargar_cfg(db)
+    ocup = await ocupadas_por_ubicacion(db, con_rehab=False)
+    reh = await ocupacion_rehab(db)
+    g = norm_grado(grado)
+    zonas = ZONAS_GRADO.get(g) or ()
+    out = []
+    for x in await ubs_visibles(db, u):
+        cod = txt(x.codigo)
+        cn = re.sub(r"[^A-Z0-9]", "", cod.upper())
+        if qn not in cn or not txt(x.bodega) or (txt(x.tipo) and txt(x.tipo) != "rack"):
+            continue
+        o = reh.get(cod, {"esp": 0, "grados": set()})
+        libres = capacidad(x, resolver_nivel(cfg, txt(x.bodega), txt(x.rack), txt(x.nivel))) - ocup.get(cod, 0) - o["esp"]
+        mezcla = bool(g and o["grados"] and g not in o["grados"])
+        zona = txt(x.zona).upper()
+        aviso = "Ocupada" if libres < max(1, espacios_necesarios) else f"Ya tiene grado {', '.join(sorted(o['grados']))}: no se mezclan" if mezcla else (f"Zona {zona or 'sin zona'}, no es la del grado {g}" if g and zonas and zona not in zonas else "")
+        out.append({"codigo": cod, "zona": zona, "libres": max(libres, 0), "ok": libres >= max(1, espacios_necesarios) and not mezcla, "aviso": aviso, "_p": (not cn.startswith(qn), cn)})
+    out.sort(key=lambda o: (not o["ok"], o["_p"]))
+    for o in out:
+        o.pop("_p")
+    return {"opciones": out[:8]}
 
 
 @router.get("/exportar")
-async def exportar(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def exportar(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """CSV de lo que hay en almacen (para cargar a Odoo cuando se den de alta)."""
     from routers.inventario import archivo_csv
-    filas = [["folio", "modelo", "descripcion", "serie", "grado", "estado", "ubicacion", "tarima", "referencia_servicio", "recibido_en", "condicion"]]
+    filas = [["folio", "modelo", "descripcion", "serie", "grado", "estado", "ubicacion", "tarima", "referencia_servicio", "recibido_en", "condicion", "tipo_movimiento", "folio_movimiento", "unidad_negocio"]]
     for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido").order_by(RehabEquipo.id))).scalars():
-        filas.append([e.folio, e.modelo, e.descripcion, e.serie, e.grado, e.estado, e.ubicacion, e.tarima_nombre, e.referencia, iso(e.recibido_en), txt(e.condicion).replace("\n", " ")])
+        filas.append([e.folio, e.modelo, e.descripcion, e.serie, e.grado, e.estado, e.ubicacion, e.tarima_nombre, e.referencia, iso(e.recibido_en), txt(e.condicion).replace("\n", " "), ORIGENES.get(txt(e.origen_tipo), ""), txt(e.origen_folio), txt(e.unidad_negocio)])
     return archivo_csv("equipos_rehabilitados.csv", filas)
 
 
@@ -724,16 +853,16 @@ async def _lista_precios(db, estado="ubicado", grado=""):
 
 
 @router.get("/lista-precios")
-async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Codigo, descripcion (Odoo), cantidad y clasificacion de lo cargado, con el precio de venta capturado."""
     filas, odoo_ok = await _lista_precios(db, estado, grado)
     return {"filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio"] is None)}
 
 
 @router.put("/precios")
-async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """body: {items:[{codigo, clasificacion, precio}]}. precio vacio = quitar el precio."""
-    exige_gestor(u)
+    exige_comercial(u)
     n = 0
     for i in body.get("items") or []:
         m, g = txt(i.get("codigo"))[:80], norm_grado(i.get("clasificacion"))
@@ -759,7 +888,7 @@ async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dic
 
 
 @router.get("/lista-precios/exportar")
-async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Excel: Codigo, Descripcion, Cantidad, Clasificacion, Precio de venta (en amarillo; Comercial lo llena y se puede volver a cargar)."""
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -786,9 +915,9 @@ async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: A
 
 
 @router.post("/precios/importar")
-async def precios_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def precios_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Carga los precios que Comercial lleno en el Excel exportado (columnas Codigo, Clasificacion, Precio de venta)."""
-    exige_gestor(u)
+    exige_comercial(u)
     from openpyxl import load_workbook
     try:
         ws = load_workbook(io.BytesIO(await archivo.read()), data_only=True, read_only=True).worksheets[0]
@@ -822,7 +951,7 @@ def _fotos_de(stmt, tarima, equipo_id):
 
 
 @router.get("/fotos")
-async def fotos_lista(tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def fotos_lista(tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     if not tarima and not equipo_id:
         raise HTTPException(422, "Indica la tarima o el equipo")
     q = _fotos_de(select(RehabFoto.id, RehabFoto.nota, RehabFoto.subido_por, RehabFoto.subido_en), tarima, equipo_id).order_by(RehabFoto.subido_en)
@@ -831,7 +960,8 @@ async def fotos_lista(tarima: str = "", equipo_id: int = 0, db: AsyncSession = D
 
 @router.post("/fotos")
 async def fotos_subir(archivo: UploadFile = File(...), tarima: str = Form(""), equipo_id: int = Form(0), nota: str = Form(""),
-                      db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+                      db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    exige_almacen(u)
     tarima = txt(tarima)
     if not tarima and not equipo_id:
         raise HTTPException(422, "Indica la tarima o el equipo")
@@ -856,7 +986,7 @@ async def fotos_subir(archivo: UploadFile = File(...), tarima: str = Form(""), e
 
 
 @router.get("/fotos/{fid}")
-async def fotos_ver(fid: str, mini: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def fotos_ver(fid: str, mini: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     f = await db.get(RehabFoto, fid)
     if not f:
         raise HTTPException(404, "Foto no encontrada")
@@ -864,8 +994,8 @@ async def fotos_ver(fid: str, mini: bool = False, db: AsyncSession = Depends(get
 
 
 @router.delete("/fotos/{fid}")
-async def fotos_borrar(fid: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    exige_gestor(u)
+async def fotos_borrar(fid: str, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    exige_almacen(u)
     f = await db.get(RehabFoto, fid)
     if not f:
         raise HTTPException(404, "Foto no encontrada")
