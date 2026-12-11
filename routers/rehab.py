@@ -45,20 +45,20 @@ def _libre(e):
 MAX_FILAS = 3000
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
-COLUMNAS = [
-    ("id", "ID", ("id", "id equipo", "id unico", "id de carga", "id carga", "clave unica", "id relacion")),
+COLUMNAS = [        # lo que lleva la plantilla; Servicio solo llena esto
     ("tarima", "Tarima", ("tarima", "pallet", "tarima no", "no tarima", "folio tarima", "numero de tarima", "bulto")),
     ("modelo", "Modelo", ("modelo", "sku", "codigo", "clave", "articulo", "producto", "item")),
     ("descripcion", "Descripcion", ("descripcion", "nombre", "equipo", "detalle")),
-    ("serie", "Serie", ("serie", "no serie", "no de serie", "n de serie", "num de serie", "numero de serie", "numero serie", "n s", "ns", "num serie", "serial", "serie equipo")),
-    ("referencia", "Referencia de servicio", ("referencia de servicio", "referencia", "orden de servicio", "folio de servicio", "folio servicio", "orden", "os", "folio")),
-    ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
-    ("ubicacion", "Ubicacion", ("ubicacion", "ubicacion prevista", "ubicacion destino", "ubic", "rack", "lugar", "ubicacion de acomodo", "codigo de ubicacion")),
-    ("origen_tipo", "Tipo de movimiento", ("tipo de movimiento", "tipo movimiento", "movimiento", "tipo de origen", "origen", "motivo de ingreso")),
-    ("origen_folio", "Folio del movimiento", ("folio del movimiento", "folio movimiento", "folio de origen", "folio origen", "documento de origen", "folio justificante", "folio soporte")),
-    ("unidad", "Unidad de negocio", ("unidad de negocio", "unidad", "empresa", "duenio", "dueno", "propietario", "razon social")),
-    ("observaciones", "Observaciones", ("observaciones", "observacion", "comentarios", "notas", "nota")),
     ("cantidad", "Cantidad", ("cantidad", "cant", "piezas", "pzas", "qty")),
+    ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
+    ("origen_tipo", "Tipo de movimiento", ("tipo de movimiento", "tipo movimiento", "movimiento", "tipo de origen", "origen", "motivo de ingreso")),
+    ("origen_folio", "Folio de referencia", ("folio de referencia", "folio referencia", "referencia", "folio del movimiento", "folio movimiento", "folio de origen", "folio origen", "documento de origen", "referencia de servicio", "orden de servicio", "folio de servicio", "folio servicio", "folio justificante", "folio soporte", "folio", "orden", "os")),
+    ("unidad", "Unidad de negocio", ("unidad de negocio", "unidad", "empresa", "duenio", "dueno", "propietario", "razon social")),
+]
+# se aceptan si el archivo los trae, pero no van en la plantilla: el ID lo genera la plataforma, el almacen asigna la ubicacion y captura observaciones
+EXTRAS = [
+    ("id", "ID", ("id", "id equipo", "id unico", "id de carga", "id carga", "clave unica", "id relacion")),
+    ("serie", "Serie", ("serie", "no serie", "no de serie", "n de serie", "num de serie", "numero de serie", "numero serie", "n s", "ns", "num serie", "serial", "serie equipo")),
 ]
 
 
@@ -68,7 +68,7 @@ def _h(v):
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 
-_ALIAS = {_h(a): k for k, _, al in COLUMNAS for a in al}
+_ALIAS = {_h(a): k for k, _, al in COLUMNAS + EXTRAS for a in al}
 
 
 def _filas_archivo(nombre, crudo):
@@ -96,7 +96,7 @@ def _filas_archivo(nombre, crudo):
         if len(hits) >= 2 and ("modelo" in hits or "descripcion" in hits or "serie" in hits):
             pos = i; break
     if pos is None:
-        raise HTTPException(422, "No encontre los encabezados. Usa la plantilla: Tarima, Modelo, Descripcion, Serie, Referencia de servicio, Grado propuesto, Ubicacion, Observaciones, Cantidad")
+        raise HTTPException(422, "No encontre los encabezados. Usa la plantilla: " + ", ".join(c[1] for c in COLUMNAS))
     cols = {}
     for j, c in enumerate(matriz[pos]):
         k = _ALIAS.get(_h(c))
@@ -108,7 +108,7 @@ def _filas_archivo(nombre, crudo):
         if any(d.values()):
             d["_fila"] = i
             filas.append(d)
-    return filas, [c for c in ("modelo", "serie", "grado", "tarima") if c not in cols]
+    return filas, [nombre for k, nombre, _ in COLUMNAS if k in ("origen_tipo", "origen_folio", "unidad") and k not in cols]
 
 
 # ───────────────────────── plantilla ─────────────────────────
@@ -116,27 +116,33 @@ def _filas_archivo(nombre, crudo):
 async def plantilla(u: dict = Depends(reh_user)):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.worksheet.datavalidation import DataValidation
     wb = Workbook()
     ws = wb.active
     ws.title = "Relacion"
     ws.append([c[1] for c in COLUMNAS])
-    for c in ws[1]:
-        c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F4E79"); c.alignment = Alignment(horizontal="center")
-    for col, w in zip("ABCDEFGHIJKLM", (14, 12, 18, 38, 22, 24, 16, 22, 40, 10, 22, 22, 24)):
+    oblig = {"modelo", "origen_tipo", "origen_folio", "unidad"}
+    for c, (k, _, _) in zip(ws[1], COLUMNAS):
+        c.font = Font(bold=True, color="FFFFFF"); c.alignment = Alignment(horizontal="center", wrap_text=True)
+        c.fill = PatternFill("solid", fgColor="9C2B2B" if k in oblig else "1F4E79")      # rojo = obligatoria
+    for col, w in zip("ABCDEFGH", (12, 20, 42, 10, 16, 22, 24, 26)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
+    pos = {k: chr(65 + i) for i, (k, _, _) in enumerate(COLUMNAS)}
+    for k, lista in (("origen_tipo", list(ORIGENES.values())), ("unidad", list(UNIDADES)), ("grado", list(GRADOS))):
+        dv = DataValidation(type="list", formula1='"' + ",".join(lista) + '"', allow_blank=True, showErrorMessage=True, errorTitle="Valor no valido", error="Elige una opcion de la lista")
+        ws.add_data_validation(dv); dv.add(f"{pos[k]}2:{pos[k]}{MAX_FILAS + 1}")
     ins = wb.create_sheet("Instrucciones")
     for fila in [
         ["Relacion de equipos rehabilitados - como llenarla"], [""],
-        ["Una fila por equipo. Los equipos que vienen en la misma tarima llevan el mismo valor en Tarima (T1, T2...). Si viene suelto, deja Tarima vacia."],
-        ["Modelo o Descripcion: al menos uno. Serie: recomendada; no se repite en toda la plataforma."],
-        ["Grado propuesto: AA, A, B, C o D (opcional). El almacen confirma el grado final al recibir."],
-        ["Ubicacion: codigo de la ubicacion donde se va a acomodar (opcional). Debe existir en el plano; al recibir la tarima ya aparece capturada y solo se confirma. Los equipos de una misma tarima llevan la misma ubicacion."],
-        ["ID (opcional pero recomendado): un codigo unico por equipo (ej. ECOR-0001). Si vuelves a cargar el archivo, los equipos con el mismo ID se ACTUALIZAN en lugar de duplicarse; solo los que aun estan por recibir. Sin ID se usa la serie; sin serie, se identifica por tarima + modelo + descripcion + referencia."],
-        ["Tipo de movimiento (OBLIGATORIO): por que existe este equipo en almacen. Valores: " + ", ".join(ORIGENES.values()) + "."],
-        ["Folio del movimiento (OBLIGATORIO): folio del documento que justifica el ingreso (folio de devolucion, orden de servicio, orden de rehabilitacion, traspaso...). Es el respaldo si hay una auditoria."],
-        ["Unidad de negocio (OBLIGATORIO): duena del producto. Valores: " + ", ".join(UNIDADES) + "."],
-        ["Cantidad: solo para equipos sin serie (se crean N equipos iguales). Vacia = 1."],
+        ["Una fila por modelo. Si hay varias piezas iguales, pon la cantidad (vacia = 1). Los equipos de una misma tarima llevan el mismo valor en Tarima (T1, T2...); si vienen sueltos, deja Tarima vacia."],
+        ["Columnas en ROJO = obligatorias: Modelo, Tipo de movimiento, Folio de referencia y Unidad de negocio. Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
+        ["Tipo de movimiento: por que existe este equipo en almacen. Elige de la lista: " + ", ".join(ORIGENES.values()) + "."],
+        ["Folio de referencia: el folio del documento que justifica el ingreso (devolucion, orden de servicio, traspaso...). Si el movimiento tiene folio de sistema y orden de servicio, captura el que corresponda; es el respaldo ante una auditoria."],
+        ["Unidad de negocio: duena del producto. Elige de la lista: " + ", ".join(UNIDADES) + "."],
+        ["NO se captura: serie, ID, ubicacion ni observaciones. La plataforma genera el ID de cada equipo al cargar; el almacen asigna la ubicacion y anota observaciones al recibir."],
+        ["Si vuelves a cargar el mismo archivo, los equipos que aun no se reciben se ACTUALIZAN en lugar de duplicarse; los ya recibidos no se tocan."],
+        [""], ["Ejemplo: Tarima T1 | MOD-123 | Aspersora 20L | 4 | A | Devolucion | DEV-0456 | ECOR"],
         [""], ["Grados"],
     ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
         ins.append(fila)
@@ -144,7 +150,9 @@ async def plantilla(u: dict = Depends(reh_user)):
     for c in ins["A"]:
         if c.value == "Grados":
             c.font = Font(bold=True)
-    ins.column_dimensions["A"].width = 100
+    ins.column_dimensions["A"].width = 110
+    for r in ins.iter_rows():
+        r[0].alignment = Alignment(wrap_text=True, vertical="top")
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": 'attachment; filename="plantilla_equipos_rehabilitados.xlsx"'})
@@ -170,13 +178,13 @@ async def _existentes(db):
 
 def _clave_auto(f, n):
     import hashlib
-    base = "|".join(_h(f.get(k)) for k in ("tarima", "modelo", "descripcion", "referencia")) + f"|{n}"
+    base = "|".join(_h(f.get(k)) for k in ("tarima", "modelo", "descripcion", "origen_folio")) + f"|{n}"
     return "A:" + hashlib.sha1(base.encode()).hexdigest()[:12]
 
 
 def _validar(filas, ya):
     """ya = {serie: clave del equipo que la tiene}. Cada fila se expande en unidades con su clave de carga:
-    ID explicito > serie > automatica (tarima+modelo+descripcion+referencia+n). Misma clave que un equipo existente = actualizar."""
+    ID explicito > serie > automatica (tarima+modelo+descripcion+folio+n). Misma clave que un equipo existente = actualizar."""
     ok, errores, vistas, claves, ocurr = [], [], set(), set(), {}
     for f in filas:
         n = f["_fila"]
@@ -188,8 +196,8 @@ def _validar(filas, ya):
                 errores.append({"fila": n, "motivo": f"Cantidad no valida: {f['cantidad']}"}); continue
             if cant < 1 or cant > 500:
                 errores.append({"fila": n, "motivo": "Cantidad fuera de rango (1 a 500)"}); continue
-        if not (txt(f.get("modelo")) or txt(f.get("descripcion"))):
-            errores.append({"fila": n, "motivo": "Falta el modelo o la descripcion"}); continue
+        if not txt(f.get("modelo")):
+            errores.append({"fila": n, "motivo": "Falta el modelo (codigo del producto)"}); continue
         g = txt(f.get("grado"))
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
@@ -215,7 +223,7 @@ def _validar(filas, ya):
             elif serie:
                 k = _clave_serie(serie)
             else:
-                base = (_h(f.get("tarima")), _h(f.get("modelo")), _h(f.get("descripcion")), _h(f.get("referencia")))
+                base = (_h(f.get("tarima")), _h(f.get("modelo")), _h(f.get("descripcion")), _h(f.get("origen_folio")))
                 ocurr[base] = ocurr.get(base, 0) + 1
                 k = _clave_auto(f, ocurr[base])
             if k in claves:
@@ -267,6 +275,8 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
     if len(crudo) > 8 * 1024 * 1024:
         raise HTTPException(413, "El archivo pesa mas de 8 MB")
     filas, faltan = _filas_archivo(archivo.filename, crudo)
+    if faltan:
+        raise HTTPException(422, "Al archivo le faltan columnas obligatorias: " + ", ".join(faltan) + ". Descarga la plantilla actualizada.")
     if not filas:
         raise HTTPException(422, "El archivo no trae equipos")
     if len(filas) > MAX_FILAS:
@@ -283,7 +293,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
     vista = {"filas": len(filas), "equipos": total, "tarimas": len(tarimas), "sueltos": sum(f["cantidad"] for f in ok if not txt(f.get("tarima"))),
              "nuevos": nuevos_n, "actualizados": actualiza_n, "ya_recibidos": omitidos_n,
              "errores": errores[:100], "total_errores": len(errores), "sin_columna": faltan,
-             "muestra": [{k: f.get(k, "") for k in ("id", "tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion", "origen_tipo", "origen_folio", "unidad")} | {"cantidad": f["cantidad"], "clave": f["claves"][0], "accion": "nuevo" if f["claves"][0] not in existentes else "actualizar" if existentes[f["claves"][0]].estado in ("por_recibir", "faltante") else "ya recibido"} for f in ok[:8]]}
+             "muestra": [{k: f.get(k, "") for k in ("tarima", "modelo", "descripcion", "grado", "origen_tipo", "origen_folio", "unidad")} | {"cantidad": f["cantidad"], "clave": f["claves"][0], "accion": "nuevo" if f["claves"][0] not in existentes else "actualizar" if existentes[f["claves"][0]].estado in ("por_recibir", "faltante") else "ya recibido"} for f in ok[:8]]}
     if not confirmar:
         return {"confirmado": False, **vista}
     if errores:
@@ -302,7 +312,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
             e = existentes.get(k)
             if e is None:
                 e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40], id_carga=k,
-                                modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
+                                modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("origen_folio"))[:80],
                                 grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), ubicacion_prevista=txt(f.get("ubicacion"))[:60], estado="por_recibir", entrega=env.entrega,
                                 origen_tipo=f["origen_tipo"], origen_folio=f["origen_folio"], unidad_negocio=f["unidad"], creado_por=u["email"], creado_en=ahora())
                 db.add(e); nuevos.append(e)
@@ -311,7 +321,7 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
                 e.id_carga = k
                 e.bulto, e.tarima, e.tarima_nombre = ("tarima" if tar else "suelto"), (f"{pref}/{tar}" if tar else ""), tar[:40]
                 e.modelo, e.descripcion, e.serie = txt(f.get("modelo"))[:80], txt(f.get("descripcion"))[:250], f["serie"][:80]
-                e.referencia, e.grado_servicio, e.obs_servicio = txt(f.get("referencia"))[:80], f["grado"], txt(f.get("observaciones"))
+                e.referencia, e.grado_servicio, e.obs_servicio = txt(f.get("origen_folio"))[:80], f["grado"], txt(f.get("observaciones"))
                 e.ubicacion_prevista = txt(f.get("ubicacion"))[:60]
                 e.origen_tipo, e.origen_folio, e.unidad_negocio = f["origen_tipo"], f["origen_folio"], f["unidad"]
                 cambiados.append(e)

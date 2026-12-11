@@ -122,14 +122,20 @@ async def main(etq):
             wb = Workbook(); ws = wb.active
             for x in rows: ws.append(x)
             b = io.BytesIO(); wb.save(b); return b.getvalue()
-        H = ["Tarima", "Modelo", "Descripcion", "Serie", "Referencia de servicio", "Grado propuesto", "Ubicacion", "Observaciones", "Cantidad", "Tipo de movimiento", "Folio del movimiento", "Unidad de negocio"]
-        MOV = ["Devolucion", "DEV-001", "ECOR"]
-        rows = [H, ["T1", "M1", "d", "S1", "R", "A", cods[3], "", ""] + MOV, ["T1", "M2", "d", "S2", "R", "A", cods[3], "", ""] + MOV, ["", "M3", "d", "S3", "R", "B", "", "", ""] + MOV]
+        H = ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Tipo de movimiento", "Folio de referencia", "Unidad de negocio"]
+        fila = lambda tar, mod, desc, cant, g, tipo="Devolucion", folio="DEV-001", un="ECOR": [tar, mod, desc, cant, g, tipo, folio, un]
+        rows = [H, fila("T1", "M1", "d", 1, "A"), fila("T1", "M2", "d", 1, "A"), fila("", "M3", "d", 1, "B")]
+        r = await c.get("/api/rehab/plantilla"); assert r.status_code == 200
+        from openpyxl import load_workbook as _lw
+        _ws = _lw(io.BytesIO(r.content))["Relacion"]
+        assert [x.value for x in _ws[1]] == ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Tipo de movimiento", "Folio de referencia", "Unidad de negocio"], [x.value for x in _ws[1]]
+        ACTOR["rol"] = "sy"
+        r = await call("POST", "/api/rehab/envios/importar", "archivo sin columnas obligatorias", files={"archivo": ("r.xlsx", xl([["Tarima", "Modelo", "Descripcion"], ["T1", "M1", "d"]]))}); assert r.status_code == 422 and "faltan columnas" in r.text.lower(), r.text
         ACTOR["rol"] = "almacen"
         r = await call("POST", "/api/rehab/envios/importar?confirmar=true", "almacen no puede importar", files={"archivo": ("r.xlsx", xl(rows))}); assert r.status_code == 403
         ACTOR["rol"] = "sy"
-        malas = [H, ["T1", "M1", "d", "S1", "R", "A", "", "", "", "", "", ""], ["T1", "M2", "d", "S2", "R", "A", "", "", "", "Compra", "X", "Marte"]]
-        r = await call("POST", "/api/rehab/envios/importar", "importar sin origen", files={"archivo": ("r.xlsx", xl(malas))}); assert r.json()["total_errores"] == 2, r.json()
+        malas = [H, fila("T1", "M1", "d", 1, "A", "", "", ""), fila("T1", "M2", "d", 1, "A", "Compra", "X", "Marte"), fila("T1", "", "d", 1, "A")]
+        r = await call("POST", "/api/rehab/envios/importar", "importar sin origen", files={"archivo": ("r.xlsx", xl(malas))}); assert r.json()["total_errores"] == 3, r.json()
         ACTOR["rol"] = "admin"
         ACTOR["rol"] = "sy"
         r = ok(await call("POST", "/api/rehab/envios/importar?confirmar=true", "rehab importar", files={"archivo": ("r.xlsx", xl(rows))}), "rehab importar"); eid = r.json()["id"]
@@ -143,7 +149,7 @@ async def main(etq):
         r = await call("POST", "/api/rehab/recibir", "recibir sin foto", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "motivo": "x"}); assert r.status_code == 422 and "foto" in r.text, r.text
         ok(await call("POST", "/api/rehab/fotos", "evidencia tarima", data={"tarima": tk}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "evidencia")
         ok(await call("POST", "/api/rehab/fotos", "evidencia suelto", data={"equipo_id": str(sueltos[0]["id"])}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "evidencia suelto")
-        ok(await call("POST", "/api/rehab/recibir", "rehab recibir tarima (ubicacion de la relacion)", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "motivo": "Indicacion del jefe de almacen"}), "rehab recibir")
+        ok(await call("POST", "/api/rehab/recibir", "rehab recibir tarima (ubicacion de la relacion)", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "escaneada": cods[3], "motivo": "Indicacion del jefe de almacen"}), "rehab recibir")
         sueltos = [e for e in eqs if not e["tarima"]]
         s2 = (await c.get("/api/rehab/sugerir?grado=B")).json()["opciones"][0]["codigo"]
         ok(await call("POST", "/api/rehab/recibir", "rehab recibir suelto", json={"equipos": [{"id": sueltos[0]["id"], "llego": True, "grado": "B"}], "escaneada": s2}), "rehab recibir suelto")
@@ -206,17 +212,17 @@ async def main(etq):
             r = await call("POST", "/api/rehab/envios/importar?confirmar=true", label, files={"archivo": ("r.xlsx", xl(rows))})
             ok(r, label); return r.json()
         j = await imp(rows, "reimportar el mismo archivo ya recibido"); assert (j["nuevos"], j["actualizados"], j["ya_recibidos"]) == (0, 0, 3), j
-        sin_serie = [H, ["T9", "M9", "Sin serie", "", "R9", "B", "", "", "2"] + MOV, ["", "M8", "Otro sin serie", "", "R8", "A", "", "", ""] + MOV]
+        sin_serie = [H, fila("T9", "M9", "Sin serie", 2, "B"), fila("", "M8", "Otro sin serie", "", "A")]
         j = await imp(sin_serie, "carga sin serie ni ID"); assert (j["nuevos"], j["actualizados"]) == (3, 0), j
-        sin_serie[1][1] = "M9X"; sin_serie[1][1] = "M9"; sin_serie[1][5] = "A"
+        sin_serie[1][4] = "A"
         j = await imp(sin_serie, "recarga sin serie ni ID"); assert (j["nuevos"], j["actualizados"]) == (0, 3), j
-        con_id = [["ID"] + H, ["ECOR-1", "T7", "M7", "d1", "", "R", "A", "", "", ""] + MOV, ["ECOR-2", "", "M7", "d2", "", "R", "B", "", "", ""] + MOV]
+        con_id = [["ID"] + H, ["ECOR-1"] + fila("T7", "M7", "d1", "", "A"), ["ECOR-2"] + fila("", "M7", "d2", "", "B")]
         j = await imp(con_id, "carga con ID"); assert (j["nuevos"], j["actualizados"]) == (2, 0), j
-        con_id[1][3] = "descripcion corregida"; con_id[1][6] = "C"; con_id.append(["ECOR-3", "", "M6", "d3", "", "R", "AA", "", "", ""] + MOV)
+        con_id[1][3] = "descripcion corregida"; con_id[1][5] = "C"; con_id.append(["ECOR-3"] + fila("", "M6", "d3", "", "AA"))
         j = await imp(con_id, "recarga con ID (1 nueva, 2 se actualizan)"); assert (j["nuevos"], j["actualizados"]) == (1, 2), j
         eq7 = [e for e in (await c.get("/api/rehab/equipos?estado=por_recibir&q=M7")).json()["equipos"]]
         assert len(eq7) == 2 and {e["descripcion"] for e in eq7} == {"descripcion corregida", "d2"} and {e["id_carga"] for e in eq7} == {"ECOR-1", "ECOR-2"}, eq7
-        con_id.append(["ECOR-3", "", "M6", "d3", "", "R", "AA", "", "", ""] + MOV)
+        con_id.append(["ECOR-3"] + fila("", "M6", "d3", "", "AA"))
         r = await call("POST", "/api/rehab/envios/importar?confirmar=true", "ID repetido en el archivo", files={"archivo": ("r.xlsx", xl(con_id))}); assert r.status_code == 422
         j = (await c.post("/api/rehab/envios/importar", files={"archivo": ("r.xlsx", xl(con_id[:3]))})).json(); assert j["confirmado"] is False and j["muestra"][0]["accion"] == "actualizar", j
         assert (await c.get("/api/rehab/lista-precios")).status_code == 200
