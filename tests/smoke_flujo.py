@@ -161,6 +161,25 @@ async def main(etq):
         ok(await call("DELETE", f"/api/rehab/fotos/{fid}", "borrar foto"), "borrar foto")
         await call("GET", "/api/rehab/equipos", label="GET rehab equipos despues"); await call("GET", "/api/rehab/resumen", label="GET rehab resumen despues")
         await call("GET", "/api/acomodo/sugerir?sku=EQ1&piezas=10&capas=1", label="GET sugerir con rehabilitados"); await call("GET", "/api/recepcion/tablero", label="GET tablero con rehabilitados")
+        # ----- reimportar: el ID evita duplicados
+        async def imp(rows, label):
+            r = await call("POST", "/api/rehab/envios/importar?confirmar=true", label, files={"archivo": ("r.xlsx", xl(rows))})
+            ok(r, label); return r.json()
+        j = await imp(rows, "reimportar el mismo archivo ya recibido"); assert (j["nuevos"], j["actualizados"], j["ya_recibidos"]) == (0, 0, 3), j
+        sin_serie = [H, ["T9", "M9", "Sin serie", "", "R9", "B", "", "", "2"], ["", "M8", "Otro sin serie", "", "R8", "A", "", "", ""]]
+        j = await imp(sin_serie, "carga sin serie ni ID"); assert (j["nuevos"], j["actualizados"]) == (3, 0), j
+        sin_serie[1][1] = "M9X"; sin_serie[1][1] = "M9"; sin_serie[1][5] = "A"
+        j = await imp(sin_serie, "recarga sin serie ni ID"); assert (j["nuevos"], j["actualizados"]) == (0, 3), j
+        con_id = [["ID"] + H, ["ECOR-1", "T7", "M7", "d1", "", "R", "A", "", "", ""], ["ECOR-2", "", "M7", "d2", "", "R", "B", "", "", ""]]
+        j = await imp(con_id, "carga con ID"); assert (j["nuevos"], j["actualizados"]) == (2, 0), j
+        con_id[1][3] = "descripcion corregida"; con_id[1][6] = "C"; con_id.append(["ECOR-3", "", "M6", "d3", "", "R", "AA", "", "", ""])
+        j = await imp(con_id, "recarga con ID (1 nueva, 2 se actualizan)"); assert (j["nuevos"], j["actualizados"]) == (1, 2), j
+        eq7 = [e for e in (await c.get("/api/rehab/equipos?estado=por_recibir&q=M7")).json()["equipos"]]
+        assert len(eq7) == 2 and {e["descripcion"] for e in eq7} == {"descripcion corregida", "d2"} and {e["id_carga"] for e in eq7} == {"ECOR-1", "ECOR-2"}, eq7
+        con_id.append(["ECOR-3", "", "M6", "d3", "", "R", "AA", "", "", ""])
+        r = await call("POST", "/api/rehab/envios/importar?confirmar=true", "ID repetido en el archivo", files={"archivo": ("r.xlsx", xl(con_id))}); assert r.status_code == 422
+        j = (await c.post("/api/rehab/envios/importar", files={"archivo": ("r.xlsx", xl(con_id[:3]))})).json(); assert j["confirmado"] is False and j["muestra"][0]["accion"] == "actualizar", j
+        assert (await c.get("/api/rehab/lista-precios")).status_code == 200
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     print(f"{len(SNAP)} llamadas, {len(FALLAS)} fallas, {sum(CONSULTAS.values())} consultas SQL en total")

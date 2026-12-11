@@ -796,6 +796,7 @@ class RehabEquipo(Base):
     estado         = Column(String(12), default="por_recibir", index=True)
     ubicacion      = Column(String(60), index=True)
     sugerida       = Column(String(60))
+    id_carga       = Column(String(90), index=True)                # ID unico de carga: reimportar el mismo ID actualiza en vez de duplicar
     ubicacion_prevista = Column(String(60))                        # ubicacion que trae la relacion de Servicio/almacen (precarga); se confirma al recibir
     motivo         = Column(String(200))                           # si la ubicacion no es la sugerida
     entrega        = Column(String(120))

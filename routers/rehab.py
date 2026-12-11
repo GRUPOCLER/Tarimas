@@ -19,6 +19,7 @@ MAX_FILAS = 3000
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
 COLUMNAS = [
+    ("id", "ID", ("id", "id equipo", "id unico", "id de carga", "id carga", "clave unica", "id relacion")),
     ("tarima", "Tarima", ("tarima", "pallet", "tarima no", "no tarima", "folio tarima", "numero de tarima", "bulto")),
     ("modelo", "Modelo", ("modelo", "sku", "codigo", "clave", "articulo", "producto", "item")),
     ("descripcion", "Descripcion", ("descripcion", "nombre", "equipo", "detalle")),
@@ -91,7 +92,7 @@ async def plantilla(u: dict = Depends(inv_user)):
     ws.append([c[1] for c in COLUMNAS])
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F4E79"); c.alignment = Alignment(horizontal="center")
-    for col, w in zip("ABCDEFGHI", (12, 18, 38, 22, 24, 16, 22, 40, 10)):
+    for col, w in zip("ABCDEFGHIJ", (14, 12, 18, 38, 22, 24, 16, 22, 40, 10)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
     ins = wb.create_sheet("Instrucciones")
@@ -101,23 +102,45 @@ async def plantilla(u: dict = Depends(inv_user)):
         ["Modelo o Descripcion: al menos uno. Serie: recomendada; no se repite en toda la plataforma."],
         ["Grado propuesto: AA, A, B, C o D (opcional). El almacen confirma el grado final al recibir."],
         ["Ubicacion: codigo de la ubicacion donde se va a acomodar (opcional). Debe existir en el plano; al recibir la tarima ya aparece capturada y solo se confirma. Los equipos de una misma tarima llevan la misma ubicacion."],
+        ["ID (opcional pero recomendado): un codigo unico por equipo (ej. ECOR-0001). Si vuelves a cargar el archivo, los equipos con el mismo ID se ACTUALIZAN en lugar de duplicarse; solo los que aun estan por recibir. Sin ID se usa la serie; sin serie, se identifica por tarima + modelo + descripcion + referencia."],
         ["Cantidad: solo para equipos sin serie (se crean N equipos iguales). Vacia = 1."],
         [""], ["Grados"],
     ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
         ins.append(fila)
-    ins["A1"].font = Font(bold=True, size=13); ins["A8"].font = Font(bold=True); ins.column_dimensions["A"].width = 100
+    ins["A1"].font = Font(bold=True, size=13); ins["A10"].font = Font(bold=True); ins.column_dimensions["A"].width = 100
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": 'attachment; filename="plantilla_equipos_rehabilitados.xlsx"'})
 
 
 # ───────────────────────── importar relacion ─────────────────────────
-async def _series_existentes(db):
-    return {txt(s).upper() for (s,) in (await db.execute(select(RehabEquipo.serie).where(RehabEquipo.serie != "", RehabEquipo.estado != "salido"))).all() if txt(s)}
+def _clave_serie(serie):
+    return "S:" + serie
+
+
+async def _existentes(db):
+    """Equipos vigentes (no salidos) por clave de carga y las series ocupadas: ({clave: equipo}, {serie: clave})."""
+    por_clave, series = {}, {}
+    for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido"))).scalars():
+        serie = txt(e.serie).upper()
+        clave = txt(e.id_carga) or (_clave_serie(serie) if serie else "")
+        if clave:
+            por_clave[clave] = e
+        if serie:
+            series[serie] = clave
+    return por_clave, series
+
+
+def _clave_auto(f, n):
+    import hashlib
+    base = "|".join(_h(f.get(k)) for k in ("tarima", "modelo", "descripcion", "referencia")) + f"|{n}"
+    return "A:" + hashlib.sha1(base.encode()).hexdigest()[:12]
 
 
 def _validar(filas, ya):
-    ok, errores, vistas = [], [], set()
+    """ya = {serie: clave del equipo que la tiene}. Cada fila se expande en unidades con su clave de carga:
+    ID explicito > serie > automatica (tarima+modelo+descripcion+referencia+n). Misma clave que un equipo existente = actualizar."""
+    ok, errores, vistas, claves, ocurr = [], [], set(), set(), {}
     for f in filas:
         n = f["_fila"]
         cant = 1
@@ -134,15 +157,35 @@ def _validar(filas, ya):
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
         serie = txt(f.get("serie")).upper()
+        idc = re.sub(r"\s+", "", txt(f.get("id")).upper())[:80]
+        if serie and cant > 1:
+            errores.append({"fila": n, "motivo": "Un equipo con serie no puede llevar cantidad mayor a 1"}); continue
         if serie:
-            if cant > 1:
-                errores.append({"fila": n, "motivo": "Un equipo con serie no puede llevar cantidad mayor a 1"}); continue
             if serie in vistas:
                 errores.append({"fila": n, "motivo": f"Serie repetida en el archivo: {serie}"}); continue
-            if serie in ya:
-                errores.append({"fila": n, "motivo": f"La serie {serie} ya esta registrada"}); continue
             vistas.add(serie)
-        ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant})
+        unidades = []
+        for i in range(cant):
+            if idc:
+                k = idc if cant == 1 else f"{idc}-{i + 1}"
+            elif serie:
+                k = _clave_serie(serie)
+            else:
+                base = (_h(f.get("tarima")), _h(f.get("modelo")), _h(f.get("descripcion")), _h(f.get("referencia")))
+                ocurr[base] = ocurr.get(base, 0) + 1
+                k = _clave_auto(f, ocurr[base])
+            if k in claves:
+                errores.append({"fila": n, "motivo": f"El ID {k} esta repetido en el archivo"}); unidades = None; break
+            unidades.append(k)
+        if unidades is None:
+            continue
+        if serie and ya.get(serie):
+            if idc and ya[serie] != unidades[0]:
+                errores.append({"fila": n, "motivo": f"La serie {serie} ya esta registrada con otro ID ({ya[serie]})"}); continue
+            if not idc:
+                unidades = [ya[serie]]           # misma serie, sin ID: es el mismo equipo
+        claves.update(unidades)
+        ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant, "claves": unidades, "id": idc})
     return ok, errores
 
 
@@ -184,13 +227,19 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
         raise HTTPException(422, "El archivo no trae equipos")
     if len(filas) > MAX_FILAS:
         raise HTTPException(422, f"El archivo trae {len(filas)} filas; el maximo por envio es {MAX_FILAS}")
-    ok, errores = _validar(filas, await _series_existentes(db))
+    existentes, series = await _existentes(db)
+    ok, errores = _validar(filas, series)
     ok, errores = await _validar_ubicaciones(db, u, ok, errores)
     total = sum(f["cantidad"] for f in ok)
+    estados = [existentes[k].estado if k in existentes else "nuevo" for f in ok for k in f["claves"]]
+    nuevos_n = estados.count("nuevo")
+    actualiza_n = sum(1 for x in estados if x in ("por_recibir", "faltante"))
+    omitidos_n = len(estados) - nuevos_n - actualiza_n
     tarimas = {txt(f.get("tarima")) for f in ok if txt(f.get("tarima"))}
     vista = {"filas": len(filas), "equipos": total, "tarimas": len(tarimas), "sueltos": sum(f["cantidad"] for f in ok if not txt(f.get("tarima"))),
+             "nuevos": nuevos_n, "actualizados": actualiza_n, "ya_recibidos": omitidos_n,
              "errores": errores[:100], "total_errores": len(errores), "sin_columna": faltan,
-             "muestra": [{k: f.get(k, "") for k in ("tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion")} | {"cantidad": f["cantidad"]} for f in ok[:8]]}
+             "muestra": [{k: f.get(k, "") for k in ("id", "tarima", "modelo", "descripcion", "serie", "referencia", "grado", "ubicacion")} | {"cantidad": f["cantidad"], "clave": f["claves"][0], "accion": "nuevo" if f["claves"][0] not in existentes else "actualizar" if existentes[f["claves"][0]].estado in ("por_recibir", "faltante") else "ya recibido"} for f in ok[:8]]}
     if not confirmar:
         return {"confirmado": False, **vista}
     if errores:
@@ -198,29 +247,44 @@ async def importar(archivo: UploadFile = File(...), confirmar: bool = False, ent
     if not ok:
         raise HTTPException(422, "No hay equipos validos para importar")
     env = RehabEnvio(archivo=txt(archivo.filename)[:200], entrega=txt(entrega)[:120], nota=txt(nota)[:300], creado_por=u["email"], creado_en=ahora())
-    db.add(env); await db.flush()
-    env.folio = f"ENV-{env.id:04d}"
-    nuevos = []
+    if nuevos_n:
+        db.add(env); await db.flush()
+        env.folio = f"ENV-{env.id:04d}"
+    folios = await _folios_envio(db)
+    nuevos, cambiados = [], []
     for f in ok:
         tar = txt(f.get("tarima"))
-        for _ in range(f["cantidad"]):
-            e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40],
-                            modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
-                            grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), ubicacion_prevista=txt(f.get("ubicacion"))[:60], estado="por_recibir", entrega=env.entrega,
-                            creado_por=u["email"], creado_en=ahora())
-            db.add(e); nuevos.append(e)
+        for k in f["claves"]:
+            e = existentes.get(k)
+            if e is None:
+                e = RehabEquipo(envio_id=env.id, origen="relacion", bulto="tarima" if tar else "suelto", tarima=f"{env.folio}/{tar}" if tar else "", tarima_nombre=tar[:40], id_carga=k,
+                                modelo=txt(f.get("modelo"))[:80], descripcion=txt(f.get("descripcion"))[:250], serie=f["serie"][:80], referencia=txt(f.get("referencia"))[:80],
+                                grado_servicio=f["grado"], obs_servicio=txt(f.get("observaciones")), ubicacion_prevista=txt(f.get("ubicacion"))[:60], estado="por_recibir", entrega=env.entrega,
+                                creado_por=u["email"], creado_en=ahora())
+                db.add(e); nuevos.append(e)
+            elif e.estado in ("por_recibir", "faltante"):
+                pref = folios.get(e.envio_id) or ""
+                e.id_carga = k
+                e.bulto, e.tarima, e.tarima_nombre = ("tarima" if tar else "suelto"), (f"{pref}/{tar}" if tar else ""), tar[:40]
+                e.modelo, e.descripcion, e.serie = txt(f.get("modelo"))[:80], txt(f.get("descripcion"))[:250], f["serie"][:80]
+                e.referencia, e.grado_servicio, e.obs_servicio = txt(f.get("referencia"))[:80], f["grado"], txt(f.get("observaciones"))
+                e.ubicacion_prevista = txt(f.get("ubicacion"))[:60]
+                cambiados.append(e)
+            # un equipo ya recibido/ubicado no se toca: lo fisico manda sobre el Excel
     await db.flush()
     for e in nuevos:
         e.folio = f"REH-{e.id:06d}"
         db.add(RehabHistorial(equipo_id=e.id, fecha=ahora(), usuario=u["email"], accion="PRECARGA", detalle=f"{env.folio} {txt(e.tarima_nombre) or 'suelto'}"))
-    await log(db, u["email"], "REHAB_IMPORTA", f"{env.folio}: {len(nuevos)} equipos de {archivo.filename}")
+    for e in cambiados:
+        _hist(db, e, u, "RECARGA", f"Actualizado desde {archivo.filename}")
+    await log(db, u["email"], "REHAB_IMPORTA", f"{env.folio if nuevos else '-'}: {len(nuevos)} nuevos, {len(cambiados)} actualizados de {archivo.filename}")
     await db.commit()
-    return {"confirmado": True, "folio": env.folio, "id": env.id, **vista}
+    return {"confirmado": True, "folio": env.folio if nuevos else "", "id": env.id if nuevos else None, **vista}
 
 
 # ───────────────────────── serializacion ─────────────────────────
 def _ser(e, en_envio=None):
-    return {"id": e.id, "folio": txt(e.folio), "envio": en_envio, "origen": txt(e.origen), "bulto": txt(e.bulto), "tarima": txt(e.tarima), "tarima_nombre": txt(e.tarima_nombre),
+    return {"id": e.id, "folio": txt(e.folio), "id_carga": txt(e.id_carga), "envio": en_envio, "origen": txt(e.origen), "bulto": txt(e.bulto), "tarima": txt(e.tarima), "tarima_nombre": txt(e.tarima_nombre),
             "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "serie": txt(e.serie), "referencia": txt(e.referencia),
             "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
             "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "ubicacion_prevista": txt(e.ubicacion_prevista), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
@@ -439,7 +503,7 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
     if not items:
         raise HTTPException(422, "Agrega al menos un equipo")
     bulto = "tarima" if txt(body.get("bulto")) == "tarima" else "suelto"
-    ya = await _series_existentes(db)
+    ya = (await _existentes(db))[1]
     nuevos, series = [], set()
     for i in items:
         g = norm_grado(i.get("grado"))
