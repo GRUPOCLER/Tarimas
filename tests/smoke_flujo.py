@@ -122,13 +122,13 @@ async def main(etq):
             wb = Workbook(); ws = wb.active
             for x in rows: ws.append(x)
             b = io.BytesIO(); wb.save(b); return b.getvalue()
-        H = ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Tipo de movimiento", "Folio de referencia", "Unidad de negocio"]
-        fila = lambda tar, mod, desc, cant, g, tipo="Devolucion", folio="DEV-001", un="ECOR": [tar, mod, desc, cant, g, tipo, folio, un]
+        H = ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Unidad de negocio"]
+        fila = lambda tar, mod, desc, cant, g, tipo="", folio="", un="ECOR": [tar, mod, desc, cant, g, un]
         rows = [H, fila("T1", "M1", "d", 1, "A"), fila("T1", "M2", "d", 1, "A"), fila("", "M3", "d", 1, "B")]
         r = await c.get("/api/rehab/plantilla"); assert r.status_code == 200
         from openpyxl import load_workbook as _lw
         _ws = _lw(io.BytesIO(r.content))["Relacion"]
-        assert [x.value for x in _ws[1]] == ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Tipo de movimiento", "Folio de referencia", "Unidad de negocio"], [x.value for x in _ws[1]]
+        assert [x.value for x in _ws[1]] == ["Tarima", "Modelo", "Descripcion", "Cantidad", "Grado propuesto", "Unidad de negocio"], [x.value for x in _ws[1]]
         ACTOR["rol"] = "sy"
         r = await call("POST", "/api/rehab/envios/importar", "archivo sin columnas obligatorias", files={"archivo": ("r.xlsx", xl([["Tarima", "Modelo", "Descripcion"], ["T1", "M1", "d"]]))}); assert r.status_code == 422 and "faltan columnas" in r.text.lower(), r.text
         ACTOR["rol"] = "almacen"
@@ -163,7 +163,7 @@ async def main(etq):
         ids_t = [e["id"] for g in pend["grupos"] if g["tarima"] for e in g["equipos"]]; id_s = [e["id"] for g in pend["grupos"] if not g["tarima"] for e in g["equipos"]]
         r = await call("POST", "/api/rehab/validar", "almacen no valida", json={"ids": ids_t, "resultado": "ok"}); assert r.status_code == 403
         r = await call("GET", "/api/rehab/lista-precios", "precios sin validar"); assert r.json()["filas"] == [], r.json()
-        r = await call("POST", "/api/rehab/salida", "salida sin validar", data={"ids": str(id_s[0]), "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-9"}, files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}); assert r.status_code == 409 and "valida" in r.text, r.text
+        r = await call("POST", "/api/rehab/salida", "salida sin validar", data={"ids": str(id_s[0]), "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-9"}, files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}); assert r.status_code == 409 and "valida" in r.text, r.text
         ACTOR.update(rol="auditor", sub="admin")      # mismo usuario que recibio: no puede ser su testigo
         r = await call("POST", "/api/rehab/validar", "auditor no valida lo que el recibio", json={"ids": ids_t, "resultado": "ok"}); assert r.status_code == 403
         ACTOR.update(rol="auditor", sub="aud@x.com")
@@ -235,18 +235,18 @@ async def main(etq):
         r = await call("POST", "/api/rehab/recibir", "comercial no recibe", json={"equipos": [{"id": 1, "llego": True, "grado": "A"}]}); assert r.status_code == 403
         r = await call("GET", "/api/rehab/equipos", "comercial consulta stock"); assert r.status_code == 200 and r.json()["equipos"][0]["unidad_negocio"] == "ECOR"
         ACTOR["rol"] = "sy"
-        r = await call("POST", "/api/rehab/salida", "sy no da salidas", data={"ids": "1", "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-1"}, files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}); assert r.status_code == 403
+        r = await call("POST", "/api/rehab/salida", "sy no da salidas", data={"ids": "1", "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-1"}, files={"archivo": ("f.pdf", b"%PDF-1.4 x", "application/pdf")}); assert r.status_code == 403
         ACTOR["rol"] = "almacen"
         r = await call("GET", f"/api/rehab/ubicaciones?q={cods[4][-8:].lower()}&grado=A", "autocompletar ubicacion"); assert r.json()["opciones"], r.json()
         r = await call("GET", "/api/rehab/ubicaciones?q=zz", "autocompletar sin coincidencias"); assert r.json()["opciones"] == []
         uno = (await c.get("/api/rehab/equipos?estado=ubicado")).json()["equipos"]
         ids = ",".join(str(e["id"]) for e in uno[:2])
         pdf = ("f.pdf", b"%PDF-1.4 respaldo", "application/pdf")
-        r = await call("POST", "/api/rehab/salida", "salida sin archivo", data={"ids": ids, "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-1"}); assert r.status_code == 422, r.text
-        r = await call("POST", "/api/rehab/salida", "salida archivo invalido", data={"ids": ids, "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-1"}, files={"archivo": ("x.exe", b"MZ nada", "application/octet-stream")}); assert r.status_code == 400, r.text
-        r = await call("POST", "/api/rehab/salida", "salida sin folio", data={"ids": ids, "motivo": "venta", "tipo_doc": "factura", "folio_doc": ""}, files={"archivo": pdf}); assert r.status_code == 422, r.text
-        r = ok(await call("POST", "/api/rehab/salida", "salida con factura (2 equipos)", data={"ids": ids, "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-123"}, files={"archivo": pdf}), "salida"); did = r.json()["documento"]
-        r = await call("POST", "/api/rehab/salida", "salida repetida", data={"ids": ids, "motivo": "venta", "tipo_doc": "factura", "folio_doc": "F-123"}, files={"archivo": pdf}); assert r.status_code == 409
+        r = await call("POST", "/api/rehab/salida", "salida sin archivo", data={"ids": ids, "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-1"}); assert r.status_code == 422, r.text
+        r = await call("POST", "/api/rehab/salida", "salida archivo invalido", data={"ids": ids, "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-1"}, files={"archivo": ("x.exe", b"MZ nada", "application/octet-stream")}); assert r.status_code == 400, r.text
+        r = await call("POST", "/api/rehab/salida", "salida sin folio", data={"ids": ids, "motivo": "Baja", "tipo_doc": "factura", "folio_doc": ""}, files={"archivo": pdf}); assert r.status_code == 422, r.text
+        r = ok(await call("POST", "/api/rehab/salida", "salida con factura (2 equipos)", data={"ids": ids, "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-123"}, files={"archivo": pdf}), "salida"); did = r.json()["documento"]
+        r = await call("POST", "/api/rehab/salida", "salida repetida", data={"ids": ids, "motivo": "Baja", "tipo_doc": "factura", "folio_doc": "F-123"}, files={"archivo": pdf}); assert r.status_code == 409
         r = await c.get(f"/api/rehab/documentos/{did}"); assert r.status_code == 200 and r.content.startswith(b"%PDF")
         await call("GET", f"/api/rehab/documentos/{did}/info", "info documento")
         sal = (await c.get("/api/rehab/equipos?estado=salido")).json()["equipos"]; assert len(sal) == 2 and all(e["salida_doc_id"] == did and e["salida_ref"] == "F-123" for e in sal), sal
@@ -282,6 +282,27 @@ async def main(etq):
         c2 = next((x for x in disp[1:] if (x["modelo"], x["grado"]) == (a["modelo"], a["grado"])), None)
         if c2:
             r = ok(await call("POST", "/api/rehab/venta", "venta a precio de lista con factura adjunta", data={"ids": str(c2["id"]), "tipo_doc": "factura", "folio_doc": "FV-2"}, files={"archivo": pdf}), "venta con archivo"); assert r.json()["total"] == 1000.0 and r.json()["documento"], r.json()
+        ACTOR["rol"] = "almacen"
+        r = await call("POST", "/api/rehab/salida", "salida con motivo venta se rechaza", data={"ids": "1", "motivo": "Venta", "tipo_doc": "factura", "folio_doc": "F-5"}, files={"archivo": pdf}); assert r.status_code == 422 and "pestana venta" in r.text.lower(), r.text
+        # ----- cancelar venta: solo admin o gerente comercial
+        ACTOR["rol"] = "comercial"
+        r = await call("POST", "/api/rehab/venta/cancelar", "comercial no cancela", json={"folio": "FV-1", "tipo": "factura", "motivo": "error de captura"}); assert r.status_code == 403, r.text
+        ACTOR["rol"] = "almacen"
+        r = await call("POST", "/api/rehab/venta/cancelar", "almacen no cancela", json={"folio": "FV-1", "tipo": "factura", "motivo": "error de captura"}); assert r.status_code == 403, r.text
+        ACTOR["rol"] = "gerente_comercial"
+        r = await call("POST", "/api/rehab/venta/cancelar", "cancelar sin motivo", json={"folio": "FV-1", "tipo": "factura", "motivo": "x"}); assert r.status_code == 422, r.text
+        r = await call("POST", "/api/rehab/venta/cancelar", "cancelar folio inexistente", json={"folio": "NOPE", "tipo": "factura", "motivo": "error de captura"}); assert r.status_code == 404, r.text
+        ok(await call("PUT", "/api/rehab/precios", "gerente comercial captura precios", json={"items": [{"codigo": a["modelo"], "clasificacion": a["grado"], "precio": "1000"}]}), "precio gerente")
+        r = ok(await call("POST", "/api/rehab/venta/cancelar", "gerente cancela venta", json={"folio": "FV-1", "tipo": "factura", "motivo": "error de captura"}), "cancelar venta"); assert r.json()["regresados"] == 1, r.json()
+        assert not (await call("GET", "/api/rehab/ventas", "ventas tras cancelar")).json()["ventas"]
+        e1 = next(x for x in (await c.get("/api/rehab/equipos?estado=ubicado")).json()["equipos"] if x["id"] == a["id"]); assert e1["estado"] == "ubicado" and not e1["salida_ref"], e1
+        hh = (await c.get(f"/api/rehab/equipos/{a['id']}/historial")).json()["historial"]; assert any(x["accion"] == "CANCELAR_VENTA" for x in hh), hh
+        ok(await call("POST", "/api/rehab/venta", "se puede volver a vender", data={"ids": str(a["id"]), "tipo_doc": "factura", "folio_doc": "FV-3"}), "revender")
+        ACTOR["rol"] = "admin"
+        # ----- alta manual sin tipo ni folio de movimiento
+        ACTOR["rol"] = "almacen"
+        r = await call("POST", "/api/rehab/equipos", "alta manual sin folio", json={"bulto": "suelto", "unidad_negocio": "ECOR", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code != 500 and "folio" not in r.text.lower(), r.text
+        r = await call("POST", "/api/rehab/equipos", "alta manual sin unidad", json={"bulto": "suelto", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code == 422 and "unidad" in r.text.lower(), r.text
         ACTOR["rol"] = "admin"
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)

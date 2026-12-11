@@ -35,12 +35,14 @@ def _exige(u, rol, quien):
 
 def exige_sy(u): _exige(u, "sy", "Servicio y Garantia")
 def exige_almacen(u): _exige(u, "almacen", "el jefe de almacen")
-def exige_comercial(u): _exige(u, "comercial", "Comercial")
+def exige_comercial(u):
+    if u["rol"] not in ("admin", "comercial", "gerente_comercial"):
+        raise HTTPException(403, "Esta accion es de Comercial")
 def exige_auditor(u): _exige(u, "auditor", "auditoria")
 
 
 def exige_venta(u):
-    if u["rol"] not in ("admin", "comercial", "almacen"):
+    if u["rol"] not in ("admin", "comercial", "gerente_comercial", "almacen"):
         raise HTTPException(403, "Las ventas las registra Comercial o el jefe de almacen")
 
 
@@ -56,12 +58,12 @@ COLUMNAS = [        # lo que lleva la plantilla; Servicio solo llena esto
     ("descripcion", "Descripcion", ("descripcion", "nombre", "equipo", "detalle")),
     ("cantidad", "Cantidad", ("cantidad", "cant", "piezas", "pzas", "qty")),
     ("grado", "Grado propuesto", ("grado propuesto", "grado", "clasificacion", "clase")),
-    ("origen_tipo", "Tipo de movimiento", ("tipo de movimiento", "tipo movimiento", "movimiento", "tipo de origen", "origen", "motivo de ingreso")),
-    ("origen_folio", "Folio de referencia", ("folio de referencia", "folio referencia", "referencia", "folio del movimiento", "folio movimiento", "folio de origen", "folio origen", "documento de origen", "referencia de servicio", "orden de servicio", "folio de servicio", "folio servicio", "folio justificante", "folio soporte", "folio", "orden", "os")),
     ("unidad", "Unidad de negocio", ("unidad de negocio", "unidad", "empresa", "duenio", "dueno", "propietario", "razon social")),
 ]
 # se aceptan si el archivo los trae, pero no van en la plantilla: el ID lo genera la plataforma, el almacen asigna la ubicacion y captura observaciones
 EXTRAS = [
+    ("origen_tipo", "Tipo de movimiento", ("tipo de movimiento", "tipo movimiento", "movimiento", "tipo de origen", "origen", "motivo de ingreso")),
+    ("origen_folio", "Folio de referencia", ("folio de referencia", "folio referencia", "referencia", "folio del movimiento", "folio movimiento", "folio de origen", "folio origen", "documento de origen", "referencia de servicio", "orden de servicio", "folio de servicio", "folio servicio", "folio justificante", "folio soporte", "folio", "orden", "os")),
     ("id", "ID", ("id", "id equipo", "id unico", "id de carga", "id carga", "clave unica", "id relacion")),
     ("serie", "Serie", ("serie", "no serie", "no de serie", "n de serie", "num de serie", "numero de serie", "numero serie", "n s", "ns", "num serie", "serial", "serie equipo")),
 ]
@@ -113,7 +115,7 @@ def _filas_archivo(nombre, crudo):
         if any(d.values()):
             d["_fila"] = i
             filas.append(d)
-    return filas, [nombre for k, nombre, _ in COLUMNAS if k in ("origen_tipo", "origen_folio", "unidad") and k not in cols]
+    return filas, [nombre for k, nombre, _ in COLUMNAS if k in ("unidad",) and k not in cols]
 
 
 # ───────────────────────── plantilla ─────────────────────────
@@ -126,28 +128,26 @@ async def plantilla(u: dict = Depends(reh_user)):
     ws = wb.active
     ws.title = "Relacion"
     ws.append([c[1] for c in COLUMNAS])
-    oblig = {"modelo", "origen_tipo", "origen_folio", "unidad"}
+    oblig = {"modelo", "unidad"}
     for c, (k, _, _) in zip(ws[1], COLUMNAS):
         c.font = Font(bold=True, color="FFFFFF"); c.alignment = Alignment(horizontal="center", wrap_text=True)
         c.fill = PatternFill("solid", fgColor="9C2B2B" if k in oblig else "1F4E79")      # rojo = obligatoria
-    for col, w in zip("ABCDEFGH", (12, 20, 42, 10, 16, 22, 24, 26)):
+    for col, w in zip("ABCDEF", (12, 20, 42, 10, 16, 26)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A2"
     pos = {k: chr(65 + i) for i, (k, _, _) in enumerate(COLUMNAS)}
-    for k, lista in (("origen_tipo", list(ORIGENES.values())), ("unidad", list(UNIDADES)), ("grado", list(GRADOS))):
+    for k, lista in (("unidad", list(UNIDADES)), ("grado", list(GRADOS))):
         dv = DataValidation(type="list", formula1='"' + ",".join(lista) + '"', allow_blank=True, showErrorMessage=True, errorTitle="Valor no valido", error="Elige una opcion de la lista")
         ws.add_data_validation(dv); dv.add(f"{pos[k]}2:{pos[k]}{MAX_FILAS + 1}")
     ins = wb.create_sheet("Instrucciones")
     for fila in [
         ["Relacion de equipos rehabilitados - como llenarla"], [""],
         ["Una fila por modelo. Si hay varias piezas iguales, pon la cantidad (vacia = 1). Los equipos de una misma tarima llevan el mismo valor en Tarima (T1, T2...); si vienen sueltos, deja Tarima vacia."],
-        ["Columnas en ROJO = obligatorias: Modelo, Tipo de movimiento, Folio de referencia y Unidad de negocio. Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
-        ["Tipo de movimiento: por que existe este equipo en almacen. Elige de la lista: " + ", ".join(ORIGENES.values()) + "."],
-        ["Folio de referencia: el folio del documento que justifica el ingreso (devolucion, orden de servicio, traspaso...). Si el movimiento tiene folio de sistema y orden de servicio, captura el que corresponda; es el respaldo ante una auditoria."],
+        ["Columnas en ROJO = obligatorias: Modelo y Unidad de negocio. Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
         ["Unidad de negocio: duena del producto. Elige de la lista: " + ", ".join(UNIDADES) + "."],
         ["NO se captura: serie, ID, ubicacion ni observaciones. La plataforma genera el ID de cada equipo al cargar; el almacen asigna la ubicacion y anota observaciones al recibir."],
         ["Si vuelves a cargar el mismo archivo, los equipos que aun no se reciben se ACTUALIZAN en lugar de duplicarse; los ya recibidos no se tocan."],
-        [""], ["Ejemplo: Tarima T1 | MOD-123 | Aspersora 20L | 4 | A | Devolucion | DEV-0456 | ECOR"],
+        [""], ["Ejemplo: Tarima T1 | MOD-123 | Aspersora 20L | 4 | A | ECOR"],
         [""], ["Grados"],
     ] + [[g, GRADO_TXT[g]] for g in GRADOS]:
         ins.append(fila)
@@ -206,11 +206,7 @@ def _validar(filas, ya):
         g = txt(f.get("grado"))
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
-        og, un = norm_origen(f.get("origen_tipo")), norm_unidad(f.get("unidad"))
-        if not og:
-            errores.append({"fila": n, "motivo": "Tipo de movimiento no valido: " + (txt(f.get("origen_tipo")) or "vacio") + " (usa " + ", ".join(ORIGENES.values()) + ")"}); continue
-        if len(txt(f.get("origen_folio"))) < 2:
-            errores.append({"fila": n, "motivo": "Falta el folio del movimiento que justifica el ingreso"}); continue
+        og, un = norm_origen(f.get("origen_tipo")) or "", norm_unidad(f.get("unidad"))
         if not un:
             errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + (txt(f.get("unidad")) or "vacia") + " (usa " + ", ".join(UNIDADES) + ")"}); continue
         serie = txt(f.get("serie")).upper()
@@ -568,8 +564,9 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
     equipos:[{modelo, descripcion, serie, referencia, grado, condicion, cantidad}], origen_tipo, origen_folio, unidad_negocio}"""
     exige_almacen(u)
     og, un, fo = norm_origen(body.get("origen_tipo")), norm_unidad(body.get("unidad_negocio")), txt(body.get("origen_folio"))[:80]
-    if not og or len(fo) < 2 or not un:
-        raise HTTPException(422, "Indica el tipo de movimiento, el folio que lo justifica y la unidad de negocio duena del equipo")
+    og = og or ""
+    if not un:
+        raise HTTPException(422, "Indica la unidad de negocio duena del equipo")
     items = body.get("equipos") or []
     if not items:
         raise HTTPException(422, "Agrega al menos un equipo")
@@ -778,7 +775,9 @@ async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = 
     if len(folio_doc) < 2:
         raise HTTPException(422, "Captura el folio de la factura o nota de venta")
     if len(motivo) < 3:
-        raise HTTPException(422, "Indica el motivo de la salida (venta, regreso a Servicio, baja, traslado)")
+        raise HTTPException(422, "Indica el motivo de la salida (regreso a Servicio, baja, traslado)")
+    if "venta" in motivo.lower():
+        raise HTTPException(422, "Las ventas se registran en la pestana Venta (llevan precio, descuento y folio de factura)")
     datos, mime = await _leer_doc(archivo, obligatorio=True)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
     if len(eqs) != len(idl):
@@ -898,6 +897,31 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     await log(db, u["email"], "REHAB_VENTA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; total ${total:,.2f}; desc {d:g}%")
     await db.commit()
     return {"ok": True, "vendidos": len(eqs), "total": round(total, 2), "documento": doc.id if doc else None}
+
+
+@router.post("/venta/cancelar")
+async def venta_cancelar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Cancela una venta completa (por folio de factura/nota) y regresa sus equipos al inventario. Solo administrador o gerente comercial."""
+    if u["rol"] not in ("admin", "gerente_comercial"):
+        raise HTTPException(403, "Solo el administrador o el gerente comercial pueden cancelar una venta")
+    folio, tipo, motivo = txt(body.get("folio")), txt(body.get("tipo")), txt(body.get("motivo"))
+    if len(motivo) < 5:
+        raise HTTPException(422, "Escribe el motivo de la cancelacion")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.salida_ref == folio, RehabEquipo.salida_tipo == tipo, RehabEquipo.estado == "salido", RehabEquipo.venta_precio.is_not(None)))).scalars().all()
+    if not eqs:
+        raise HTTPException(404, "No hay una venta activa con ese folio")
+    mias = {txt(e.tarima) for e in eqs if e.tarima}
+    for ub in {e.ubicacion for e in eqs if e.ubicacion}:
+        otra = (await db.execute(select(RehabEquipo.tarima_nombre).where(RehabEquipo.estado == "ubicado", RehabEquipo.ubicacion == ub, RehabEquipo.tarima != "", RehabEquipo.tarima.notin_(mias or {""})).limit(1))).first()
+        if otra:
+            raise HTTPException(409, f"La ubicacion {ub} ya la ocupa la tarima {otra[0]}; reubica esa tarima antes de cancelar la venta")
+    for e in eqs:
+        _hist(db, e, u, "CANCELAR_VENTA", f"{DOC_TIPOS.get(tipo, tipo)} {folio} cancelada: {motivo}; regresa a {e.ubicacion or '-'}")
+        e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en, e.salida_doc_id, e.salida_tipo = "ubicado", None, None, None, None, None, None
+        e.venta_precio_lista = e.venta_descuento = e.venta_precio = e.venta_cliente = None
+    await log(db, u["email"], "REHAB_VENTA_CANCELADA", f"{len(eqs)} equipos; {DOC_TIPOS.get(tipo, tipo)} {folio}; {motivo}")
+    await db.commit()
+    return {"ok": True, "regresados": len(eqs)}
 
 
 @router.get("/ventas")
