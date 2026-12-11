@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio, RehabDocumento
-from routers.inventario import log
+from routers.inventario import log, archivo_csv
 from services.permisos import usuario_actual
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
@@ -120,7 +120,7 @@ def _filas_archivo(nombre, crudo):
         if any(d.values()):
             d["_fila"] = i
             filas.append(d)
-    return filas, []
+    return filas, [nombre for k, nombre, _ in COLUMNAS if k in ("unidad",) and k not in cols]
 
 
 # ───────────────────────── plantilla ─────────────────────────
@@ -133,7 +133,7 @@ async def plantilla(u: dict = Depends(reh_user)):
     ws = wb.active
     ws.title = "Relacion"
     ws.append([c[1] for c in COLUMNAS])
-    oblig = {"modelo"}
+    oblig = {"modelo", "unidad"}
     for c, (k, _, _) in zip(ws[1], COLUMNAS):
         c.font = Font(bold=True, color="FFFFFF"); c.alignment = Alignment(horizontal="center", wrap_text=True)
         c.fill = PatternFill("solid", fgColor="9C2B2B" if k in oblig else "1F4E79")      # rojo = obligatoria
@@ -148,7 +148,7 @@ async def plantilla(u: dict = Depends(reh_user)):
     for fila in [
         ["Relacion de equipos rehabilitados - como llenarla"], [""],
         ["Una fila por modelo. Si hay varias piezas iguales, pon la cantidad (vacia = 1). Los equipos de una misma tarima llevan el mismo valor en Tarima (T1, T2...); si vienen sueltos, deja Tarima vacia."],
-        ["Columna en ROJO = obligatoria: Modelo. La Unidad de negocio es opcional: si aun no la tienes, se asigna despues en la plataforma (sin ella no se puede vender). Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
+        ["Columnas en ROJO = obligatorias: Modelo y Unidad de negocio (la sociedad dueña; sin ella no se puede vender). Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
         ["Una tarima NO puede mezclar sociedades: todas las filas de una misma tarima llevan la misma Unidad de negocio; si no, el archivo no se carga."],
         ["Unidad de negocio: duena del producto. Elige de la lista: " + ", ".join(UNIDADES) + "."],
         ["NO se captura: serie, ID, ubicacion ni observaciones. La plataforma genera el ID de cada equipo al cargar; el almacen asigna la ubicacion y anota observaciones al recibir."],
@@ -213,10 +213,8 @@ def _validar(filas, ya):
         if g and not norm_grado(g):
             errores.append({"fila": n, "motivo": f"Grado no valido: {g} (usa AA, A, B, C o D)"}); continue
         og, un = norm_origen(f.get("origen_tipo")) or "", norm_unidad(f.get("unidad"))
-        if not txt(f.get("unidad")):
-            un = ""
-        if txt(f.get("unidad")) and not un:
-            errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + txt(f.get("unidad")) + " (usa " + ", ".join(UNIDADES) + ", o dejala vacia)"}); continue
+        if not un:
+            errores.append({"fila": n, "motivo": "Unidad de negocio no valida: " + (txt(f.get("unidad")) or "vacia") + " (usa " + ", ".join(UNIDADES) + ")"}); continue
         serie = txt(f.get("serie")).upper()
         idc = re.sub(r"\s+", "", txt(f.get("id")).upper())[:80]
         if serie and cant > 1:
@@ -252,10 +250,6 @@ def _validar(filas, ya):
     for f in ok:
         if txt(f.get("tarima")) and f["unidad"]:
             por_tarima.setdefault(txt(f["tarima"]).upper(), {}).setdefault(f["unidad"], []).append(f)
-    for f in ok:                      # una fila sin sociedad hereda la de su tarima (si las demas filas llevan una sola)
-        u1 = por_tarima.get(txt(f.get("tarima")).upper(), {})
-        if txt(f.get("tarima")) and not f["unidad"] and len(u1) == 1:
-            f["unidad"] = next(iter(u1))
     for tar, unidades_t in por_tarima.items():
         if len(unidades_t) > 1:
             for filas_u in unidades_t.values():
@@ -592,9 +586,8 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
     exige_almacen(u)
     og, un, fo = norm_origen(body.get("origen_tipo")), norm_unidad(body.get("unidad_negocio")), txt(body.get("origen_folio"))[:80]
     og = og or ""
-    if txt(body.get("unidad_negocio")) and not un:
-        raise HTTPException(422, "Unidad de negocio no valida")
-    un = un or ""
+    if not un:
+        raise HTTPException(422, "Indica la unidad de negocio (sociedad) duena del equipo")
     items = body.get("equipos") or []
     if not items:
         raise HTTPException(422, "Agrega al menos un equipo")
@@ -642,8 +635,78 @@ async def alta_manual(body: dict, db: AsyncSession = Depends(get_db), u: dict = 
 
 
 # ───────────────────────── inventario ─────────────────────────
+def _bitacora_filtros(accion, usuario, q, desde, hasta):
+    """Condiciones comunes (fecha, usuario, accion, texto) para el historial por equipo y el log general."""
+    return {"accion": txt(accion).upper(), "usuario": txt(usuario).lower(), "q": txt(q), "desde": txt(desde), "hasta": txt(hasta)}
+
+
+async def _bitacora(db, u, accion="", usuario="", q="", desde="", hasta="", limite=500):
+    from datetime import datetime, timedelta
+    from models.models import InvLog
+    f = _bitacora_filtros(accion, usuario, q, desde, hasta)
+    lim = max(1, min(int(limite), 2000))
+    def _fecha(v, fin=False):
+        try:
+            d = datetime.strptime(v[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+        return d + timedelta(days=1) if fin else d
+    d0, d1 = _fecha(f["desde"]), _fecha(f["hasta"], True)
+    st = select(RehabHistorial, RehabEquipo.folio, RehabEquipo.modelo, RehabEquipo.tarima_nombre, RehabEquipo.unidad_negocio).join(RehabEquipo, RehabEquipo.id == RehabHistorial.equipo_id)
+    if f["accion"]:
+        st = st.where(RehabHistorial.accion == f["accion"])
+    if f["usuario"]:
+        st = st.where(func.lower(RehabHistorial.usuario).like(f"%{f['usuario']}%"))
+    if f["q"]:
+        t = f"%{f['q']}%"
+        st = st.where(RehabHistorial.detalle.ilike(t) | RehabEquipo.folio.ilike(t) | RehabEquipo.modelo.ilike(t) | RehabEquipo.tarima_nombre.ilike(t))
+    if d0:
+        st = st.where(RehabHistorial.fecha >= d0)
+    if d1:
+        st = st.where(RehabHistorial.fecha < d1)
+    out = [{"fecha": iso(h.fecha), "usuario": txt(h.usuario), "accion": txt(h.accion), "detalle": txt(h.detalle), "equipo": txt(fo), "modelo": txt(mo), "tarima": txt(ta), "sociedad": txt(so)}
+           for h, fo, mo, ta, so in (await db.execute(st.order_by(RehabHistorial.fecha.desc(), RehabHistorial.id.desc()).limit(lim))).all()]
+    # movimientos que no son de un equipo: precios, cargas de archivo, fotos
+    g = select(InvLog).where(InvLog.accion.in_(("REHAB_PRECIOS", "REHAB_IMPORTA", "REHAB_FOTO")))
+    if f["accion"]:
+        g = g.where(InvLog.accion == "REHAB_" + f["accion"].replace("REHAB_", ""))
+    if f["usuario"]:
+        g = g.where(func.lower(InvLog.usuario).like(f"%{f['usuario']}%"))
+    if f["q"]:
+        g = g.where(InvLog.detalle.ilike(f"%{f['q']}%"))
+    if d0:
+        g = g.where(InvLog.fecha >= d0)
+    if d1:
+        g = g.where(InvLog.fecha < d1)
+    for x in (await db.execute(g.order_by(InvLog.fecha.desc()).limit(lim))).scalars().all():
+        out.append({"fecha": iso(x.fecha), "usuario": txt(x.usuario), "accion": txt(x.accion).replace("REHAB_", ""), "detalle": txt(x.detalle), "equipo": "", "modelo": "", "tarima": "", "sociedad": ""})
+    out.sort(key=lambda r: r["fecha"], reverse=True)
+    return out[:lim]
+
+
+def _exige_bitacora(u):
+    if u["rol"] not in ("admin", "gerente_comercial", "auditor"):
+        raise HTTPException(403, "La bitacora la consultan el administrador, el gerente comercial y auditoria")
+
+
+@router.get("/bitacora")
+async def bitacora(accion: str = "", usuario: str = "", q: str = "", desde: str = "", hasta: str = "", limite: int = 500, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Registro de todo lo que pasa en el modulo: quien, cuando, que y sobre que equipo."""
+    _exige_bitacora(u)
+    return {"registros": await _bitacora(db, u, accion, usuario, q, desde, hasta, limite)}
+
+
+@router.get("/bitacora/exportar")
+async def bitacora_exportar(accion: str = "", usuario: str = "", q: str = "", desde: str = "", hasta: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    _exige_bitacora(u)
+    filas = [["fecha", "usuario", "accion", "equipo", "modelo", "tarima", "sociedad", "detalle"]]
+    for r in await _bitacora(db, u, accion, usuario, q, desde, hasta, 2000):
+        filas.append([r["fecha"], r["usuario"], r["accion"], r["equipo"], r["modelo"], r["tarima"], r["sociedad"], r["detalle"]])
+    return archivo_csv("bitacora_rehabilitados.csv", filas)
+
+
 @router.get("/equipos")
-async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = "", limite: int = 400, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = "", limite: int = 400, sin_sociedad: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     stmt = select(RehabEquipo)
     if estado:
         stmt = stmt.where(RehabEquipo.estado == estado)
@@ -651,6 +714,8 @@ async def equipos(estado: str = "", grado: str = "", bodega: str = "", q: str = 
         stmt = stmt.where(RehabEquipo.estado != "salido")
     if norm_grado(grado):
         stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
+    if sin_sociedad:
+        stmt = stmt.where(func.coalesce(RehabEquipo.unidad_negocio, "") == "")
     if txt(q):
         t = f"%{txt(q)}%"
         stmt = stmt.where(RehabEquipo.modelo.ilike(t) | RehabEquipo.serie.ilike(t) | RehabEquipo.folio.ilike(t) | RehabEquipo.descripcion.ilike(t) | RehabEquipo.ubicacion.ilike(t) | RehabEquipo.referencia.ilike(t))
@@ -683,7 +748,7 @@ async def resumen(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user
             "por_grado": {g: por_grado.get(g, 0) for g in GRADOS} | ({"?": por_grado["?"]} if por_grado.get("?") else {}), "por_bodega": dict(por_bodega),
             "dias_promedio": round(sum(dias) / len(dias), 1) if dias else None,
             "mas_antiguos": [{"folio": e.folio, "modelo": e.modelo, "grado": e.grado, "dias": (ahora() - e.recibido_en).days, "ubicacion": e.ubicacion} for e in viejos],
-            "por_validar": sum(1 for e in ub if txt(e.validacion) == "pendiente"), "con_diferencia": sum(1 for e in ub if txt(e.validacion) == "diferencia"), "distinta_a_sugerida": len(dif), "mas_de_30_dias": sum(1 for d in dias if d > 30)}
+            "sin_sociedad": sum(1 for e in eqs if not txt(e.unidad_negocio)), "por_validar": sum(1 for e in ub if txt(e.validacion) == "pendiente"), "con_diferencia": sum(1 for e in ub if txt(e.validacion) == "diferencia"), "distinta_a_sugerida": len(dif), "mas_de_30_dias": sum(1 for d in dias if d > 30)}
 
 
 @router.get("/equipos/{eid}/historial")
@@ -843,8 +908,8 @@ async def _precios_lista(db):
 async def asignar_unidad(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """Asigna la sociedad (unidad de negocio) a equipos o a una tarima completa que se cargaron sin ella. body: {ids:[...], unidad}.
     Una tarima no mezcla sociedades: se asigna a todos sus equipos. Cambiar una sociedad ya asignada solo lo hace el administrador."""
-    if u["rol"] not in ("admin", "sy", "almacen"):
-        raise HTTPException(403, "La sociedad la asigna Servicio y Garantia o el jefe de almacen")
+    if u["rol"] not in ("admin", "sy"):
+        raise HTTPException(403, "La sociedad de lo ya cargado la asigna Servicio y Garantia")
     un = norm_unidad(body.get("unidad"))
     if not un:
         raise HTTPException(422, "Elige la unidad de negocio: " + ", ".join(UNIDADES))
@@ -861,7 +926,7 @@ async def asignar_unidad(body: dict, db: AsyncSession = Depends(get_db), u: dict
     if tarimas:                      # la sociedad aplica a toda la tarima
         eqs = list({e.id: e for e in eqs + (await db.execute(select(RehabEquipo).where(RehabEquipo.tarima.in_(tarimas)))).scalars().all()}.values())
     cambia = [e.folio for e in eqs if txt(e.unidad_negocio) and txt(e.unidad_negocio) != un]
-    if cambia and u["rol"] != "admin":
+    if cambia and u["rol"] != "admin":     # SY solo completa lo que falta; corregir una sociedad ya puesta es del administrador
         raise HTTPException(403, "Estos equipos ya tienen otra sociedad; solo el administrador la cambia: " + ", ".join(cambia[:6]))
     n = 0
     for e in eqs:
@@ -1113,7 +1178,7 @@ async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSessi
 async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
     """body: {items:[{codigo, clasificacion, precio}]}. precio vacio = quitar el precio."""
     exige_comercial(u)
-    n = 0
+    n, cambios = 0, []
     for i in body.get("items") or []:
         m, g = txt(i.get("codigo"))[:80], norm_grado(i.get("clasificacion"))
         if not m or not g:
@@ -1130,9 +1195,12 @@ async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dic
             if pr is None:
                 continue
             r = RehabPrecio(modelo=m, grado=g); db.add(r)
+        if r.precio != pr:
+            cambios.append(f"{m} {g}: {'-' if r.precio is None else f'{r.precio:,.2f}'} -> {'quitado' if pr is None else f'{pr:,.2f}'}")
         r.precio, r.actualizado_por, r.actualizado_en = pr, u["email"], ahora()
         n += 1
-    await log(db, u["email"], "REHAB_PRECIOS", f"{n} precios")
+    for c in cambios[:200]:
+        await log(db, u["email"], "REHAB_PRECIOS", c)
     await db.commit()
     return {"ok": True, "guardados": n}
 
