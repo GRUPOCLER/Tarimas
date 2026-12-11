@@ -132,6 +132,21 @@ async def main(etq):
         sueltos = [e for e in eqs if not e["tarima"]]
         s2 = (await c.get("/api/rehab/sugerir?grado=B")).json()["opciones"][0]["codigo"]
         ok(await call("POST", "/api/rehab/recibir", "rehab recibir suelto", json={"equipos": [{"id": sueltos[0]["id"], "llego": True, "grado": "B"}], "escaneada": s2}), "rehab recibir suelto")
+        # fotos + lista comercial
+        from PIL import Image
+        bi = io.BytesIO(); Image.new("RGB", (800, 600), (200, 30, 30)).save(bi, "JPEG")
+        tk = next(e["tarima"] for e in eqs if e["tarima"])
+        r = ok(await call("POST", "/api/rehab/fotos", "foto tarima", data={"tarima": tk, "nota": "llego con cinta"}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "foto tarima"); fid = r.json()["id"]
+        ok(await call("POST", "/api/rehab/fotos", "foto equipo suelto", data={"equipo_id": str(sueltos[0]["id"])}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "foto suelto")
+        r = await call("POST", "/api/rehab/fotos", "foto invalida", data={"tarima": tk}, files={"archivo": ("x.txt", b"nada", "text/plain")}); assert r.status_code == 400, r.text
+        r = await call("POST", "/api/rehab/fotos", "foto sin destino", files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}); assert r.status_code == 422
+        await call("GET", f"/api/rehab/fotos?tarima={tk}", "GET fotos tarima")
+        r = await c.get(f"/api/rehab/fotos/{fid}?mini=true"); assert r.status_code == 200 and r.content[:2] == b"\xff\xd8"
+        r = await c.get("/api/rehab/lista-comercial"); assert r.status_code == 200, r.text
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(r.content)); assert wb.sheetnames == ["Equipos", "Resumen por modelo", "Condiciones por grado"], wb.sheetnames
+        SNAP["lista comercial"] = {"filas": [[str(x) if x is not None else "" for x in row] for row in wb["Equipos"].iter_rows(values_only=True)][:1] + sorted([[str(v) for v in row][:6] + [str(row[12])] for row in wb["Equipos"].iter_rows(min_row=2, values_only=True)]), "resumen": [list(map(str, row)) for row in wb["Resumen por modelo"].iter_rows(values_only=True)]}
+        ok(await call("DELETE", f"/api/rehab/fotos/{fid}", "borrar foto"), "borrar foto")
         await call("GET", "/api/rehab/equipos", label="GET rehab equipos despues"); await call("GET", "/api/rehab/resumen", label="GET rehab resumen despues")
         await call("GET", "/api/acomodo/sugerir?sku=EQ1&piezas=10&capas=1", label="GET sugerir con rehabilitados"); await call("GET", "/api/recepcion/tablero", label="GET tablero con rehabilitados")
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)

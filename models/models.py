@@ -866,6 +866,21 @@ class OVRecepcionLinea(Base):
     nota         = Column(String(200))
 
 
+class RehabFoto(Base):
+    """Foto de una tarima o equipo rehabilitado recibido (evidencia de como llego). Misma reduccion que las demas fotos."""
+    __tablename__ = "rehab_fotos"
+    id        = Column(String(12), primary_key=True, default=gen_id)
+    tarima    = Column(String(60), index=True)          # llave de tarima (ENV-0001/T1); vacia si es de un equipo suelto
+    equipo_id = Column(Integer, index=True)             # equipo suelto (o de detalle); opcional
+    nota      = Column(String(120))
+    nombre    = Column(String(150))
+    tam       = Column(Integer, default=0)
+    subido_en = Column(DateTime, server_default=func.now())
+    subido_por = Column(String(60))
+    contenido = Column(LargeBinary)
+    miniatura = Column(LargeBinary)
+
+
 class OVRecepcionFoto(Base):
     """Evidencia que sube la sucursal (por partida o general). Misma reduccion que las fotos de preparacion."""
     __tablename__ = "ov_recepcion_fotos"

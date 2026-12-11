@@ -3,12 +3,12 @@ Flujo: relacion en Excel (precarga) -> envio "por recibir" -> el almacen confirm
 Registro propio de la plataforma: Odoo NUNCA se modifica. La ocupacion de ubicaciones suma estos equipos (ver services.rehab_core)."""
 import io, re, unicodedata, csv
 from collections import defaultdict
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Response
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEnvio, RehabEquipo, RehabHistorial
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto
 from routers.inventario import inv_user, exige_gestor, log
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
 from services.inv_core import txt, ahora, iso
@@ -225,7 +225,7 @@ def _ser(e, en_envio=None):
             "grado_servicio": txt(e.grado_servicio), "grado": txt(e.grado), "condicion": txt(e.condicion), "obs_servicio": txt(e.obs_servicio),
             "estado": txt(e.estado), "ubicacion": txt(e.ubicacion), "ubicacion_prevista": txt(e.ubicacion_prevista), "sugerida": txt(e.sugerida), "motivo": txt(e.motivo), "entrega": txt(e.entrega),
             "recibido_por": txt(e.recibido_por), "recibido_en": iso(e.recibido_en), "creado_en": iso(e.creado_en),
-            "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
+            "fecha_carga": iso(e.creado_en), "salida_motivo": txt(e.salida_motivo), "salida_ref": txt(e.salida_ref), "salida_en": iso(e.salida_en), "migrado_odoo": bool(e.migrado_odoo)}
 
 
 async def _folios_envio(db):
@@ -619,3 +619,122 @@ async def exportar(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_use
     for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado != "salido").order_by(RehabEquipo.id))).scalars():
         filas.append([e.folio, e.modelo, e.descripcion, e.serie, e.grado, e.estado, e.ubicacion, e.tarima_nombre, e.referencia, iso(e.recibido_en), txt(e.condicion).replace("\n", " ")])
     return archivo_csv("equipos_rehabilitados.csv", filas)
+
+
+
+# ───────────────────────── lista para Comercial ─────────────────────────
+@router.get("/lista-comercial")
+async def lista_comercial(grado: str = "", estado: str = "ubicado", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Excel para que Comercial arme la lista de precios: un renglon por equipo, resumen por modelo y grado, y el significado de cada grado.
+    La columna 'Precio de lista' va vacia para que Comercial la llene."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    stmt = select(RehabEquipo).where(RehabEquipo.estado == (estado if estado in ("ubicado", "por_recibir", "faltante") else "ubicado"))
+    if norm_grado(grado):
+        stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
+    eqs = (await db.execute(stmt.order_by(RehabEquipo.modelo, RehabEquipo.grado, RehabEquipo.id))).scalars().all()
+    fotos = defaultdict(int)
+    for t, n in (await db.execute(select(RehabFoto.tarima, func.count()).where(RehabFoto.tarima != "").group_by(RehabFoto.tarima))).all():
+        fotos[("t", t)] = n
+    for i, n in (await db.execute(select(RehabFoto.equipo_id, func.count()).where(RehabFoto.equipo_id.isnot(None)).group_by(RehabFoto.equipo_id))).all():
+        fotos[("e", i)] = n
+    hoy = ahora()
+    wb = Workbook()
+    ws = wb.active; ws.title = "Equipos"
+    cab = ["Folio", "Tarima", "Modelo", "Descripcion", "Serie", "Grado", "Condicion del grado", "Nota de condicion", "Fecha de carga", "Fecha de recepcion", "Dias en almacen", "Ubicacion", "Fotos", "Precio de lista", "Observaciones de Comercial"]
+    ws.append(cab)
+    for e in eqs:
+        d = lambda x: x.strftime("%Y-%m-%d") if x else ""
+        ws.append([txt(e.folio), txt(e.tarima_nombre) or "Suelto", txt(e.modelo), txt(e.descripcion), txt(e.serie), txt(e.grado), GRADO_TXT.get(e.grado, ""), txt(e.condicion),
+                   d(e.creado_en), d(e.recibido_en), (hoy - e.recibido_en).days if e.recibido_en else "", txt(e.ubicacion),
+                   fotos[("t", txt(e.tarima))] if txt(e.tarima) else fotos[("e", e.id)], None, None])
+    res = wb.create_sheet("Resumen por modelo")
+    res.append(["Modelo", "Descripcion", "Grado", "Condicion del grado", "Cantidad", "Precio de lista"])
+    agr = {}
+    for e in eqs:
+        k = (txt(e.modelo), txt(e.grado))
+        a = agr.setdefault(k, [txt(e.modelo), txt(e.descripcion), txt(e.grado), GRADO_TXT.get(e.grado, ""), 0, None]); a[4] += 1
+    for a in sorted(agr.values(), key=lambda x: (x[0], x[2])):
+        res.append(a)
+    gr = wb.create_sheet("Condiciones por grado")
+    gr.append(["Grado", "Que significa"])
+    for g in GRADOS:
+        gr.append([g, GRADO_TXT[g]])
+    head, amarillo = PatternFill("solid", fgColor="1F3A5F"), PatternFill("solid", fgColor="FFF2B3")
+    for sh, ncol, precio in ((ws, len(cab), 14), (res, 6, 6), (gr, 2, 0)):
+        for c in sh[1]:
+            c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), head, Alignment(wrap_text=True, vertical="center")
+        sh.freeze_panes = "A2"
+        for i in range(1, ncol + 1):
+            sh.column_dimensions[chr(64 + i)].width = 16
+        if precio:
+            for r in range(2, sh.max_row + 1):
+                sh.cell(r, precio).fill = amarillo
+    for sh, col, w in ((ws, "D", 38), (ws, "G", 40), (ws, "H", 30), (ws, "O", 28), (res, "B", 38), (res, "D", 44), (gr, "B", 60)):
+        sh.column_dimensions[col].width = w
+    b = io.BytesIO(); wb.save(b)
+    return Response(b.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="lista_rehabilitados_comercial.xlsx"'})
+
+
+# ───────────────────────── fotos de tarimas / equipos recibidos ─────────────────────────
+MAX_FOTOS = 12
+
+
+def _fotos_de(stmt, tarima, equipo_id):
+    if tarima:
+        return stmt.where(RehabFoto.tarima == tarima)
+    return stmt.where(RehabFoto.equipo_id == equipo_id)
+
+
+@router.get("/fotos")
+async def fotos_lista(tarima: str = "", equipo_id: int = 0, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    if not tarima and not equipo_id:
+        raise HTTPException(422, "Indica la tarima o el equipo")
+    q = _fotos_de(select(RehabFoto.id, RehabFoto.nota, RehabFoto.subido_por, RehabFoto.subido_en), tarima, equipo_id).order_by(RehabFoto.subido_en)
+    return {"fotos": [{"id": i, "nota": n or "", "por": p or "", "en": iso(e)} for i, n, p, e in (await db.execute(q)).all()]}
+
+
+@router.post("/fotos")
+async def fotos_subir(archivo: UploadFile = File(...), tarima: str = Form(""), equipo_id: int = Form(0), nota: str = Form(""),
+                      db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    tarima = txt(tarima)
+    if not tarima and not equipo_id:
+        raise HTTPException(422, "Indica la tarima o el equipo")
+    if tarima and not (await db.execute(select(RehabEquipo.id).where(RehabEquipo.tarima == tarima).limit(1))).first():
+        raise HTTPException(404, "No existe esa tarima")
+    if not tarima and not await db.get(RehabEquipo, equipo_id):
+        raise HTTPException(404, "No existe ese equipo")
+    n = (await db.execute(_fotos_de(select(func.count()).select_from(RehabFoto), tarima, equipo_id))).scalar() or 0
+    if n >= MAX_FOTOS:
+        raise HTTPException(400, f"Maximo {MAX_FOTOS} fotos por tarima o equipo.")
+    datos = await archivo.read()
+    if len(datos) > 15 * 1024 * 1024:
+        raise HTTPException(400, "La foto pesa demasiado (maximo 15 MB).")
+    from routers.ov import _procesar_foto
+    grande, mini = _procesar_foto(datos)
+    f = RehabFoto(tarima=tarima, equipo_id=None if tarima else equipo_id, nota=txt(nota)[:120], nombre=txt(archivo.filename or "foto.jpg")[:150],
+                  tam=len(grande), subido_por=u["email"], contenido=grande, miniatura=mini)
+    db.add(f)
+    await log(db, u["email"], "REHAB_FOTO", f"{tarima or 'equipo ' + str(equipo_id)}")
+    await db.commit()
+    return {"ok": True, "id": f.id}
+
+
+@router.get("/fotos/{fid}")
+async def fotos_ver(fid: str, mini: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    f = await db.get(RehabFoto, fid)
+    if not f:
+        raise HTTPException(404, "Foto no encontrada")
+    return Response(content=(f.miniatura if mini and f.miniatura else f.contenido), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.delete("/fotos/{fid}")
+async def fotos_borrar(fid: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    f = await db.get(RehabFoto, fid)
+    if not f:
+        raise HTTPException(404, "Foto no encontrada")
+    await db.delete(f)
+    await db.commit()
+    return {"ok": True}
