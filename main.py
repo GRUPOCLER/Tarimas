@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS ubicacion_prevista VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS id_carga VARCHAR(90)"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rehab_equipos_id_carga ON rehab_equipos (id_carga)"))
-        for col, tipo in (("origen_tipo", "VARCHAR(20)"), ("origen_folio", "VARCHAR(80)"), ("unidad_negocio", "VARCHAR(60)"), ("salida_doc_id", "VARCHAR(12)"), ("salida_tipo", "VARCHAR(20)"), ("validacion", "VARCHAR(12)"), ("validado_por", "VARCHAR(60)"), ("validado_en", "TIMESTAMP"), ("validacion_nota", "VARCHAR(300)")):
+        for col, tipo in (("origen_tipo", "VARCHAR(20)"), ("origen_folio", "VARCHAR(80)"), ("unidad_negocio", "VARCHAR(60)"), ("salida_doc_id", "VARCHAR(12)"), ("salida_tipo", "VARCHAR(20)"), ("validacion", "VARCHAR(12)"), ("validado_por", "VARCHAR(60)"), ("validado_en", "TIMESTAMP"), ("validacion_nota", "VARCHAR(300)"), ("venta_precio_lista", "DOUBLE PRECISION"), ("venta_descuento", "DOUBLE PRECISION"), ("venta_precio", "DOUBLE PRECISION"), ("venta_cliente", "VARCHAR(120)")):
             await conn.execute(text(f"ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS {col} {tipo}"))
         # primer arranque del modulo Rehabilitados: la jefatura de Inventario pasa a ser jefe de almacen del modulo nuevo
         await conn.execute(text("INSERT INTO usuario_modulos (usuario, modulo, rol) SELECT usuario, 'rehab', 'almacen' FROM usuario_modulos WHERE modulo = 'inventario' AND rol = 'gerente' AND NOT EXISTS (SELECT 1 FROM usuario_modulos WHERE modulo = 'rehab')"))

@@ -805,6 +805,10 @@ class RehabEquipo(Base):
     validacion_nota = Column(String(300))
     salida_doc_id  = Column(String(12))                            # factura / nota de venta que respalda la baja
     salida_tipo    = Column(String(20))
+    venta_precio_lista = Column(Float)                             # precio de lista al momento de vender
+    venta_descuento = Column(Float)                                # % de descuento aplicado en la venta
+    venta_precio   = Column(Float)                                 # precio final cobrado por este equipo
+    venta_cliente  = Column(String(120))
     id_carga       = Column(String(90), index=True)                # ID unico de carga: reimportar el mismo ID actualiza en vez de duplicar
     ubicacion_prevista = Column(String(60))                        # ubicacion que trae la relacion de Servicio/almacen (precarga); se confirma al recibir
     motivo         = Column(String(200))                           # si la ubicacion no es la sugerida

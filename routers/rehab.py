@@ -39,6 +39,11 @@ def exige_comercial(u): _exige(u, "comercial", "Comercial")
 def exige_auditor(u): _exige(u, "auditor", "auditoria")
 
 
+def exige_venta(u):
+    if u["rol"] not in ("admin", "comercial", "almacen"):
+        raise HTTPException(403, "Las ventas las registra Comercial o el jefe de almacen")
+
+
 def _libre(e):
     """Un equipo se puede vender/dar salida/poner en lista de precios si ya lo valido un auditor (o es anterior al control)."""
     return txt(e.validacion) in ("", "validado")
@@ -741,6 +746,21 @@ def _mime_doc(datos):
     return "image/webp" if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP" else ""
 
 
+async def _leer_doc(archivo, obligatorio):
+    """Lee el respaldo (PDF o imagen, max 10 MB). Devuelve (bytes, mime) o (None, '') si es opcional y no vino."""
+    datos = await archivo.read() if archivo is not None else b""
+    if not datos:
+        if obligatorio:
+            raise HTTPException(422, "Adjunta la factura o nota de venta (PDF o foto)")
+        return None, ""
+    if len(datos) > 10 * 1024 * 1024:
+        raise HTTPException(400, "El archivo pesa mas de 10 MB")
+    mime = _mime_doc(datos)
+    if not mime:
+        raise HTTPException(400, "El respaldo debe ser PDF o imagen (JPG, PNG o WEBP)")
+    return datos, mime
+
+
 @router.post("/salida")
 async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = Form(...), folio_doc: str = Form(...), archivo: UploadFile = File(...),
                  db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
@@ -759,14 +779,7 @@ async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = 
         raise HTTPException(422, "Captura el folio de la factura o nota de venta")
     if len(motivo) < 3:
         raise HTTPException(422, "Indica el motivo de la salida (venta, regreso a Servicio, baja, traslado)")
-    datos = await archivo.read()
-    if not datos:
-        raise HTTPException(422, "Adjunta la factura o nota de venta (PDF o foto)")
-    if len(datos) > 10 * 1024 * 1024:
-        raise HTTPException(400, "El archivo pesa mas de 10 MB")
-    mime = _mime_doc(datos)
-    if not mime:
-        raise HTTPException(400, "El respaldo debe ser PDF o imagen (JPG, PNG o WEBP)")
+    datos, mime = await _leer_doc(archivo, obligatorio=True)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
     if len(eqs) != len(idl):
         raise HTTPException(404, "Alguno de los equipos no existe")
@@ -786,6 +799,117 @@ async def salida(ids: str = Form(...), motivo: str = Form(...), tipo_doc: str = 
     await log(db, u["email"], "REHAB_SALIDA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; {motivo}")
     await db.commit()
     return {"ok": True, "salidas": len(eqs), "documento": doc.id}
+
+
+def _num(v, campo):
+    try:
+        return float(txt(v).replace(",", "").replace("$", "").replace("%", "") or 0)
+    except ValueError:
+        raise HTTPException(422, f"{campo} no es un numero valido")
+
+
+async def _precios_lista(db):
+    return {(txt(m), txt(g)): pr for m, g, pr in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio))).all() if pr is not None}
+
+
+@router.get("/valor-tarimas")
+async def valor_tarimas(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Valor de cada tarima a precio de lista (suma de los precios de sus equipos en almacen); el descuento se simula en pantalla."""
+    precios = await _precios_lista(db)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))))).scalars().all()
+    por = {}
+    for e in eqs:
+        t = por.setdefault(txt(e.tarima), {"tarima": txt(e.tarima), "equipos": 0, "valor": 0.0, "sin_precio": 0, "ubicaciones": set(), "grados": set()})
+        t["equipos"] += 1
+        pr = precios.get((txt(e.modelo), txt(e.grado)))
+        if pr is None:
+            t["sin_precio"] += 1
+        else:
+            t["valor"] += pr
+        if e.ubicacion:
+            t["ubicaciones"].add(e.ubicacion)
+        t["grados"].add(txt(e.grado))
+    filas = [{**t, "valor": round(t["valor"], 2), "ubicaciones": sorted(t["ubicaciones"]), "grados": sorted(g for g in t["grados"] if g)} for t in por.values()]
+    filas.sort(key=lambda t: (t["tarima"] == "", t["tarima"]))
+    return {"filas": filas, "total": round(sum(t["valor"] for t in filas), 2)}
+
+
+@router.get("/venta/disponibles")
+async def venta_disponibles(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Equipos que se pueden vender: en almacen y validados por auditoria, con su precio de lista."""
+    exige_venta(u)
+    precios = await _precios_lista(db)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))).order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id).limit(MAX_FILAS))).scalars().all()
+    return {"equipos": [{"id": e.id, "folio": e.folio, "tarima": txt(e.tarima), "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "grado": txt(e.grado),
+                         "ubicacion": txt(e.ubicacion), "precio_lista": precios.get((txt(e.modelo), txt(e.grado)))} for e in eqs]}
+
+
+@router.post("/venta")
+async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: str = Form(...), folio_doc: str = Form(...), cliente: str = Form(""),
+                archivo: UploadFile | None = File(None), db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Vende equipos (sueltos o tarimas completas) a precio de lista o con % de descuento y los da de baja.
+    El folio de la factura/nota es obligatorio; adjuntar el archivo es opcional."""
+    exige_venta(u)
+    try:
+        idl = sorted({int(x) for x in re.split(r"[,\s]+", ids) if x})
+    except ValueError:
+        raise HTTPException(422, "Equipos no validos")
+    if not idl or len(idl) > 500:
+        raise HTTPException(422, "Elige entre 1 y 500 equipos")
+    if tipo_doc not in DOC_TIPOS:
+        raise HTTPException(422, "Indica si el respaldo es factura o nota de venta")
+    folio_doc, cliente = txt(folio_doc), txt(cliente)[:120]
+    if len(folio_doc) < 2:
+        raise HTTPException(422, "Captura el folio de la factura o nota de venta")
+    d = _num(descuento_pct, "El descuento")
+    if d < 0 or d > 100:
+        raise HTTPException(422, "El descuento debe estar entre 0 y 100 %")
+    datos, mime = await _leer_doc(archivo, obligatorio=False)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
+    if len(eqs) != len(idl):
+        raise HTTPException(404, "Alguno de los equipos no existe")
+    ya = [e.folio for e in eqs if e.estado == "salido"]
+    if ya:
+        raise HTTPException(409, "Ya tienen salida: " + ", ".join(ya))
+    fuera = [e.folio for e in eqs if e.estado != "ubicado"]
+    if fuera:
+        raise HTTPException(409, "Solo se venden equipos ya recibidos y ubicados: " + ", ".join(fuera[:8]))
+    sin_val = [e.folio for e in eqs if not _libre(e)]
+    if sin_val:
+        raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
+    precios = await _precios_lista(db)
+    sin_precio = sorted({f"{e.modelo or e.folio} ({e.grado})" for e in eqs if (txt(e.modelo), txt(e.grado)) not in precios})
+    if sin_precio:
+        raise HTTPException(409, "Comercial debe capturar el precio de lista de: " + ", ".join(sin_precio[:8]))
+    doc = None
+    if datos:
+        doc = RehabDocumento(tipo=tipo_doc, folio=folio_doc[:80], nombre=txt(archivo.filename or "documento")[:150], mime=mime, tam=len(datos), subido_por=u["email"], contenido=datos)
+        db.add(doc); await db.flush()
+    total = 0.0
+    for e in eqs:
+        lista = precios[(txt(e.modelo), txt(e.grado))]
+        final = round(lista * (1 - d / 100), 2)
+        total += final
+        ant = e.ubicacion
+        e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "salido", "Venta", folio_doc[:80], u["email"], ahora()
+        e.salida_doc_id, e.salida_tipo = (doc.id if doc else None), tipo_doc
+        e.venta_precio_lista, e.venta_descuento, e.venta_precio, e.venta_cliente = lista, d, final, cliente
+        _hist(db, e, u, "VENTA", f"{DOC_TIPOS[tipo_doc]} {folio_doc}; ${final:,.2f} (lista ${lista:,.2f}, desc {d:g}%){'; ' + cliente if cliente else ''}; estaba en {ant or '-'}")
+    await log(db, u["email"], "REHAB_VENTA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; total ${total:,.2f}; desc {d:g}%")
+    await db.commit()
+    return {"ok": True, "vendidos": len(eqs), "total": round(total, 2), "documento": doc.id if doc else None}
+
+
+@router.get("/ventas")
+async def ventas(db: AsyncSession = Depends(get_db), u: dict = Depends(reh_user)):
+    """Ventas registradas, agrupadas por folio de factura/nota (las 100 mas recientes)."""
+    exige_venta(u)
+    filas = (await db.execute(select(RehabEquipo.salida_ref, RehabEquipo.salida_tipo, func.max(RehabEquipo.salida_en), func.max(RehabEquipo.salida_por), func.max(RehabEquipo.venta_cliente),
+                                     func.max(RehabEquipo.venta_descuento), func.count(), func.sum(RehabEquipo.venta_precio_lista), func.sum(RehabEquipo.venta_precio), func.max(RehabEquipo.salida_doc_id))
+                                .where(RehabEquipo.venta_precio.is_not(None)).group_by(RehabEquipo.salida_ref, RehabEquipo.salida_tipo)
+                                .order_by(func.max(RehabEquipo.salida_en).desc()).limit(100))).all()
+    return {"ventas": [{"folio": r[0], "tipo": r[1], "fecha": iso(r[2]), "usuario": r[3], "cliente": r[4] or "", "descuento": r[5] or 0, "equipos": r[6],
+                        "total_lista": round(r[7] or 0, 2), "total": round(r[8] or 0, 2), "documento": r[9]} for r in filas]}
 
 
 @router.get("/documentos/{did}")

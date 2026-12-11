@@ -257,6 +257,32 @@ async def main(etq):
         s3 = (await c.get("/api/rehab/sugerir?grado=AA")).json()["opciones"][0]["codigo"]
         r = ok(await call("POST", "/api/rehab/recibir", "recibir sin foto (opcional)", json={"equipos": [{"id": pr["id"], "llego": True, "grado": "AA"}], "escaneada": s3}), "recibir sin foto"); assert r.json()["recibidos"] == 1
         ACTOR["rol"] = "admin"
+        # ----- valor por tarima y venta con descuento / folio de factura
+        ACTOR["rol"] = "comercial"
+        disp = (await call("GET", "/api/rehab/venta/disponibles", "venta: disponibles")).json()["equipos"]; assert len(disp) >= 1, disp
+        a, b = disp[0], None
+        ok(await call("PUT", "/api/rehab/precios", "venta: quitar precio", json={"items": [{"codigo": a["modelo"], "clasificacion": a["grado"], "precio": ""}]}), "quitar precio")
+        r = await call("POST", "/api/rehab/venta", "venta sin precio de lista", data={"ids": str(a["id"]), "tipo_doc": "factura", "folio_doc": "FV-0"}); assert r.status_code == 409 and "precio" in r.text, r.text
+        ok(await call("PUT", "/api/rehab/precios", "venta: precio de lista", json={"items": [{"codigo": a["modelo"], "clasificacion": a["grado"], "precio": "1000"}]}), "precio")
+        vt = (await call("GET", "/api/rehab/valor-tarimas", "valor por tarima")).json(); assert vt["total"] >= 1000 and all(t["equipos"] for t in vt["filas"]), vt
+        if b:
+            r = await call("POST", "/api/rehab/venta", "venta sin precio de lista", data={"ids": str(b["id"]), "tipo_doc": "factura", "folio_doc": "FV-0"}); assert r.status_code == 409 and "precio" in r.text, r.text
+        ia = str(a["id"])
+        r = await call("POST", "/api/rehab/venta", "venta sin folio", data={"ids": ia, "tipo_doc": "factura", "folio_doc": ""}); assert r.status_code == 422, r.text
+        r = await call("POST", "/api/rehab/venta", "venta descuento invalido", data={"ids": ia, "descuento_pct": "150", "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 422, r.text
+        r = await call("POST", "/api/rehab/venta", "venta archivo invalido", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}, files={"archivo": ("x.exe", b"MZ nada", "application/octet-stream")}); assert r.status_code == 400, r.text
+        ACTOR["rol"] = "sy"
+        r = await call("POST", "/api/rehab/venta", "sy no vende", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 403
+        ACTOR["rol"] = "comercial"
+        r = ok(await call("POST", "/api/rehab/venta", "venta con 10% y solo folio", data={"ids": ia, "descuento_pct": "10", "tipo_doc": "factura", "folio_doc": "FV-1", "cliente": "Cliente X"}), "venta"); assert r.json()["total"] == 900.0 and r.json()["documento"] is None, r.json()
+        r = await call("POST", "/api/rehab/venta", "venta repetida con archivo", data={"ids": ia, "tipo_doc": "nota_venta", "folio_doc": "NV-1"}, files={"archivo": pdf}); assert r.status_code == 409, r.text
+        r = await call("POST", "/api/rehab/venta", "venta repetida", data={"ids": ia, "tipo_doc": "factura", "folio_doc": "FV-1"}); assert r.status_code == 409
+        vs = (await call("GET", "/api/rehab/ventas", "historial de ventas")).json()["ventas"]; assert vs[0]["folio"] == "FV-1" and vs[0]["total"] == 900.0 and vs[0]["total_lista"] == 1000.0 and vs[0]["cliente"] == "Cliente X", vs
+        hh = (await c.get(f"/api/rehab/equipos/{ia}/historial")).json()["historial"]; assert any(x["accion"] == "VENTA" for x in hh), hh
+        c2 = next((x for x in disp[1:] if (x["modelo"], x["grado"]) == (a["modelo"], a["grado"])), None)
+        if c2:
+            r = ok(await call("POST", "/api/rehab/venta", "venta a precio de lista con factura adjunta", data={"ids": str(c2["id"]), "tipo_doc": "factura", "folio_doc": "FV-2"}, files={"archivo": pdf}), "venta con archivo"); assert r.json()["total"] == 1000.0 and r.json()["documento"], r.json()
+        ACTOR["rol"] = "admin"
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     print(f"{len(SNAP)} llamadas, {len(FALLAS)} fallas, {sum(CONSULTAS.values())} consultas SQL en total")
