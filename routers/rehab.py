@@ -144,6 +144,7 @@ async def plantilla(u: dict = Depends(reh_user)):
         ["Relacion de equipos rehabilitados - como llenarla"], [""],
         ["Una fila por modelo. Si hay varias piezas iguales, pon la cantidad (vacia = 1). Los equipos de una misma tarima llevan el mismo valor en Tarima (T1, T2...); si vienen sueltos, deja Tarima vacia."],
         ["Columnas en ROJO = obligatorias: Modelo y Unidad de negocio. Descripcion y Grado propuesto son opcionales (el almacen confirma el grado al recibir)."],
+        ["Una tarima NO puede mezclar sociedades: todas las filas de una misma tarima llevan la misma Unidad de negocio; si no, el archivo no se carga."],
         ["Unidad de negocio: duena del producto. Elige de la lista: " + ", ".join(UNIDADES) + "."],
         ["NO se captura: serie, ID, ubicacion ni observaciones. La plataforma genera el ID de cada equipo al cargar; el almacen asigna la ubicacion y anota observaciones al recibir."],
         ["Si vuelves a cargar el mismo archivo, los equipos que aun no se reciben se ACTUALIZAN en lugar de duplicarse; los ya recibidos no se tocan."],
@@ -239,6 +240,19 @@ def _validar(filas, ya):
                 unidades = [ya[serie]]           # misma serie, sin ID: es el mismo equipo
         claves.update(unidades)
         ok.append({**f, "serie": serie, "grado": norm_grado(g), "cantidad": cant, "claves": unidades, "id": idc, "origen_tipo": og, "unidad": un, "origen_folio": txt(f.get("origen_folio"))[:80]})
+    # una tarima no mezcla sociedades: todas sus filas llevan la misma unidad de negocio
+    por_tarima = {}
+    for f in ok:
+        if txt(f.get("tarima")):
+            por_tarima.setdefault(txt(f["tarima"]).upper(), {}).setdefault(f["unidad"], []).append(f)
+    for tar, unidades_t in por_tarima.items():
+        if len(unidades_t) > 1:
+            for filas_u in unidades_t.values():
+                for f in filas_u:
+                    errores.append({"fila": f["_fila"], "motivo": f"La tarima {txt(f['tarima'])} mezcla sociedades ({', '.join(sorted(unidades_t))}); una tarima solo puede llevar productos de una sociedad"})
+    if errores:
+        ok = [f for f in ok if not any(e["fila"] == f["_fila"] for e in errores)]
+        errores.sort(key=lambda e: e["fila"])
     return ok, errores
 
 
@@ -818,7 +832,7 @@ async def valor_tarimas(db: AsyncSession = Depends(get_db), u: dict = Depends(re
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))))).scalars().all()
     por = {}
     for e in eqs:
-        t = por.setdefault(txt(e.tarima), {"tarima": txt(e.tarima), "equipos": 0, "valor": 0.0, "sin_precio": 0, "ubicaciones": set(), "grados": set()})
+        t = por.setdefault(txt(e.tarima), {"tarima": txt(e.tarima), "equipos": 0, "valor": 0.0, "sin_precio": 0, "ubicaciones": set(), "grados": set(), "unidades": set()})
         t["equipos"] += 1
         pr = precios.get((txt(e.modelo), txt(e.grado)))
         if pr is None:
@@ -828,7 +842,9 @@ async def valor_tarimas(db: AsyncSession = Depends(get_db), u: dict = Depends(re
         if e.ubicacion:
             t["ubicaciones"].add(e.ubicacion)
         t["grados"].add(txt(e.grado))
-    filas = [{**t, "valor": round(t["valor"], 2), "ubicaciones": sorted(t["ubicaciones"]), "grados": sorted(g for g in t["grados"] if g)} for t in por.values()]
+        if e.unidad_negocio:
+            t["unidades"].add(txt(e.unidad_negocio))
+    filas = [{**t, "valor": round(t["valor"], 2), "ubicaciones": sorted(t["ubicaciones"]), "grados": sorted(g for g in t["grados"] if g), "unidades": sorted(t["unidades"])} for t in por.values()]
     filas.sort(key=lambda t: (t["tarima"] == "", t["tarima"]))
     return {"filas": filas, "total": round(sum(t["valor"] for t in filas), 2)}
 
@@ -840,7 +856,7 @@ async def venta_disponibles(db: AsyncSession = Depends(get_db), u: dict = Depend
     precios = await _precios_lista(db)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))).order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id).limit(MAX_FILAS))).scalars().all()
     return {"equipos": [{"id": e.id, "folio": e.folio, "tarima": txt(e.tarima), "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "grado": txt(e.grado),
-                         "ubicacion": txt(e.ubicacion), "precio_lista": precios.get((txt(e.modelo), txt(e.grado)))} for e in eqs]}
+                         "ubicacion": txt(e.ubicacion), "unidad": txt(e.unidad_negocio), "precio_lista": precios.get((txt(e.modelo), txt(e.grado)))} for e in eqs]}
 
 
 @router.post("/venta")
@@ -876,6 +892,9 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     sin_val = [e.folio for e in eqs if not _libre(e)]
     if sin_val:
         raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
+    soc = sorted({txt(e.unidad_negocio) for e in eqs if e.unidad_negocio})
+    if len(soc) > 1:
+        raise HTTPException(409, "Una factura o nota es de una sola sociedad; separa la venta por sociedad (" + ", ".join(soc) + ")")
     precios = await _precios_lista(db)
     sin_precio = sorted({f"{e.modelo or e.folio} ({e.grado})" for e in eqs if (txt(e.modelo), txt(e.grado)) not in precios})
     if sin_precio:

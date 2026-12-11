@@ -303,6 +303,15 @@ async def main(etq):
         ACTOR["rol"] = "almacen"
         r = await call("POST", "/api/rehab/equipos", "alta manual sin folio", json={"bulto": "suelto", "unidad_negocio": "ECOR", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code != 500 and "folio" not in r.text.lower(), r.text
         r = await call("POST", "/api/rehab/equipos", "alta manual sin unidad", json={"bulto": "suelto", "equipos": [{"modelo": "ZZ1", "descripcion": "x", "grado": "B", "cantidad": 1}], "escaneada": ""}); assert r.status_code == 422 and "unidad" in r.text.lower(), r.text
+        # ----- una tarima no mezcla sociedades; una factura es de una sola sociedad
+        ACTOR["rol"] = "sy"
+        mez = [H, fila("TX", "M1", "d", 1, "A", un="ECOR"), fila("TX", "M2", "d", 1, "A", un="Korei")]
+        r = await call("POST", "/api/rehab/envios/importar", "tarima con dos sociedades", files={"archivo": ("r.xlsx", xl(mez))}); assert r.json()["total_errores"] == 2 and "mezcla sociedades" in r.text, r.json()
+        ok_ = [H, fila("TY", "M1", "d", 1, "A", un="ECOR"), fila("TY", "M2", "d", 1, "A", un="ECOR"), fila("TZ", "M3", "d", 1, "A", un="Korei")]
+        r = await call("POST", "/api/rehab/envios/importar", "tarimas de una sociedad cada una", files={"archivo": ("r.xlsx", xl(ok_))}); assert r.json()["total_errores"] == 0, r.json()
+        ACTOR["rol"] = "comercial"
+        assert all("unidad" in x for x in (await call("GET", "/api/rehab/venta/disponibles", "disponibles con sociedad")).json()["equipos"])
+        assert all("unidades" in t for t in (await call("GET", "/api/rehab/valor-tarimas", "valor tarimas con sociedad")).json()["filas"])
         ACTOR["rol"] = "admin"
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
