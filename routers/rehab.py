@@ -17,7 +17,7 @@ from services.rehab_core import GRADOS, GRADO_TXT, ZONAS_GRADO, AREA_D, ORIGENES
 
 router = APIRouter()
 
-EVIDENCIA_OBLIGATORIA = os.getenv("REHAB_EVIDENCIA_OBLIGATORIA", "1") != "0"   # el jefe de almacen debe subir foto antes de aceptar
+EVIDENCIA_OBLIGATORIA = os.getenv("REHAB_EVIDENCIA_OBLIGATORIA", "0") == "1"   # la foto al recibir es opcional; con REHAB_EVIDENCIA_OBLIGATORIA=1 se exige antes de aceptar
 
 
 # ───────────────────────── accesos: modulo propio, 3 roles ─────────────────────────

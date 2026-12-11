@@ -146,7 +146,11 @@ async def main(etq):
         from PIL import Image
         bi = io.BytesIO(); Image.new("RGB", (800, 600), (200, 30, 30)).save(bi, "JPEG")
         tk = next(e["tarima"] for e in eqs if e["tarima"]); sueltos = [e for e in eqs if not e["tarima"]]
+        import routers.rehab as _rr
+        _rr.EVIDENCIA_OBLIGATORIA = True      # modo estricto (variable de entorno): sin foto no se acepta
         r = await call("POST", "/api/rehab/recibir", "recibir sin foto", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "motivo": "x"}); assert r.status_code == 422 and "foto" in r.text, r.text
+        _rr.EVIDENCIA_OBLIGATORIA = False     # por defecto la foto es opcional: se puede aceptar sin ella
+        r = await c.get("/api/rehab/validaciones"); assert r.status_code == 200
         ok(await call("POST", "/api/rehab/fotos", "evidencia tarima", data={"tarima": tk}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "evidencia")
         ok(await call("POST", "/api/rehab/fotos", "evidencia suelto", data={"equipo_id": str(sueltos[0]["id"])}, files={"archivo": ("f.jpg", bi.getvalue(), "image/jpeg")}), "evidencia suelto")
         ok(await call("POST", "/api/rehab/recibir", "rehab recibir tarima (ubicacion de la relacion)", json={"equipos": [{"id": e["id"], "llego": True, "grado": "A"} for e in eqs if e["tarima"]], "escaneada": cods[3], "motivo": "Indicacion del jefe de almacen"}), "rehab recibir")
@@ -246,6 +250,12 @@ async def main(etq):
         r = await c.get(f"/api/rehab/documentos/{did}"); assert r.status_code == 200 and r.content.startswith(b"%PDF")
         await call("GET", f"/api/rehab/documentos/{did}/info", "info documento")
         sal = (await c.get("/api/rehab/equipos?estado=salido")).json()["equipos"]; assert len(sal) == 2 and all(e["salida_doc_id"] == did and e["salida_ref"] == "F-123" for e in sal), sal
+        ACTOR["rol"] = "admin"
+        # foto opcional: se acepta una tarima sin evidencia
+        ACTOR.update(rol="almacen", sub="admin")
+        pr = (await c.get("/api/rehab/equipos?estado=por_recibir&q=M6")).json()["equipos"][0]
+        s3 = (await c.get("/api/rehab/sugerir?grado=AA")).json()["opciones"][0]["codigo"]
+        r = ok(await call("POST", "/api/rehab/recibir", "recibir sin foto (opcional)", json={"equipos": [{"id": pr["id"], "llego": True, "grado": "AA"}], "escaneada": s3}), "recibir sin foto"); assert r.json()["recibidos"] == 1
         ACTOR["rol"] = "admin"
     json.dump(SNAP, open(f"/tmp/snap_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
     json.dump(CONSULTAS, open(f"/tmp/consultas_{etq}.json", "w"), ensure_ascii=False, indent=1, sort_keys=True)
