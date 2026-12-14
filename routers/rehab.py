@@ -22,7 +22,8 @@ EVIDENCIA_OBLIGATORIA = os.getenv("REHAB_EVIDENCIA_OBLIGATORIA", "0") == "1"   #
 
 # ───────────────────────── accesos: modulo propio, 3 roles ─────────────────────────
 async def reh_user(user: dict = Depends(usuario_actual)):
-    rol = user["modulos"].get("rehab")
+    com = user["modulos"].get("comercial")
+    rol = user["modulos"].get("rehab") or (com if com in ("comercial", "gerente_comercial") else None)   # Ventas y Seguimiento usa estas mismas reglas
     if not rol:
         raise HTTPException(403, "No tienes acceso al modulo Rehabilitados")
     return {**user, "rol": rol, "email": txt(user["sub"]).lower(), "modulo": "rehab"}

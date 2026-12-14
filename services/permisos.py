@@ -48,6 +48,11 @@ MODULOS = {
         "desc": "Equipos rehabilitados: carga por Servicio, recepcion y ubicacion en almacen, salidas con factura y precios de Comercial",
         "roles": ["sy", "almacen", "comercial", "gerente_comercial", "auditor"],
     },
+    "comercial": {
+        "nombre": "Ventas y Seguimiento", "ruta": "/comercial", "disponible": True,
+        "desc": "Ofertas y precios de rehabilitados, ventas, rastreo de OV de Refacciones y seguimiento de guias de paqueteria",
+        "roles": ["vendedor", "comercial", "gerente_comercial"],
+    },
     "portal_ov": {
         "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
         "desc": "Vendedores: busca tu OV y sigue su avance. Sucursal Raiker: confirma lo recibido y reporta diferencias",
@@ -70,6 +75,8 @@ async def modulos_de(db: AsyncSession, u: Usuario) -> dict:
     mods = {m.modulo: m.rol for m in r.scalars() if m.modulo in MODULOS}
     if mods.get("inventario") == "auditor" and "rehab" not in mods:
         mods["rehab"] = "auditor"      # los auditores de Inventario tambien son testigos de la recepcion de rehabilitados
+    if mods.get("rehab") in ("comercial", "gerente_comercial") and "comercial" not in mods:
+        mods["comercial"] = mods["rehab"]   # lo comercial de Rehabilitados vive ahora en Ventas y Seguimiento
     return mods
 
 async def usuario_actual(authorization: str = Header(None), db: AsyncSession = Depends(get_db)):
