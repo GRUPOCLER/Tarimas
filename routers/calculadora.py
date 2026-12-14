@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import CatalogoItem, CalcUnidad
 from services.permisos import usuario_actual
+from services import odoo as odoo_svc
 
 router = APIRouter()
 HOLGURA = 0.85
@@ -140,6 +141,47 @@ async def buscar(q: str, db: AsyncSession = Depends(get_db), user=Depends(calc_u
     rs = await db.execute(select(CatalogoItem).where(or_(CatalogoItem.sku.ilike(like), CatalogoItem.descripcion.ilike(like)))
                           .order_by(func.length(CatalogoItem.sku)).limit(25))
     return [{"codigo": i.sku, "descripcion": i.descripcion, "peso": i.peso_unit or 0, "sat": i.sat_codigo} for i in rs.scalars()]
+
+
+@router.get("/ov/buscar")
+async def ov_buscar(q: str, user=Depends(calc_user)):
+    """Busca OV en Odoo por numero o cliente (solo lectura)."""
+    q = q.strip()
+    if len(q) < 2:
+        return []
+    try:
+        ovs = await odoo_svc._rpc("sale.order", "search_read",
+            [[["state", "in", ["sale", "done"]], "|", ["name", "ilike", q], ["partner_id", "ilike", q]]],
+            {"fields": ["name", "partner_id", "date_order", "picking_ids"], "order": "date_order desc", "limit": 15})
+    except Exception as e:
+        raise HTTPException(502, f"No se pudo consultar Odoo: {e}")
+    return [{"num_ov": o["name"], "cliente": o["partner_id"][1] if o.get("partner_id") else "",
+             "fecha": (o.get("date_order") or "")[:10], "con_entrega": bool(o.get("picking_ids"))} for o in ovs]
+
+
+class OVIn(BaseModel):
+    num_ov: str
+
+
+@router.post("/ov")
+async def ov_cargar(d: OVIn, user=Depends(calc_user)):
+    """Trae de Odoo las piezas de la salida de una OV. Los pesos y medidas salen del catalogo del sistema."""
+    try:
+        ovs = await odoo_svc._rpc("sale.order", "search_read", [[["name", "=", d.num_ov.strip()]]],
+                                  {"fields": ["name", "picking_ids"], "limit": 1})
+        if not ovs:
+            raise HTTPException(404, "Esa OV no existe en Odoo")
+        if not ovs[0].get("picking_ids"):
+            raise HTTPException(422, "La OV todavia no tiene entrega en Odoo")
+        e = await odoo_svc.cargar_entrega(ovs[0]["picking_ids"])
+    except HTTPException:
+        raise
+    except Exception as ex:
+        raise HTTPException(502, str(ex))
+    return {"lineas": [{"codigo": p["clave"], "descripcion": p["descripcion"], "cantidad": p["cantidad_total"]} for p in e["productos"]],
+            "avisos": e.get("avisos", []),
+            "meta": {"OV": e.get("orden") or d.num_ov, "Entrega": e.get("num_entrega"), "Cliente": e.get("nombre_cliente"),
+                     "Destino": e.get("direccion")}}
 
 
 class Linea(BaseModel):
