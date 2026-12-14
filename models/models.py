@@ -809,6 +809,8 @@ class RehabEquipo(Base):
     venta_descuento = Column(Float)                                # % de descuento aplicado en la venta
     venta_precio   = Column(Float)                                 # precio final cobrado por este equipo
     venta_cliente  = Column(String(120))
+    entregado_en     = Column(DateTime)                             # salida fisica confirmada por Almacen (la venta deja el equipo 'vendido')
+    entregado_por    = Column(String(120))
     apartado_por     = Column(String(120))                         # quien aparto la tarima (correo)
     apartado_cliente = Column(String(120))
     apartado_hasta   = Column(DateTime)                             # vigencia: pasada esa fecha deja de contar
@@ -889,6 +891,28 @@ class RehabConfig(Base):
     __tablename__ = "rehab_config"
     clave           = Column(String(40), primary_key=True)
     valor           = Column(Float)
+    actualizado_por = Column(String(120))
+    actualizado_en  = Column(DateTime)
+
+
+class RehabPrecioHist(Base):
+    """Historial de cambios de precio de venta por modelo y clasificacion."""
+    __tablename__ = "rehab_precios_hist"
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    modelo     = Column(String(80), index=True)
+    grado      = Column(String(3))
+    anterior   = Column(Float)
+    nuevo      = Column(Float)
+    usuario    = Column(String(120))
+    fecha      = Column(DateTime, index=True)
+
+
+class RehabPrecioGrupo(Base):
+    """Precio por grupo de producto (misma descripcion) y clasificacion: aplica a todo codigo del grupo que no tenga precio propio."""
+    __tablename__ = "rehab_precios_grupo"
+    grupo           = Column(String(200), primary_key=True)
+    grado           = Column(String(3), primary_key=True)
+    precio          = Column(Float)
     actualizado_por = Column(String(120))
     actualizado_en  = Column(DateTime)
 

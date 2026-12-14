@@ -1,0 +1,446 @@
+"""Ventas y Seguimiento, lado comercial de los rehabilitados: precios de venta, valor por tarima, ventas y su cancelacion.
+Rehabilitados (routers/rehab.py) solo da el ingreso, la validacion y el inventario; aqui se asignan precios y se comercializa.
+La venta deja el equipo "vendido, por entregar"; Almacen confirma la salida fisica en Rehabilitados."""
+import io, os, re, unicodedata
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
+from sqlalchemy import select, func, case
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+from models.models import RehabEquipo, RehabDocumento, RehabConfig, RehabPrecio, RehabPrecioHist, RehabPrecioGrupo
+from routers.inventario import log
+from routers.rehab import _hist, _h, _leer_doc, _libre, DOC_TIPOS, MAX_FILAS
+from services.inv_core import txt, ahora, iso
+from services.permisos import usuario_actual
+from services.rehab_core import GRADOS, GRADO_TXT, norm_grado
+
+router = APIRouter()
+
+CFG_DEFECTO = {"desc_max": float(os.getenv("DESC_MAX_COMERCIAL", "10")), "apartado_dias": 5.0}   # el gerente comercial los cambia en Ventas y Seguimiento
+
+
+async def cfg_valor(db, clave):
+    r = await db.get(RehabConfig, clave)
+    return r.valor if r and r.valor is not None else CFG_DEFECTO[clave]
+
+# Rol en Ventas y Seguimiento -> rol con el que se aplican las reglas de venta de rehabilitados
+ROL_VENTA = {"comercial": "comercial", "gerente_comercial": "gerente_comercial", "garantias": "sy", "admin": "admin"}
+
+
+async def com_user(user: dict = Depends(usuario_actual)):
+    rol = ROL_VENTA.get(user["modulos"].get("comercial") or "")
+    if not rol:
+        raise HTTPException(403, "No tienes acceso a las ventas de rehabilitados")
+    return {**user, "rol": rol, "email": txt(user["sub"]).lower(), "modulo": "comercial"}
+
+
+def _exige(u, roles, quien):
+    if u["rol"] not in roles:
+        raise HTTPException(403, f"Esta accion es de {quien}")
+
+
+def exige_comercial(u):
+    _exige(u, ("admin", "comercial", "gerente_comercial"), "Comercial")
+
+
+def exige_venta(u):
+    _exige(u, ("admin", "comercial", "gerente_comercial", "sy"), "Comercial o Servicio y Garantia")
+
+
+def no_sy(u):
+    if u["rol"] == "sy":
+        raise HTTPException(403, "Servicio y Garantia registra ventas pero no ve ni asigna la lista de precios")
+
+
+def _num(v, campo):
+    try:
+        return float(txt(v).replace(",", "").replace("$", "").replace("%", "") or 0)
+    except ValueError:
+        raise HTTPException(422, f"{campo} no es un numero valido")
+
+
+def _grupo(desc) -> str:
+    """Clave de grupo de producto: la descripcion sin acentos ni signos, en mayusculas. Mismo producto = mismo grupo."""
+    t = unicodedata.normalize("NFD", txt(desc).upper())
+    return re.sub(r"[^A-Z0-9]+", " ", "".join(c for c in t if unicodedata.category(c) != "Mn")).strip()[:200]
+
+
+async def _precios_lista(db):
+    """Precio vigente por (modelo, clasificacion): el propio del codigo; si no tiene, el de su grupo de producto."""
+    p = {(txt(m), txt(g)): pr for m, g, pr in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio))).all() if pr is not None}
+    gp = {(g, gr): pr for g, gr, pr in (await db.execute(select(RehabPrecioGrupo.grupo, RehabPrecioGrupo.grado, RehabPrecioGrupo.precio))).all() if pr is not None}
+    if gp:
+        for m, g, d in (await db.execute(select(RehabEquipo.modelo, RehabEquipo.grado, RehabEquipo.descripcion).where(RehabEquipo.estado.in_(("ubicado", "por_recibir", "vendido"))).distinct())).all():
+            k = (txt(m), txt(g))
+            if k not in p and (_grupo(d), txt(g)) in gp:
+                p[k] = gp[(_grupo(d), txt(g))]
+    return p
+
+
+
+
+@router.get("/valor-tarimas")
+async def valor_tarimas(db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Valor de cada tarima a precio de lista (suma de los precios de sus equipos en almacen); el descuento se simula en pantalla."""
+    no_sy(u)
+    precios = await _precios_lista(db)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))))).scalars().all()
+    por = {}
+    for e in eqs:
+        t = por.setdefault(txt(e.tarima), {"tarima": txt(e.tarima), "equipos": 0, "valor": 0.0, "sin_precio": 0, "ubicaciones": set(), "grados": set(), "unidades": set()})
+        t["equipos"] += 1
+        pr = precios.get((txt(e.modelo), txt(e.grado)))
+        if pr is None:
+            t["sin_precio"] += 1
+        else:
+            t["valor"] += pr
+        if e.ubicacion:
+            t["ubicaciones"].add(e.ubicacion)
+        t["grados"].add(txt(e.grado))
+        if e.unidad_negocio:
+            t["unidades"].add(txt(e.unidad_negocio))
+    filas = [{**t, "valor": round(t["valor"], 2), "ubicaciones": sorted(t["ubicaciones"]), "grados": sorted(g for g in t["grados"] if g), "unidades": sorted(t["unidades"])} for t in por.values()]
+    filas.sort(key=lambda t: (t["tarima"] == "", t["tarima"]))
+    return {"filas": filas, "total": round(sum(t["valor"] for t in filas), 2)}
+
+
+@router.get("/venta/disponibles")
+async def venta_disponibles(db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Equipos que se pueden vender: en almacen y validados por auditoria, con su precio de lista."""
+    exige_venta(u)
+    precios = await _precios_lista(db)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", func.coalesce(RehabEquipo.validacion, "").in_(("", "validado"))).order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id).limit(MAX_FILAS))).scalars().all()
+    return {"equipos": [{"id": e.id, "folio": e.folio, "tarima": txt(e.tarima), "modelo": txt(e.modelo), "descripcion": txt(e.descripcion), "grado": txt(e.grado),
+                         "ubicacion": txt(e.ubicacion), "unidad": txt(e.unidad_negocio), "precio_lista": precios.get((txt(e.modelo), txt(e.grado)))} for e in eqs]}
+
+
+@router.post("/venta")
+async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: str = Form(...), folio_doc: str = Form(...), cliente: str = Form(""),
+                archivo: UploadFile | None = File(None), db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Vende equipos (sueltos o tarimas completas) a precio de lista o con % de descuento y los da de baja.
+    El folio de la factura/nota es obligatorio; adjuntar el archivo es opcional."""
+    exige_venta(u)
+    try:
+        idl = sorted({int(x) for x in re.split(r"[,\s]+", ids) if x})
+    except ValueError:
+        raise HTTPException(422, "Equipos no validos")
+    if not idl or len(idl) > 500:
+        raise HTTPException(422, "Elige entre 1 y 500 equipos")
+    if tipo_doc not in DOC_TIPOS:
+        raise HTTPException(422, "Indica si el respaldo es factura o nota de venta")
+    folio_doc, cliente = txt(folio_doc), txt(cliente)[:120]
+    if len(folio_doc) < 2:
+        raise HTTPException(422, "Captura el folio de la factura o nota de venta")
+    d = _num(descuento_pct, "El descuento")
+    if d < 0 or d > 100:
+        raise HTTPException(422, "El descuento debe estar entre 0 y 100 %")
+    tope = await cfg_valor(db, "desc_max")
+    if u["rol"] not in ("admin", "gerente_comercial") and d > tope:
+        raise HTTPException(403, f"Los descuentos mayores a {tope:g} % los registra el gerente comercial")
+    rep = (await db.execute(select(func.count()).select_from(RehabEquipo).where(RehabEquipo.salida_ref == folio_doc, RehabEquipo.salida_tipo == tipo_doc,
+                                                                               RehabEquipo.estado.in_(("vendido", "salido")), RehabEquipo.venta_precio.is_not(None)))).scalar()
+    if rep:
+        raise HTTPException(409, f"Ya hay una venta activa con el folio {folio_doc}. Revisa el folio; si fue un error, cancela esa venta primero")
+    datos, mime = await _leer_doc(archivo, obligatorio=False)
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)).with_for_update())).scalars().all()
+    if len(eqs) != len(idl):
+        raise HTTPException(404, "Alguno de los equipos no existe")
+    ya = [e.folio for e in eqs if e.estado in ("vendido", "salido")]
+    if ya:
+        raise HTTPException(409, "Ya tienen salida: " + ", ".join(ya))
+    fuera = [e.folio for e in eqs if e.estado != "ubicado"]
+    if fuera:
+        raise HTTPException(409, "Solo se venden equipos ya recibidos y ubicados: " + ", ".join(fuera[:8]))
+    ahora_ = ahora()
+    apart = sorted({f"{txt(e.tarima_nombre) or e.folio} (apartada por {txt(e.apartado_por)} para {txt(e.apartado_cliente) or 'un cliente'}, hasta {e.apartado_hasta:%d/%m %H:%M})"
+                    for e in eqs if e.apartado_hasta and e.apartado_hasta > ahora_ and txt(e.apartado_por) != u["email"] and u["rol"] not in ("admin", "gerente_comercial")})
+    if apart:
+        raise HTTPException(409, "Hay equipos apartados por otra persona: " + "; ".join(apart[:4]))
+    sin_val = [e.folio for e in eqs if not _libre(e)]
+    if sin_val:
+        raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
+    sin_soc = [e.folio for e in eqs if not txt(e.unidad_negocio)]
+    if sin_soc:
+        raise HTTPException(409, "Asigna la sociedad (unidad de negocio) antes de vender: " + ", ".join(sin_soc[:8]))
+    soc = sorted({txt(e.unidad_negocio) for e in eqs if e.unidad_negocio})
+    if len(soc) > 1:
+        raise HTTPException(409, "Una factura o nota es de una sola sociedad; separa la venta por sociedad (" + ", ".join(soc) + ")")
+    precios = await _precios_lista(db)
+    sin_precio = sorted({f"{e.modelo or e.folio} ({e.grado})" for e in eqs if (txt(e.modelo), txt(e.grado)) not in precios})
+    if sin_precio:
+        raise HTTPException(409, "Comercial debe capturar el precio de lista de: " + ", ".join(sin_precio[:8]))
+    doc = None
+    if datos:
+        doc = RehabDocumento(tipo=tipo_doc, folio=folio_doc[:80], nombre=txt(archivo.filename or "documento")[:150], mime=mime, tam=len(datos), subido_por=u["email"], contenido=datos)
+        db.add(doc); await db.flush()
+    total = 0.0
+    for e in eqs:
+        lista = precios[(txt(e.modelo), txt(e.grado))]
+        final = round(lista * (1 - d / 100), 2)
+        total += final
+        ant = e.ubicacion
+        e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "vendido", "Venta", folio_doc[:80], u["email"], ahora()   # vendido: Almacen confirma la salida fisica
+        e.salida_doc_id, e.salida_tipo = (doc.id if doc else None), tipo_doc
+        e.venta_precio_lista, e.venta_descuento, e.venta_precio, e.venta_cliente = lista, d, final, cliente
+        e.apartado_por = e.apartado_cliente = e.apartado_hasta = e.apartado_en = None
+        _hist(db, e, u, "VENTA", f"{DOC_TIPOS[tipo_doc]} {folio_doc}; ${final:,.2f} (lista ${lista:,.2f}, desc {d:g}%){'; ' + cliente if cliente else ''}; estaba en {ant or '-'}")
+    await log(db, u["email"], "REHAB_VENTA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; total ${total:,.2f}; desc {d:g}%")
+    await db.commit()
+    return {"ok": True, "vendidos": len(eqs), "total": round(total, 2), "documento": doc.id if doc else None}
+
+
+@router.post("/venta/cancelar")
+async def venta_cancelar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Cancela una venta completa (por folio de factura/nota) y regresa sus equipos al inventario. Solo administrador o gerente comercial."""
+    if u["rol"] not in ("admin", "gerente_comercial"):
+        raise HTTPException(403, "Solo el administrador o el gerente comercial pueden cancelar una venta")
+    folio, tipo, motivo = txt(body.get("folio")), txt(body.get("tipo")), txt(body.get("motivo"))
+    if len(motivo) < 5:
+        raise HTTPException(422, "Escribe el motivo de la cancelacion")
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.salida_ref == folio, RehabEquipo.salida_tipo == tipo, RehabEquipo.estado == "vendido", RehabEquipo.venta_precio.is_not(None)))).scalars().all()
+    if not eqs:
+        ya = (await db.execute(select(func.count()).select_from(RehabEquipo).where(RehabEquipo.salida_ref == folio, RehabEquipo.salida_tipo == tipo, RehabEquipo.estado == "salido", RehabEquipo.venta_precio.is_not(None)))).scalar()
+        if ya:
+            raise HTTPException(409, "Esa venta ya salió físicamente de almacén; no se puede cancelar desde aquí")
+        raise HTTPException(404, "No hay una venta activa con ese folio")
+    mias = {txt(e.tarima) for e in eqs if e.tarima}
+    for ub in {e.ubicacion for e in eqs if e.ubicacion}:
+        otra = (await db.execute(select(RehabEquipo.tarima_nombre).where(RehabEquipo.estado == "ubicado", RehabEquipo.ubicacion == ub, RehabEquipo.tarima != "", RehabEquipo.tarima.notin_(mias or {""})).limit(1))).first()
+        if otra:
+            raise HTTPException(409, f"La ubicacion {ub} ya la ocupa la tarima {otra[0]}; reubica esa tarima antes de cancelar la venta")
+    for e in eqs:
+        _hist(db, e, u, "CANCELAR_VENTA", f"{DOC_TIPOS.get(tipo, tipo)} {folio} cancelada: {motivo}; regresa a {e.ubicacion or '-'}")
+        e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en, e.salida_doc_id, e.salida_tipo = "ubicado", None, None, None, None, None, None
+        e.venta_precio_lista = e.venta_descuento = e.venta_precio = e.venta_cliente = None
+    await log(db, u["email"], "REHAB_VENTA_CANCELADA", f"{len(eqs)} equipos; {DOC_TIPOS.get(tipo, tipo)} {folio}; {motivo}")
+    await db.commit()
+    return {"ok": True, "regresados": len(eqs)}
+
+
+@router.get("/ventas")
+async def ventas(db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Ventas registradas, agrupadas por folio de factura/nota (las 100 mas recientes)."""
+    exige_venta(u)
+    filas = (await db.execute(select(RehabEquipo.salida_ref, RehabEquipo.salida_tipo, func.max(RehabEquipo.salida_en), func.max(RehabEquipo.salida_por), func.max(RehabEquipo.venta_cliente),
+                                     func.max(RehabEquipo.venta_descuento), func.count(), func.sum(RehabEquipo.venta_precio_lista), func.sum(RehabEquipo.venta_precio), func.max(RehabEquipo.salida_doc_id),
+                                     func.sum(case((RehabEquipo.estado == "vendido", 1), else_=0)))
+                                .where(RehabEquipo.venta_precio.is_not(None)).group_by(RehabEquipo.salida_ref, RehabEquipo.salida_tipo)
+                                .order_by(func.max(RehabEquipo.salida_en).desc()).limit(100))).all()
+    return {"ventas": [{"folio": r[0], "tipo": r[1], "fecha": iso(r[2]), "usuario": r[3], "cliente": r[4] or "", "descuento": r[5] or 0, "equipos": r[6],
+                        "total_lista": round(r[7] or 0, 2), "total": round(r[8] or 0, 2), "documento": r[9], "por_entregar": int(r[10] or 0)} for r in filas]}
+
+
+
+
+# ───────────────────────── lista de precios (Comercial) ─────────────────────────
+_ODOO_DESC = {"t": 0, "d": {}}
+
+
+async def _descripciones(modelos):
+    """Descripcion oficial de Odoo por codigo (cache 10 min). Sin Odoo o sin coincidencia: se usa la de la relacion de Servicio."""
+    import time
+    from services import inv_odoo
+    if not inv_odoo.configurado():
+        return {}, False
+    if time.time() - _ODOO_DESC["t"] > 600 or any(inv_odoo.norm_sku(m) not in _ODOO_DESC["d"] and inv_odoo.norm_sku(m) not in _ODOO_DESC.setdefault("no", set()) for m in modelos):
+        try:
+            nuevo = await inv_odoo.descripciones_odoo(modelos)
+        except Exception:
+            return _ODOO_DESC["d"], False
+        _ODOO_DESC["d"].update(nuevo); _ODOO_DESC["t"] = time.time()
+        _ODOO_DESC["no"] = {inv_odoo.norm_sku(m) for m in modelos} - set(nuevo)
+    return _ODOO_DESC["d"], True
+
+
+async def _lista_precios(db, estado="ubicado", grado=""):
+    from services import inv_odoo
+    stmt = select(RehabEquipo.modelo, RehabEquipo.grado, func.count(), func.min(RehabEquipo.descripcion)).where(
+        RehabEquipo.estado == (estado if estado in ("ubicado", "por_recibir", "faltante") else "ubicado"), RehabEquipo.modelo != "").group_by(RehabEquipo.modelo, RehabEquipo.grado)
+    if norm_grado(grado):
+        stmt = stmt.where(RehabEquipo.grado == norm_grado(grado))
+    stmt = stmt.where(func.coalesce(RehabEquipo.validacion, "").in_(("", "validado")))     # lo pendiente de auditoria no se vende
+    filas = (await db.execute(stmt.order_by(RehabEquipo.modelo, RehabEquipo.grado))).all()
+    precios = {(txt(m), txt(g)): (pr, iso(en)) for m, g, pr, en in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio, RehabPrecio.actualizado_en))).all()}
+    desc, odoo_ok = await _descripciones([txt(f[0]) for f in filas])
+    efectivos = await _precios_lista(db)
+    out = []
+    for m, g, n, d_local in filas:
+        o = desc.get(inv_odoo.norm_sku(m))
+        out.append({"codigo": txt(m), "descripcion": o[1] if o and o[1] else txt(d_local), "en_odoo": bool(o), "cantidad": n, "clasificacion": txt(g),
+                    "clasificacion_txt": GRADO_TXT.get(g, ""), "precio": precios.get((txt(m), txt(g)), (None, ""))[0],
+                    "grupo": _grupo(d_local), "precio_efectivo": efectivos.get((txt(m), txt(g)))})
+    return out, odoo_ok
+
+
+@router.get("/lista-precios")
+async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Codigo, descripcion (Odoo), cantidad y clasificacion de lo cargado, con el precio de venta capturado."""
+    no_sy(u)
+    filas, odoo_ok = await _lista_precios(db, estado, grado)
+    return {"filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio_efectivo"] is None)}
+
+
+@router.put("/precios")
+async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """body: {items:[{codigo, clasificacion, precio}]}. precio vacio = quitar el precio."""
+    exige_comercial(u)
+    n, cambios = 0, []
+    for i in body.get("items") or []:
+        m, g = txt(i.get("codigo"))[:80], norm_grado(i.get("clasificacion"))
+        if not m or not g:
+            continue
+        raw = txt(i.get("precio")).replace(",", "").replace("$", "")
+        try:
+            pr = float(raw) if raw else None
+        except ValueError:
+            raise HTTPException(422, f"Precio no valido para {m} ({g}): {raw}")
+        if pr is not None and pr < 0:
+            raise HTTPException(422, f"El precio de {m} ({g}) no puede ser negativo")
+        r = await db.get(RehabPrecio, (m, g))
+        if not r:
+            if pr is None:
+                continue
+            r = RehabPrecio(modelo=m, grado=g); db.add(r)
+        if r.precio != pr:
+            cambios.append(f"{m} {g}: {'-' if r.precio is None else f'{r.precio:,.2f}'} -> {'quitado' if pr is None else f'{pr:,.2f}'}")
+        if r.precio != pr:
+            db.add(RehabPrecioHist(modelo=m, grado=g, anterior=r.precio, nuevo=pr, usuario=u["email"], fecha=ahora()))
+        r.precio, r.actualizado_por, r.actualizado_en = pr, u["email"], ahora()
+        n += 1
+    for c in cambios[:200]:
+        await log(db, u["email"], "REHAB_PRECIOS", c)
+    await db.commit()
+    return {"ok": True, "guardados": n}
+
+
+@router.get("/precios-grupo")
+async def precios_grupo(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Productos agrupados por descripcion y clasificacion: un precio por grupo aplica a todos sus codigos (los que tienen precio propio lo conservan)."""
+    no_sy(u)
+    filas, _ = await _lista_precios(db, estado, grado)
+    g = {}
+    for f in filas:
+        k = (f["grupo"], f["clasificacion"])
+        x = g.setdefault(k, {"grupo": f["grupo"], "descripcion": f["descripcion"], "clasificacion": f["clasificacion"], "codigos": 0, "cantidad": 0, "propios": 0, "sin_precio": 0})
+        x["codigos"] += 1; x["cantidad"] += f["cantidad"]
+        x["propios"] += 1 if f["precio"] is not None else 0
+        x["sin_precio"] += 1 if f["precio_efectivo"] is None else 0
+    gp = {(a, b): pr for a, b, pr in (await db.execute(select(RehabPrecioGrupo.grupo, RehabPrecioGrupo.grado, RehabPrecioGrupo.precio))).all()}
+    out = [{**x, "precio": gp.get((x["grupo"], x["clasificacion"]))} for x in g.values() if x["grupo"]]
+    out.sort(key=lambda x: (-x["sin_precio"], x["descripcion"], x["clasificacion"]))
+    return {"grupos": out}
+
+
+@router.put("/precios-grupo")
+async def precios_grupo_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """body: {items:[{grupo, clasificacion, precio}]}. precio vacio = quitar el precio del grupo."""
+    exige_comercial(u)
+    n = 0
+    for i in body.get("items") or []:
+        gr, g = _grupo(i.get("grupo")), norm_grado(i.get("clasificacion"))
+        if not gr or not g:
+            continue
+        raw = txt(i.get("precio")).replace(",", "").replace("$", "")
+        try:
+            pr = float(raw) if raw else None
+        except ValueError:
+            raise HTTPException(422, f"Precio no valido para {gr} ({g}): {raw}")
+        if pr is not None and pr < 0:
+            raise HTTPException(422, "El precio no puede ser negativo")
+        r = await db.get(RehabPrecioGrupo, (gr, g))
+        if not r:
+            if pr is None:
+                continue
+            r = RehabPrecioGrupo(grupo=gr, grado=g); db.add(r)
+        if r.precio != pr:
+            db.add(RehabPrecioHist(modelo=("[grupo] " + gr)[:80], grado=g, anterior=r.precio, nuevo=pr, usuario=u["email"], fecha=ahora()))
+            await log(db, u["email"], "REHAB_PRECIOS", f"grupo {gr} {g}: {'-' if r.precio is None else f'{r.precio:,.2f}'} -> {'quitado' if pr is None else f'{pr:,.2f}'}")
+        r.precio, r.actualizado_por, r.actualizado_en = pr, u["email"], ahora()
+        n += 1
+    await db.commit()
+    return {"ok": True, "guardados": n}
+
+
+@router.get("/precios/historial")
+async def precios_historial(q: str = "", limite: int = 300, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Cambios de precio con fecha y usuario (por codigo o por grupo)."""
+    no_sy(u)
+    stmt = select(RehabPrecioHist).order_by(RehabPrecioHist.fecha.desc()).limit(max(1, min(int(limite), 1000)))
+    if txt(q):
+        stmt = stmt.where(RehabPrecioHist.modelo.ilike(f"%{txt(q)}%"))
+    return {"cambios": [{"fecha": iso(h.fecha), "modelo": h.modelo, "clasificacion": h.grado, "anterior": h.anterior, "nuevo": h.nuevo, "usuario": h.usuario}
+                        for h in (await db.execute(stmt)).scalars()]}
+
+
+@router.get("/lista-precios/exportar")
+async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Excel: Codigo, Descripcion, Cantidad, Clasificacion, Precio de venta (en amarillo; Comercial lo llena y se puede volver a cargar)."""
+    no_sy(u)
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    filas, _ = await _lista_precios(db, estado, grado)
+    wb = Workbook(); ws = wb.active; ws.title = "Lista de precios"
+    ws.append(["Codigo", "Descripcion", "Cantidad", "Clasificacion", "Precio de venta"])
+    for f in filas:
+        ws.append([f["codigo"], f["descripcion"], f["cantidad"], f["clasificacion"], f["precio"]])
+    for c in ws[1]:
+        c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F"), Alignment(vertical="center")
+    for r in range(2, ws.max_row + 1):
+        ws.cell(r, 5).fill = PatternFill("solid", fgColor="FFF2B3"); ws.cell(r, 5).number_format = '"$"#,##0.00'
+    for col, w in (("A", 18), ("B", 52), ("C", 10), ("D", 15), ("E", 16)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    g = wb.create_sheet("Clasificacion")
+    g.append(["Clasificacion", "Que significa"])
+    for k in GRADOS:
+        g.append([k, GRADO_TXT[k]])
+    g.column_dimensions["B"].width = 60
+    b = io.BytesIO(); wb.save(b)
+    return Response(b.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="lista_precios_rehabilitados.xlsx"'})
+
+
+@router.post("/precios/importar")
+async def precios_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Carga los precios que Comercial lleno en el Excel exportado (columnas Codigo, Clasificacion, Precio de venta)."""
+    exige_comercial(u)
+    from openpyxl import load_workbook
+    try:
+        ws = load_workbook(io.BytesIO(await archivo.read()), data_only=True, read_only=True).worksheets[0]
+    except Exception:
+        raise HTTPException(422, "No pude abrir el Excel. Usa el archivo descargado de la lista de precios (.xlsx)")
+    filas = list(ws.iter_rows(values_only=True))
+    if not filas:
+        raise HTTPException(422, "El archivo esta vacio")
+    cab = [_h(c) for c in filas[0]]
+    try:
+        ic, ig, ip = cab.index("codigo"), cab.index("clasificacion"), next(i for i, c in enumerate(cab) if c.startswith("precio"))
+    except (ValueError, StopIteration):
+        raise HTTPException(422, "Faltan columnas: Codigo, Clasificacion y Precio de venta")
+    items, ignoradas = [], 0
+    for r in filas[1:]:
+        if not txt(r[ic] if ic < len(r) else "") or r[ip] is None or txt(r[ip]) == "":
+            ignoradas += 1; continue
+        items.append({"codigo": r[ic], "clasificacion": r[ig], "precio": r[ip]})
+    r = await precios_guardar({"items": items}, db, u)
+    return {**r, "sin_precio_en_archivo": ignoradas}
+
+
+
+
+@router.get("/documentos/{did}")
+async def documento(did: str, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    d = await db.get(RehabDocumento, did)
+    if not d:
+        raise HTTPException(404, "Documento no encontrado")
+    return Response(d.contenido, media_type=d.mime, headers={"Content-Disposition": f'inline; filename="{re.sub(r"[^A-Za-z0-9._-]", "_", d.nombre or "documento")}"', "Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/documentos/{did}/info")
+async def documento_info(did: str, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    d = await db.get(RehabDocumento, did)
+    if not d:
+        raise HTTPException(404, "Documento no encontrado")
+    return {"id": d.id, "tipo": d.tipo, "tipo_txt": DOC_TIPOS.get(d.tipo, ""), "folio": txt(d.folio), "nombre": txt(d.nombre), "mime": d.mime, "tam": d.tam, "subido_por": txt(d.subido_por), "subido_en": iso(d.subido_en)}
+
+

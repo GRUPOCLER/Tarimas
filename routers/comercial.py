@@ -39,7 +39,7 @@ def _libre(e) -> bool:
 async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Tarimas ofertadas = equipos ubicados y validados, grado A-C/AA, con unidad de negocio y con precio de lista en TODOS sus equipos.
     Lo que no cumple se enlista aparte (solo para Comercial) con la razon, para completarlo."""
-    from routers.rehab import _precios_lista
+    from routers.comercial_venta import _precios_lista
     precios = await _precios_lista(db)
     eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado").order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id))).scalars() if _libre(e)]
     por, sueltos = defaultdict(list), []
@@ -124,7 +124,7 @@ async def _tarima_equipos(db, clave):
 
 @router.get("/config")
 async def config_leer(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
-    from routers.rehab import cfg_valor
+    from routers.comercial_venta import cfg_valor
     return {"desc_max": await cfg_valor(db, "desc_max"), "apartado_dias": int(await cfg_valor(db, "apartado_dias")), "apartado_max": APARTADO_DIAS,
             "puede_editar": u["rol"] in ("admin", "gerente_comercial")}
 
@@ -160,7 +160,7 @@ async def apartar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depe
     No se factura ni se mueve nada: al vencer vuelve sola a estar ofertada."""
     clave, cliente = txt(body.get("tarima")), txt(body.get("cliente"))[:120]
     try:
-        from routers.rehab import cfg_valor
+        from routers.comercial_venta import cfg_valor
         dias = int(body.get("dias") or await cfg_valor(db, "apartado_dias"))
     except (TypeError, ValueError):
         raise HTTPException(422, "Días no válidos")
@@ -211,7 +211,7 @@ async def pendientes(db: AsyncSession = Depends(get_db), u: dict = Depends(get_u
     Sin precio no se pueden ofertar ni vender."""
     if u["rol"] not in GERENCIA:
         return {"visible": False, "total": 0, "equipos": 0, "por_llegar": 0, "tarimas": 0, "filas": []}
-    from routers.rehab import _precios_lista
+    from routers.comercial_venta import _precios_lista
     precios = await _precios_lista(db)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.estado.in_(("ubicado", "por_recibir"))))).scalars().all()
     ahora = datetime.now()

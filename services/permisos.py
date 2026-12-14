@@ -23,7 +23,8 @@ ROLES_INFO = {
     "sy":          "Servicio y Garantia: carga la relacion de equipos rehabilitados con su unidad de negocio y registra las ventas",
     "almacen":     "Jefe de almacen: valida lo que llega, toma evidencia, asigna ubicacion y da las salidas con factura",
     "gerente_comercial": "Gerente comercial: igual que Comercial y autoriza la cancelacion de ventas de rehabilitados",
-    "comercial":   "Comercial: consulta el stock de rehabilitados y captura los precios de venta",
+    "comercial":   "Comercial: captura precios, aparta y vende rehabilitados",
+    "garantias":   "Servicio y Garantia (ventas): ve las ofertas y registra ventas de rehabilitados, sin ver la lista de precios",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
 }
 
@@ -45,13 +46,13 @@ MODULOS = {
     },
     "rehab": {
         "nombre": "Rehabilitados", "ruta": "/rehabilitados", "disponible": True,
-        "desc": "Equipos rehabilitados: carga por Servicio, recepcion y ubicacion en almacen, salidas con factura y precios de Comercial",
-        "roles": ["sy", "almacen", "comercial", "gerente_comercial", "auditor"],
+        "desc": "Ingreso de equipos rehabilitados: carga por Servicio, validacion, recepcion y ubicacion en almacen, inventario y salida fisica de lo vendido",
+        "roles": ["sy", "almacen", "auditor"],
     },
     "comercial": {
         "nombre": "Ventas y Seguimiento", "ruta": "/comercial", "disponible": True,
-        "desc": "Ofertas y precios de rehabilitados, ventas, rastreo de OV de Refacciones y seguimiento de guias de paqueteria",
-        "roles": ["vendedor", "comercial", "gerente_comercial"],
+        "desc": "Precios, ofertas y venta de rehabilitados; rastreo de OV de Refacciones y seguimiento de guias de paqueteria",
+        "roles": ["vendedor", "comercial", "gerente_comercial", "garantias"],
     },
     "portal_ov": {
         "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
@@ -75,8 +76,10 @@ async def modulos_de(db: AsyncSession, u: Usuario) -> dict:
     mods = {m.modulo: m.rol for m in r.scalars() if m.modulo in MODULOS}
     if mods.get("inventario") == "auditor" and "rehab" not in mods:
         mods["rehab"] = "auditor"      # los auditores de Inventario tambien son testigos de la recepcion de rehabilitados
-    if mods.get("rehab") in ("comercial", "gerente_comercial") and "comercial" not in mods:
-        mods["comercial"] = mods["rehab"]   # lo comercial de Rehabilitados vive ahora en Ventas y Seguimiento
+    if mods.get("rehab") in ("comercial", "gerente_comercial"):
+        mods.setdefault("comercial", mods.pop("rehab"))   # lo comercial de Rehabilitados vive ahora en Ventas y Seguimiento
+    if mods.get("rehab") == "sy":
+        mods.setdefault("comercial", "garantias")         # Servicio y Garantia a veces registra ventas: ve Ofertas y Venta
     return mods
 
 async def usuario_actual(authorization: str = Header(None), db: AsyncSession = Depends(get_db)):

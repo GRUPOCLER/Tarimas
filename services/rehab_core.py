@@ -69,7 +69,7 @@ def espacios(tarimas, sueltos):
 async def ocupacion_rehab(db):
     """{codigo_ubicacion: {"esp": espacios usados, "grados": {..}, "n": equipos}} con los equipos ya ubicados."""
     t, s, g, n = defaultdict(set), defaultdict(int), defaultdict(set), defaultdict(int)
-    for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado"))).scalars():
+    for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado.in_(("ubicado", "vendido"))))).scalars():   # lo vendido sigue ocupando su lugar hasta que Almacen confirma la salida
         c = txt(e.ubicacion)
         if not c:
             continue

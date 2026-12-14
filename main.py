@@ -10,7 +10,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import comercial, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
+from routers import comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -27,7 +27,7 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE ov_cajas ADD COLUMN IF NOT EXISTS reimpresion_libre BOOLEAN DEFAULT false"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS ubicacion_prevista VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS id_carga VARCHAR(90)"))
-        for col, tipo in (("apartado_por", "VARCHAR(120)"), ("apartado_cliente", "VARCHAR(120)"), ("apartado_hasta", "TIMESTAMP"), ("apartado_en", "TIMESTAMP")):
+        for col, tipo in (("apartado_por", "VARCHAR(120)"), ("apartado_cliente", "VARCHAR(120)"), ("apartado_hasta", "TIMESTAMP"), ("apartado_en", "TIMESTAMP"), ("entregado_en", "TIMESTAMP"), ("entregado_por", "VARCHAR(120)")):
             await conn.execute(text(f"ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS {col} {tipo}"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rehab_equipos_id_carga ON rehab_equipos (id_carga)"))
         for col, tipo in (("origen_tipo", "VARCHAR(20)"), ("origen_folio", "VARCHAR(80)"), ("unidad_negocio", "VARCHAR(60)"), ("salida_doc_id", "VARCHAR(12)"), ("salida_tipo", "VARCHAR(20)"), ("validacion", "VARCHAR(12)"), ("validado_por", "VARCHAR(60)"), ("validado_en", "TIMESTAMP"), ("validacion_nota", "VARCHAR(300)"), ("venta_precio_lista", "DOUBLE PRECISION"), ("venta_descuento", "DOUBLE PRECISION"), ("venta_precio", "DOUBLE PRECISION"), ("venta_cliente", "VARCHAR(120)")):
@@ -257,6 +257,7 @@ app.include_router(acomodo.router, prefix="/api/acomodo", tags=["acomodo"])
 app.include_router(recepcion.router, prefix="/api/recepcion", tags=["recepcion"])
 app.include_router(guias.router, prefix="/api/guias", tags=["guias"])
 app.include_router(comercial.router, prefix="/api/comercial", tags=["comercial"])
+app.include_router(comercial_venta.router, prefix="/api/comercial", tags=["comercial"])
 app.include_router(rehab.router, prefix="/api/rehab", tags=["rehab"])
 
 @app.get("/")
