@@ -1001,7 +1001,7 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     if d < 0 or d > 100:
         raise HTTPException(422, "El descuento debe estar entre 0 y 100 %")
     datos, mime = await _leer_doc(archivo, obligatorio=False)
-    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)))).scalars().all()
+    eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)).with_for_update())).scalars().all()
     if len(eqs) != len(idl):
         raise HTTPException(404, "Alguno de los equipos no existe")
     ya = [e.folio for e in eqs if e.estado == "salido"]
