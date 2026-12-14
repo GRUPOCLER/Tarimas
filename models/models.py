@@ -884,6 +884,15 @@ class OVRecepcionLinea(Base):
     nota         = Column(String(200))
 
 
+class RehabConfig(Base):
+    """Reglas de venta que administra el gerente comercial (tope de descuento, dias de apartado)."""
+    __tablename__ = "rehab_config"
+    clave           = Column(String(40), primary_key=True)
+    valor           = Column(Float)
+    actualizado_por = Column(String(120))
+    actualizado_en  = Column(DateTime)
+
+
 class RehabPrecio(Base):
     """Precio de venta que captura Comercial por codigo de producto y clasificacion (grado) de rehabilitados."""
     __tablename__ = "rehab_precios"

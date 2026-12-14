@@ -15,7 +15,8 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEquipo, GuiaEnvio, Usuario
+from datetime import datetime as _dt
+from models.models import RehabEquipo, GuiaEnvio, Usuario, RehabConfig
 from routers.guias import guias_de, norm
 from routers.portal_ov import _ov_por_num, _limite
 from routers.seguimiento import armar_seguimiento
@@ -121,13 +122,46 @@ async def _tarima_equipos(db, clave):
     return eqs
 
 
+@router.get("/config")
+async def config_leer(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    from routers.rehab import cfg_valor
+    return {"desc_max": await cfg_valor(db, "desc_max"), "apartado_dias": int(await cfg_valor(db, "apartado_dias")), "apartado_max": APARTADO_DIAS,
+            "puede_editar": u["rol"] in ("admin", "gerente_comercial")}
+
+
+@router.put("/config")
+async def config_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Reglas de venta: solo el gerente comercial (o admin)."""
+    if u["rol"] not in ("admin", "gerente_comercial"):
+        raise HTTPException(403, "Estas reglas las administra el gerente comercial")
+    try:
+        desc, dias = float(body.get("desc_max")), int(body.get("apartado_dias"))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Captura números válidos")
+    if not 0 <= desc <= 100:
+        raise HTTPException(422, "El tope de descuento debe estar entre 0 y 100 %")
+    if not 1 <= dias <= APARTADO_DIAS:
+        raise HTTPException(422, f"Los días de apartado deben estar entre 1 y {APARTADO_DIAS}")
+    from routers.inventario import log
+    for k, v in (("desc_max", desc), ("apartado_dias", float(dias))):
+        r = await db.get(RehabConfig, k)
+        if not r:
+            r = RehabConfig(clave=k); db.add(r)
+        if r.valor != v:
+            await log(db, _correo(u), "REHAB_CONFIG", f"{k}: {r.valor} -> {v}")
+        r.valor, r.actualizado_por, r.actualizado_en = v, _correo(u), _dt.now()
+    await db.commit()
+    return {"ok": True}
+
+
 @router.post("/apartar")
 async def apartar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Aparta una tarima ofertada para un cliente por unos dias. Mientras dure, nadie mas la vende (salvo gerente comercial o admin).
     No se factura ni se mueve nada: al vencer vuelve sola a estar ofertada."""
     clave, cliente = txt(body.get("tarima")), txt(body.get("cliente"))[:120]
     try:
-        dias = int(body.get("dias") or 3)
+        from routers.rehab import cfg_valor
+        dias = int(body.get("dias") or await cfg_valor(db, "apartado_dias"))
     except (TypeError, ValueError):
         raise HTTPException(422, "Días no válidos")
     if len(cliente) < 3:

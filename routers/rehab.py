@@ -8,7 +8,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio, RehabDocumento
+from models.models import RehabEnvio, RehabEquipo, RehabHistorial, RehabFoto, RehabPrecio, RehabDocumento, RehabConfig
 from routers.inventario import log, archivo_csv
 from services.permisos import usuario_actual
 from routers.acomodo import cargar_cfg, resolver_nivel, ubs_visibles, capacidad, ocupadas_por_ubicacion, _rack_num
@@ -56,7 +56,12 @@ def _libre(e):
     """Un equipo se puede vender/dar salida/poner en lista de precios si ya lo valido un auditor (o es anterior al control)."""
     return txt(e.validacion) in ("", "validado")
 MAX_FILAS = 3000
-DESC_MAX = float(os.getenv("DESC_MAX_COMERCIAL", "10"))   # % maximo que registra Comercial; arriba de eso lo hace el gerente comercial
+CFG_DEFECTO = {"desc_max": float(os.getenv("DESC_MAX_COMERCIAL", "10")), "apartado_dias": 5.0}   # el gerente comercial los cambia en Ventas y Seguimiento
+
+
+async def cfg_valor(db, clave):
+    r = await db.get(RehabConfig, clave)
+    return r.valor if r and r.valor is not None else CFG_DEFECTO[clave]
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
 COLUMNAS = [        # lo que lleva la plantilla; Servicio solo llena esto
@@ -1001,8 +1006,9 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     d = _num(descuento_pct, "El descuento")
     if d < 0 or d > 100:
         raise HTTPException(422, "El descuento debe estar entre 0 y 100 %")
-    if u["rol"] not in ("admin", "gerente_comercial") and d > DESC_MAX:
-        raise HTTPException(403, f"Los descuentos mayores a {DESC_MAX:g} % los registra el gerente comercial")
+    tope = await cfg_valor(db, "desc_max")
+    if u["rol"] not in ("admin", "gerente_comercial") and d > tope:
+        raise HTTPException(403, f"Los descuentos mayores a {tope:g} % los registra el gerente comercial")
     rep = (await db.execute(select(func.count()).select_from(RehabEquipo).where(RehabEquipo.salida_ref == folio_doc, RehabEquipo.salida_tipo == tipo_doc,
                                                                                RehabEquipo.estado == "salido", RehabEquipo.venta_precio.is_not(None)))).scalar()
     if rep:
