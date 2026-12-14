@@ -150,10 +150,10 @@ async def rastrear_ov(num: str, db: AsyncSession = Depends(get_db), u: dict = De
 RASTREO = {
     "FEDEX": ("https://www.fedex.com/fedextrack/?trknbr={g}", True),
     "DHL": ("https://www.dhl.com/mx-es/home/tracking/tracking-express.html?submit=1&tracking-id={g}", True),
-    "ESTAFETA": ("https://www.estafeta.com/Herramientas/Rastreo", False),
+    "ESTAFETA": ("https://www.estafeta.com/rastrear-envio?rastreo=true", False),
     "PAQUETEXPRESS": ("https://www.paquetexpress.com.mx/rastreo", False),
     "TRESGUERRAS": ("https://www.tresguerras.com.mx/3G/tracking.php", False),
-    "CASTORES": ("https://www.castores.com.mx/", False),
+    "CASTORES": ("https://www.castores.com.mx/rastrear.html?guide_numbers={g}", True),
 }
 
 
