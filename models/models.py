@@ -809,6 +809,10 @@ class RehabEquipo(Base):
     venta_descuento = Column(Float)                                # % de descuento aplicado en la venta
     venta_precio   = Column(Float)                                 # precio final cobrado por este equipo
     venta_cliente  = Column(String(120))
+    apartado_por     = Column(String(120))                         # quien aparto la tarima (correo)
+    apartado_cliente = Column(String(120))
+    apartado_hasta   = Column(DateTime)                             # vigencia: pasada esa fecha deja de contar
+    apartado_en      = Column(DateTime)
     id_carga       = Column(String(90), index=True)                # ID unico de carga: reimportar el mismo ID actualiza en vez de duplicar
     ubicacion_prevista = Column(String(60))                        # ubicacion que trae la relacion de Servicio/almacen (precarga); se confirma al recibir
     motivo         = Column(String(200))                           # si la ubicacion no es la sugerida

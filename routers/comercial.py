@@ -3,7 +3,9 @@
 - Rastreo de OV (por ahora solo Refacciones), con el mismo avance que el portal de OV.
 - Guias de paqueteria capturadas en la hoja de Embarques, como tracking.
 Todo es lectura: no modifica rehabilitados, Odoo ni SAP."""
+import os
 import re
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -13,7 +15,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import RehabEquipo, GuiaEnvio
+from models.models import RehabEquipo, GuiaEnvio, Usuario
 from routers.guias import guias_de, norm
 from routers.portal_ov import _ov_por_num, _limite
 from routers.seguimiento import armar_seguimiento
@@ -23,6 +25,7 @@ from services.rehab_core import GRADOS
 
 router = APIRouter()
 get_user = acceso_modulo("comercial")
+APARTADO_DIAS = int(os.getenv("APARTADO_DIAS_MAX", "7"))        # vigencia maxima de un apartado
 GERENCIA = ("admin", "comercial", "gerente_comercial")      # ven listados completos; el vendedor busca por numero exacto
 
 
@@ -64,6 +67,7 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         return r
 
     qn, gq, uq = txt(q).lower(), txt(grado).upper(), txt(unidad).lower()
+    ahora_ = datetime.now()
 
     def pasa(lista):
         if gq and not any(txt(e.grado) == gq for e in lista):
@@ -83,7 +87,10 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         if rz:
             no_ofertadas.append({"tarima": clave, "nombre": nombre, "equipos": len(lista), "razones": rz})
             continue
-        tarimas.append({"tarima": clave, "nombre": nombre, "equipos": len(lista), "ubicaciones": sorted({txt(e.ubicacion) for e in lista if e.ubicacion}),
+        ap = next((e for e in lista if e.apartado_hasta and e.apartado_hasta > ahora_), None)
+        apartada = {"por": txt(ap.apartado_por), "cliente": txt(ap.apartado_cliente), "hasta": ap.apartado_hasta.strftime("%Y-%m-%d %H:%M"),
+                    "mia": txt(ap.apartado_por) == _correo(u)} if ap else None
+        tarimas.append({"apartada": apartada, "tarima": clave, "nombre": nombre, "equipos": len(lista), "ubicaciones": sorted({txt(e.ubicacion) for e in lista if e.ubicacion}),
                         "unidades": sorted({txt(e.unidad_negocio) for e in lista}), "grados": sorted({txt(e.grado) for e in lista}, key=lambda g: GRADOS.index(g) if g in GRADOS else 9),
                         "partidas": ps, "total": round(sum(p["subtotal"] for p in ps), 2)})
     vendibles = [e for e in sueltos if pasa([e]) and txt(e.grado) != "D" and txt(e.unidad_negocio) and precios.get((txt(e.modelo), txt(e.grado))) is not None]
@@ -96,11 +103,72 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         p["ubicaciones"] = sorted(ubic[(p["modelo"], p["grado"])])
     tarimas.sort(key=lambda t: t["nombre"])
     out = {"tarimas": tarimas, "sueltos": sp,
-           "totales": {"tarimas": len(tarimas), "equipos": sum(t["equipos"] for t in tarimas), "valor": round(sum(t["total"] for t in tarimas), 2),
+           "totales": {"apartadas": sum(1 for t in tarimas if t["apartada"]), "tarimas": len(tarimas), "equipos": sum(t["equipos"] for t in tarimas), "valor": round(sum(t["total"] for t in tarimas), 2),
                        "sueltos": sum(p["cantidad"] for p in sp), "valor_sueltos": round(sum(p["subtotal"] for p in sp), 2)}}
     if u["rol"] in GERENCIA:
         out["no_ofertadas"] = no_ofertadas
     return out
+
+
+def _correo(u) -> str:
+    return txt(u.get("sub")).lower()
+
+
+async def _tarima_equipos(db, clave):
+    eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado", RehabEquipo.tarima == clave).with_for_update())).scalars() if _libre(e)]
+    if not eqs:
+        raise HTTPException(404, "Esa tarima ya no está disponible en almacén")
+    return eqs
+
+
+@router.post("/apartar")
+async def apartar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Aparta una tarima ofertada para un cliente por unos dias. Mientras dure, nadie mas la vende (salvo gerente comercial o admin).
+    No se factura ni se mueve nada: al vencer vuelve sola a estar ofertada."""
+    clave, cliente = txt(body.get("tarima")), txt(body.get("cliente"))[:120]
+    try:
+        dias = int(body.get("dias") or 3)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Días no válidos")
+    if len(cliente) < 3:
+        raise HTTPException(422, "Escribe el cliente para el que se aparta")
+    if not 1 <= dias <= APARTADO_DIAS:
+        raise HTTPException(422, f"El apartado dura entre 1 y {APARTADO_DIAS} días")
+    eqs = await _tarima_equipos(db, clave)
+    ahora_ = datetime.now()
+    ya = next((e for e in eqs if e.apartado_hasta and e.apartado_hasta > ahora_ and txt(e.apartado_por) != _correo(u)), None)
+    if ya and u["rol"] not in ("admin", "gerente_comercial"):
+        raise HTTPException(409, f"Ya está apartada por {txt(ya.apartado_por)} para {txt(ya.apartado_cliente) or 'otro cliente'} hasta {ya.apartado_hasta:%d/%m %H:%M}")
+    hasta = ahora_ + timedelta(days=dias)
+    for e in eqs:
+        e.apartado_por, e.apartado_cliente, e.apartado_hasta, e.apartado_en = _correo(u), cliente, hasta, ahora_
+    from routers.rehab import _hist
+    from routers.inventario import log
+    for e in eqs:
+        _hist(db, e, {**u, "email": _correo(u)}, "APARTADO", f"Apartada para {cliente} hasta {hasta:%d/%m/%Y %H:%M}")
+    await log(db, _correo(u), "REHAB_APARTADO", f"{len(eqs)} equipos; tarima {clave}; {cliente}; {dias} día(s)")
+    await db.commit()
+    return {"ok": True, "equipos": len(eqs), "hasta": hasta.strftime("%Y-%m-%d %H:%M")}
+
+
+@router.post("/apartar/liberar")
+async def liberar_apartado(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    clave = txt(body.get("tarima"))
+    eqs = await _tarima_equipos(db, clave)
+    ahora_ = datetime.now()
+    act = [e for e in eqs if e.apartado_hasta and e.apartado_hasta > ahora_]
+    if not act:
+        raise HTTPException(404, "Esa tarima no tiene un apartado vigente")
+    if txt(act[0].apartado_por) != _correo(u) and u["rol"] not in ("admin", "gerente_comercial"):
+        raise HTTPException(403, "Solo quien apartó, el gerente comercial o el administrador pueden liberarla")
+    from routers.rehab import _hist
+    from routers.inventario import log
+    for e in act:
+        _hist(db, e, {**u, "email": _correo(u)}, "APARTADO", "Apartado liberado")
+        e.apartado_por = e.apartado_cliente = e.apartado_hasta = e.apartado_en = None
+    await log(db, _correo(u), "REHAB_APARTADO_LIBERADO", f"tarima {clave}")
+    await db.commit()
+    return {"ok": True}
 
 
 @router.get("/pendientes")
@@ -186,6 +254,24 @@ def _guia(g: GuiaEnvio) -> dict:
             "rastreo": _rastreo(g.paqueteria, g.guia), "_f": f or datetime.min}
 
 
+def _tokens(s) -> set:
+    t = unicodedata.normalize("NFD", txt(s).lower())
+    return {w for w in re.split(r"[^a-z0-9]+", "".join(c for c in t if unicodedata.category(c) != "Mn")) if len(w) > 1}
+
+
+def _mismo_nombre(a, b) -> bool:
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) >= min(2, len(ta), len(tb))
+
+
+async def _mi_nombre(db, u) -> str:
+    c = txt(u.get("sub"))
+    r = (await db.execute(select(Usuario).where((func.lower(Usuario.usuario) == c.lower()) | (func.lower(Usuario.email) == c.lower())))).scalars().first()
+    return txt(r.nombre_display) if r else ""
+
+
 @router.get("/guias/buscar")
 async def guias_buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Busqueda exacta por OV, factura, entrega o numero de guia (lo que usa el vendedor)."""
@@ -200,10 +286,16 @@ async def guias_buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Dep
     for g in [*rs, *por_ov]:
         if g.id not in vistos:
             vistos.add(g.id); out.append(_guia(g))
+    ocultas = 0
+    if u["rol"] == "vendedor":      # el vendedor solo ve las guias donde el vendedor de la hoja es el (por nombre)
+        mi = await _mi_nombre(db, u)
+        antes = len(out)
+        out = [g for g in out if _mismo_nombre(mi, g["vendedor"])]
+        ocultas = antes - len(out)
     out.sort(key=lambda g: g["_f"], reverse=True)
     for g in out:
         g.pop("_f")
-    return {"guias": out}
+    return {"guias": out, "ocultas": ocultas}
 
 
 @router.get("/guias")

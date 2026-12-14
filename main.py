@@ -27,6 +27,8 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE ov_cajas ADD COLUMN IF NOT EXISTS reimpresion_libre BOOLEAN DEFAULT false"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS ubicacion_prevista VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS id_carga VARCHAR(90)"))
+        for col, tipo in (("apartado_por", "VARCHAR(120)"), ("apartado_cliente", "VARCHAR(120)"), ("apartado_hasta", "TIMESTAMP"), ("apartado_en", "TIMESTAMP")):
+            await conn.execute(text(f"ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS {col} {tipo}"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rehab_equipos_id_carga ON rehab_equipos (id_carga)"))
         for col, tipo in (("origen_tipo", "VARCHAR(20)"), ("origen_folio", "VARCHAR(80)"), ("unidad_negocio", "VARCHAR(60)"), ("salida_doc_id", "VARCHAR(12)"), ("salida_tipo", "VARCHAR(20)"), ("validacion", "VARCHAR(12)"), ("validado_por", "VARCHAR(60)"), ("validado_en", "TIMESTAMP"), ("validacion_nota", "VARCHAR(300)"), ("venta_precio_lista", "DOUBLE PRECISION"), ("venta_descuento", "DOUBLE PRECISION"), ("venta_precio", "DOUBLE PRECISION"), ("venta_cliente", "VARCHAR(120)")):
             await conn.execute(text(f"ALTER TABLE rehab_equipos ADD COLUMN IF NOT EXISTS {col} {tipo}"))

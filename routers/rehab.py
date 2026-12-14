@@ -56,6 +56,7 @@ def _libre(e):
     """Un equipo se puede vender/dar salida/poner en lista de precios si ya lo valido un auditor (o es anterior al control)."""
     return txt(e.validacion) in ("", "validado")
 MAX_FILAS = 3000
+DESC_MAX = float(os.getenv("DESC_MAX_COMERCIAL", "10"))   # % maximo que registra Comercial; arriba de eso lo hace el gerente comercial
 
 # columnas de la plantilla y sus nombres alternos (el Excel de Servicio puede venir con otros encabezados)
 COLUMNAS = [        # lo que lleva la plantilla; Servicio solo llena esto
@@ -1000,6 +1001,12 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     d = _num(descuento_pct, "El descuento")
     if d < 0 or d > 100:
         raise HTTPException(422, "El descuento debe estar entre 0 y 100 %")
+    if u["rol"] not in ("admin", "gerente_comercial") and d > DESC_MAX:
+        raise HTTPException(403, f"Los descuentos mayores a {DESC_MAX:g} % los registra el gerente comercial")
+    rep = (await db.execute(select(func.count()).select_from(RehabEquipo).where(RehabEquipo.salida_ref == folio_doc, RehabEquipo.salida_tipo == tipo_doc,
+                                                                               RehabEquipo.estado == "salido", RehabEquipo.venta_precio.is_not(None)))).scalar()
+    if rep:
+        raise HTTPException(409, f"Ya hay una venta activa con el folio {folio_doc}. Revisa el folio; si fue un error, cancela esa venta primero")
     datos, mime = await _leer_doc(archivo, obligatorio=False)
     eqs = (await db.execute(select(RehabEquipo).where(RehabEquipo.id.in_(idl)).with_for_update())).scalars().all()
     if len(eqs) != len(idl):
@@ -1010,6 +1017,11 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     fuera = [e.folio for e in eqs if e.estado != "ubicado"]
     if fuera:
         raise HTTPException(409, "Solo se venden equipos ya recibidos y ubicados: " + ", ".join(fuera[:8]))
+    ahora_ = ahora()
+    apart = sorted({f"{txt(e.tarima_nombre) or e.folio} (apartada por {txt(e.apartado_por)} para {txt(e.apartado_cliente) or 'un cliente'}, hasta {e.apartado_hasta:%d/%m %H:%M})"
+                    for e in eqs if e.apartado_hasta and e.apartado_hasta > ahora_ and txt(e.apartado_por) != u["email"] and u["rol"] not in ("admin", "gerente_comercial")})
+    if apart:
+        raise HTTPException(409, "Hay equipos apartados por otra persona: " + "; ".join(apart[:4]))
     sin_val = [e.folio for e in eqs if not _libre(e)]
     if sin_val:
         raise HTTPException(409, "Aun no los valida auditoria (no se pueden vender): " + ", ".join(sin_val[:8]))
@@ -1036,6 +1048,7 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
         e.estado, e.salida_motivo, e.salida_ref, e.salida_por, e.salida_en = "salido", "Venta", folio_doc[:80], u["email"], ahora()
         e.salida_doc_id, e.salida_tipo = (doc.id if doc else None), tipo_doc
         e.venta_precio_lista, e.venta_descuento, e.venta_precio, e.venta_cliente = lista, d, final, cliente
+        e.apartado_por = e.apartado_cliente = e.apartado_hasta = e.apartado_en = None
         _hist(db, e, u, "VENTA", f"{DOC_TIPOS[tipo_doc]} {folio_doc}; ${final:,.2f} (lista ${lista:,.2f}, desc {d:g}%){'; ' + cliente if cliente else ''}; estaba en {ant or '-'}")
     await log(db, u["email"], "REHAB_VENTA", f"{len(eqs)} equipos; {DOC_TIPOS[tipo_doc]} {folio_doc}; total ${total:,.2f}; desc {d:g}%")
     await db.commit()
