@@ -1024,3 +1024,18 @@ class CatalogoComentario(Base):
     por          = Column(String(50))
     en           = Column(DateTime, server_default=func.now())
     texto        = Column(Text)
+
+
+class CalcUnidad(Base):
+    """Unidades de transporte (capacidades) de la Calculadora de Pesos y Medidas."""
+    __tablename__ = "calc_unidades"
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    nombre       = Column(String(60), unique=True, nullable=False)
+    largo_m      = Column(Float, default=0)
+    ancho_m      = Column(Float, default=0)
+    alto_m       = Column(Float, default=0)
+    vol_total_m3 = Column(Float, default=0)
+    vol_disp_m3  = Column(Float, default=0)
+    peso_max_kg  = Column(Float, default=0)
+    tarimas      = Column(Integer, default=0)
+    activa       = Column(Boolean, default=True)
