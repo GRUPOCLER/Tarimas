@@ -142,11 +142,11 @@ async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSe
     ts = [t for t in o["tarimas"] if not elegidas or t["tarima"] in elegidas]
     if not ts:
         raise HTTPException(404, "No hay tarimas ofertadas con esa seleccion")
-    cab = ["Tarima", "SKU", "Descripción", "Clasificación", "Piezas en la tarima",
+    cab = ["Folio de tarima", "SKU", "Descripción", "Clasificación", "Piezas en la tarima",
            "Precio unitario sin IVA", "Precio unitario con IVA", "Precio total sin IVA", "Precio total con IVA",
            "Precio unitario tarima completa sin IVA", "Precio unitario tarima completa con IVA", "Precio total tarima completa sin IVA", "Precio total tarima completa con IVA"]
     m = lambda v, n: None if v is None else round(v * n, 2)
-    filas = [[t.get("nombre") or t["tarima"], p["modelo"], p["descripcion"], p["grado"], p["cantidad"],
+    filas = [[t["tarima"], p["modelo"], p["descripcion"], p["grado"], p["cantidad"],
               p["precio"], p["precio_iva"], m(p["precio"], p["cantidad"]), m(p["precio_iva"], p["cantidad"]),
               p["precio_tarima"], p["precio_tarima_iva"], m(p["precio_tarima"], p["cantidad"]), m(p["precio_tarima_iva"], p["cantidad"])]
              for t in ts for p in t["partidas"]]
