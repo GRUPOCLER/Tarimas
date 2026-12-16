@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,9 +39,10 @@ def _libre(e) -> bool:
 async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Tarimas ofertadas = equipos ubicados y validados, grado A-C/AA, con unidad de negocio y con precio de lista en TODOS sus equipos.
     Lo que no cumple se enlista aparte (solo para Comercial) con la razon, para completarlo."""
-    from routers.comercial_venta import _precios_lista, cfg_valor
-    precios = await _precios_lista(db)
+    from routers.comercial_venta import _calcular_precios, cfg_valor, con_iva
+    precios, detalle_p, _info = await _calcular_precios(db)
     d_tar = await cfg_valor(db, "desc_tarima")
+    tasa = lambda k: detalle_p.get(k, {}).get("iva", 0.16)
     eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado").order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id))).scalars() if _libre(e)]
     por, sueltos = defaultdict(list), []
     for e in eqs:
@@ -51,10 +52,14 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         g = {}
         for e in lista:
             k = (txt(e.modelo), txt(e.grado))
-            p = g.setdefault(k, {"modelo": k[0], "descripcion": txt(e.descripcion), "grado": k[1], "cantidad": 0, "precio": precios.get(k), "subtotal": 0.0})
+            p = g.setdefault(k, {"modelo": k[0], "descripcion": txt(e.descripcion), "grado": k[1], "cantidad": 0, "precio": precios.get(k), "subtotal": 0.0,
+                                 "iva": tasa(k), "precio_iva": con_iva(precios.get(k), tasa(k)),
+                                 "precio_tarima": None if precios.get(k) is None else round(precios[k] * (1 - d_tar / 100), 2),
+                                 "precio_tarima_iva": None if precios.get(k) is None else con_iva(round(precios[k] * (1 - d_tar / 100), 2), tasa(k))})
             p["cantidad"] += 1
             if p["precio"] is not None:
                 p["subtotal"] = round(p["precio"] * p["cantidad"], 2)
+                p["subtotal_iva"] = round(p["precio_iva"] * p["cantidad"], 2)
         return sorted(g.values(), key=lambda p: (p["modelo"], p["grado"]))
 
     def razon(lista):
@@ -95,7 +100,9 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         tarimas.append({"apartada": apartada, "tarima": clave, "nombre": nombre, "equipos": len(lista), "ubicaciones": sorted({txt(e.ubicacion) for e in lista if e.ubicacion}),
                         "unidades": sorted({txt(e.unidad_negocio) for e in lista}), "grados": sorted({txt(e.grado) for e in lista}, key=lambda g: GRADOS.index(g) if g in GRADOS else 9),
                         "partidas": ps, "total": round(sum(p["subtotal"] for p in ps), 2),
-                        "descuento_pct": d_tar, "total_con_descuento": round(sum(p["subtotal"] for p in ps) * (1 - d_tar / 100), 2)})
+                        "total_iva": round(sum(p.get("subtotal_iva", 0) for p in ps), 2),
+                        "descuento_pct": d_tar, "total_con_descuento": round(sum(p["subtotal"] for p in ps) * (1 - d_tar / 100), 2),
+                        "total_con_descuento_iva": round(sum((p["precio_tarima_iva"] or 0) * p["cantidad"] for p in ps), 2)})
     vendibles = [e for e in sueltos if pasa([e]) and txt(e.grado) != "D" and txt(e.unidad_negocio) and precios.get((txt(e.modelo), txt(e.grado))) is not None]
     sp = partidas(vendibles)
     ubic = defaultdict(set)
@@ -122,6 +129,45 @@ async def _tarima_equipos(db, clave):
     if not eqs:
         raise HTTPException(404, "Esa tarima ya no está disponible en almacén")
     return eqs
+
+
+@router.get("/ofertas/exportar")
+async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Excel o CSV para ofrecer tarimas al cliente: una fila por producto de cada tarima elegida (sin elegir, todas las ofertadas).
+    Columnas: SKU, descripcion, clasificacion, precio de venta sin IVA y con IVA, precio en tarima completa sin IVA y con IVA."""
+    import csv, io
+    formato = "csv" if txt(formato).lower() == "csv" else "xlsx"
+    o = await ofertas(q="", grado="", unidad="", db=db, u=u)
+    elegidas = {txt(t) for t in tarimas.split(",") if txt(t)}
+    ts = [t for t in o["tarimas"] if not elegidas or t["tarima"] in elegidas]
+    if not ts:
+        raise HTTPException(404, "No hay tarimas ofertadas con esa seleccion")
+    cab = ["SKU", "Descripción", "Clasificación", "Precio venta sin IVA", "Precio venta con IVA", "Precio venta en tarima completa sin IVA", "Precio venta en tarima completa con IVA"]
+    filas = [[p["modelo"], p["descripcion"], p["grado"], p["precio"], p["precio_iva"], p["precio_tarima"], p["precio_tarima_iva"]] for t in ts for p in t["partidas"]]
+    if formato == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cab)
+        w.writerows(filas)
+        return Response(buf.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="oferta_tarimas.csv"'})
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Oferta"
+    ws.append(cab)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for f in filas:
+        ws.append(f)
+    for col, ancho in zip("ABCDEFG", (18, 60, 14, 20, 20, 30, 30)):
+        ws.column_dimensions[col].width = ancho
+    for row in ws.iter_rows(min_row=2, min_col=4, max_col=7):
+        for c in row:
+            c.number_format = '"$"#,##0.00'
+    out = io.BytesIO()
+    wb.save(out)
+    return Response(out.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="oferta_tarimas.xlsx"'})
 
 
 @router.get("/config")

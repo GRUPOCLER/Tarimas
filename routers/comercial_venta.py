@@ -19,7 +19,7 @@ router = APIRouter()
 # desc_<clasificacion>: % de descuento sobre la lista "costo + 15" (costo / base_div); -1 = sin definir (esa clasificacion no tiene precio por costo)
 # piso_div: si el precio con descuento queda bajo el costo se usa costo / piso_div (costo + 1 %); desc_tarima: % al llevarse la tarima completa
 CFG_DEFECTO = {"desc_max": float(os.getenv("DESC_MAX_COMERCIAL", "10")), "apartado_dias": 5.0, "desc_tarima": 10.0,
-               "desc_AA": -1.0, "desc_A": 10.0, "desc_B": 15.0, "desc_C": 30.0, "base_div": 0.85, "piso_div": 0.99}
+               "iva_defecto": 16.0, "desc_AA": -1.0, "desc_A": 10.0, "desc_B": 15.0, "desc_C": 30.0, "base_div": 0.85, "piso_div": 0.99}
 MARGENES = ("AA", "A", "B", "C")
 COSTO_VIGENCIA_H = 12   # el gerente comercial los cambia en Ventas y Seguimiento
 
@@ -70,6 +70,10 @@ def _grupo(desc) -> str:
     return re.sub(r"[^A-Z0-9]+", " ", "".join(c for c in t if unicodedata.category(c) != "Mn")).strip()[:200]
 
 
+def con_iva(precio, tasa):
+    return None if precio is None else round(precio * (1 + (0.16 if tasa is None else tasa)), 2)
+
+
 def redondeo_59(x: float) -> float:
     """Redondeo de la hoja de precios: el entero termina en 5 o en 9 (mod 10 = 0 -> x-1; hasta 5 -> ...5; mas de 5 -> ...9)."""
     m = x % 10
@@ -102,7 +106,7 @@ async def costos_odoo(db, modelos, forzar=False):
     guardados = {r.modelo: r for r in (await db.execute(select(RehabCosto).where(RehabCosto.modelo.in_(modelos)))).scalars()} if modelos else {}
     limite = ahora() - timedelta(hours=COSTO_VIGENCIA_H)
     ahora_t = time.time()
-    faltan = [m for m in modelos if forzar or m not in guardados or not guardados[m].actualizado_en or guardados[m].actualizado_en < limite]
+    faltan = [m for m in modelos if forzar or m not in guardados or not guardados[m].actualizado_en or guardados[m].actualizado_en < limite or guardados[m].iva is None]
     if not forzar:
         faltan = [m for m in faltan if ahora_t - _COSTO_NO_ENCONTRADO.get(m, 0) > 3600]
     error = None
@@ -111,28 +115,41 @@ async def costos_odoo(db, modelos, forzar=False):
             error = "Odoo no esta configurado"
         else:
             try:
-                por_norm = {}
+                por_norm, tasas = {}, {}
                 for t in inv_odoo._trozos(faltan, 300):
                     for pr in await inv_odoo.rpc("product.product", "search_read", [[["default_code", "in", t]]],
-                                                 {"fields": ["default_code", "standard_price"], "context": {"active_test": False}}):
+                                                 {"fields": ["default_code", "standard_price", "taxes_id"], "context": {"active_test": False}}):
                         k = inv_odoo.norm_sku(pr.get("default_code"))
                         if k and k not in por_norm:
-                            por_norm[k] = float(pr.get("standard_price") or 0)
+                            por_norm[k] = (float(pr.get("standard_price") or 0), pr.get("taxes_id") or [])
+                ids = sorted({i for _c, tx in por_norm.values() for i in tx})
+                if ids:
+                    try:
+                        for tx in await inv_odoo.rpc("account.tax", "read", [ids], {"fields": ["amount", "amount_type", "type_tax_use"]}):
+                            tasas[tx["id"]] = (float(tx.get("amount") or 0) / 100.0) if tx.get("amount_type") == "percent" and tx.get("type_tax_use") in ("sale", "none", None, False) else 0.0
+                    except Exception:
+                        tasas = None            # sin dato de IVA: se usa el IVA por omision de Reglas
                 for m in faltan:
-                    c = por_norm.get(inv_odoo.norm_sku(m))
-                    if c is None:
+                    dato = por_norm.get(inv_odoo.norm_sku(m))
+                    if dato is None:
                         _COSTO_NO_ENCONTRADO[m] = ahora_t
                         continue
+                    c, txs = dato
                     r = guardados.get(m)
                     if not r:
                         r = RehabCosto(modelo=m); db.add(r); guardados[m] = r
                     r.costo, r.actualizado_en = c, ahora()
+                    r.iva = None if tasas is None else round(sum(tasas.get(i, 0.0) for i in txs), 4)
+                    if r.iva is None:
+                        _COSTO_NO_ENCONTRADO[m] = ahora_t       # no insistir con el IVA cada vez
                 await db.commit()
             except Exception as ex:
                 error = f"No se pudo consultar Odoo ({str(ex)[:120]}); se usan los ultimos costos guardados"
     costos = {m: r.costo for m, r in guardados.items() if r.costo is not None}
+    iva_def = await cfg_valor(db, "iva_defecto") / 100.0
+    ivas = {m: (r.iva if r.iva is not None else iva_def) for m, r in guardados.items() if r.costo is not None}
     fechas = [r.actualizado_en for r in guardados.values() if r.actualizado_en]
-    return costos, {"actualizado": iso(min(fechas)) if fechas else None, "error": error, "sin_odoo": [m for m in modelos if m not in costos]}
+    return costos, {"iva": ivas, "actualizado": iso(min(fechas)) if fechas else None, "error": error, "sin_odoo": [m for m in modelos if m not in costos]}
 
 
 async def margenes(db):
@@ -146,6 +163,7 @@ async def _calcular_precios(db, forzar=False):
     gp = {(g, gr): pr for g, gr, pr in (await db.execute(select(RehabPrecioGrupo.grupo, RehabPrecioGrupo.grado, RehabPrecioGrupo.precio))).all() if pr is not None}
     pares = (await db.execute(select(RehabEquipo.modelo, RehabEquipo.grado, RehabEquipo.descripcion).where(RehabEquipo.estado.in_(("ubicado", "por_recibir", "faltante")), RehabEquipo.modelo != ""))).all()
     costos, info = await costos_odoo(db, [m for m, _g, _d in pares], forzar=forzar)
+    ivas = info["iva"]
     mg = await margenes(db)
     precios, detalle = {}, {}
     for m, g, d in pares:
@@ -162,6 +180,8 @@ async def _calcular_precios(db, forzar=False):
             precios[k] = gp[(_grupo(d), k[1])]; detalle[k] = {"costo": c, "descuento": None, "origen": "manual"}
         else:
             detalle[k] = {"costo": c, "descuento": mj if mj is not None and mj >= 0 else None, "origen": "sin_precio"}
+    for k, d in detalle.items():
+        d["iva"] = ivas.get(k[0], 0.16)
     return precios, detalle, info
 
 
@@ -376,7 +396,9 @@ async def _lista_precios(db, estado="ubicado", grado=""):
                     "clasificacion_txt": GRADO_TXT.get(g, ""), "precio": precios.get((txt(m), txt(g)), (None, ""))[0],
                     "grupo": _grupo(d_local), "precio_efectivo": efectivos.get((txt(m), txt(g))),
                     "costo": detalle.get((txt(m), txt(g)), {}).get("costo"), "descuento": detalle.get((txt(m), txt(g)), {}).get("descuento"),
-                    "origen": detalle.get((txt(m), txt(g)), {}).get("origen", "sin_precio")})
+                    "origen": detalle.get((txt(m), txt(g)), {}).get("origen", "sin_precio"),
+                    "iva": detalle.get((txt(m), txt(g)), {}).get("iva"),
+                    "precio_con_iva": con_iva(efectivos.get((txt(m), txt(g))), detalle.get((txt(m), txt(g)), {}).get("iva"))})
     return out, odoo_ok
 
 

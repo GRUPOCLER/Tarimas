@@ -1046,4 +1046,5 @@ class RehabCosto(Base):
     __tablename__ = "rehab_costos"
     modelo         = Column(String(80), primary_key=True)
     costo          = Column(Float)
+    iva            = Column(Float)        # tasa de IVA de venta del producto en Odoo (0.16, 0 ...); vacio = no se pudo leer
     actualizado_en = Column(DateTime)
