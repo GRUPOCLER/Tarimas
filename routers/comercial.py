@@ -134,7 +134,7 @@ async def _tarima_equipos(db, clave):
 @router.get("/ofertas/exportar")
 async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Excel o CSV para ofrecer tarimas al cliente: una fila por producto de cada tarima elegida (sin elegir, todas las ofertadas).
-    Columnas: SKU, descripcion, clasificacion, precio de venta sin IVA y con IVA, precio en tarima completa sin IVA y con IVA."""
+    Columnas: tarima, SKU, descripcion, clasificacion, piezas, precio de venta sin IVA y con IVA, precio en tarima completa sin IVA y con IVA."""
     import csv, io
     formato = "csv" if txt(formato).lower() == "csv" else "xlsx"
     o = await ofertas(q="", grado="", unidad="", db=db, u=u)
@@ -142,8 +142,8 @@ async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSe
     ts = [t for t in o["tarimas"] if not elegidas or t["tarima"] in elegidas]
     if not ts:
         raise HTTPException(404, "No hay tarimas ofertadas con esa seleccion")
-    cab = ["SKU", "Descripción", "Clasificación", "Precio venta sin IVA", "Precio venta con IVA", "Precio venta en tarima completa sin IVA", "Precio venta en tarima completa con IVA"]
-    filas = [[p["modelo"], p["descripcion"], p["grado"], p["precio"], p["precio_iva"], p["precio_tarima"], p["precio_tarima_iva"]] for t in ts for p in t["partidas"]]
+    cab = ["Tarima", "SKU", "Descripción", "Clasificación", "Piezas en la tarima", "Precio venta sin IVA", "Precio venta con IVA", "Precio venta en tarima completa sin IVA", "Precio venta en tarima completa con IVA"]
+    filas = [[t.get("nombre") or t["tarima"], p["modelo"], p["descripcion"], p["grado"], p["cantidad"], p["precio"], p["precio_iva"], p["precio_tarima"], p["precio_tarima_iva"]] for t in ts for p in t["partidas"]]
     if formato == "csv":
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -160,9 +160,9 @@ async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSe
         c.font = Font(bold=True)
     for f in filas:
         ws.append(f)
-    for col, ancho in zip("ABCDEFG", (18, 60, 14, 20, 20, 30, 30)):
+    for col, ancho in zip("ABCDEFGHI", (22, 18, 60, 14, 12, 20, 20, 30, 30)):
         ws.column_dimensions[col].width = ancho
-    for row in ws.iter_rows(min_row=2, min_col=4, max_col=7):
+    for row in ws.iter_rows(min_row=2, min_col=6, max_col=9):
         for c in row:
             c.number_format = '"$"#,##0.00'
     out = io.BytesIO()
