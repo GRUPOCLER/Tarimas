@@ -1039,3 +1039,11 @@ class CalcUnidad(Base):
     peso_max_kg  = Column(Float, default=0)
     tarimas      = Column(Integer, default=0)
     activa       = Column(Boolean, default=True)
+
+
+class RehabCosto(Base):
+    """Costo del producto leido de Odoo (standard_price por codigo). Copia para no consultar Odoo en cada pantalla; solo lectura."""
+    __tablename__ = "rehab_costos"
+    modelo         = Column(String(80), primary_key=True)
+    costo          = Column(Float)
+    actualizado_en = Column(DateTime)

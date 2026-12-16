@@ -39,8 +39,9 @@ def _libre(e) -> bool:
 async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     """Tarimas ofertadas = equipos ubicados y validados, grado A-C/AA, con unidad de negocio y con precio de lista en TODOS sus equipos.
     Lo que no cumple se enlista aparte (solo para Comercial) con la razon, para completarlo."""
-    from routers.comercial_venta import _precios_lista
+    from routers.comercial_venta import _precios_lista, cfg_valor
     precios = await _precios_lista(db)
+    d_tar = await cfg_valor(db, "desc_tarima")
     eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.estado == "ubicado").order_by(RehabEquipo.tarima, RehabEquipo.modelo, RehabEquipo.id))).scalars() if _libre(e)]
     por, sueltos = defaultdict(list), []
     for e in eqs:
@@ -62,7 +63,7 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
             r.append("Tiene equipos grado D (no aptos para venta)")
         sp = sum(1 for e in lista if txt(e.grado) != "D" and precios.get((txt(e.modelo), txt(e.grado))) is None)
         if sp:
-            r.append(f"Falta precio de lista en {sp} equipo(s)")
+            r.append(f"Sin precio de lista en {sp} equipo(s) (falta costo en Odoo o margen de su clasificacion)")
         if any(not txt(e.unidad_negocio) for e in lista):
             r.append("Falta la unidad de negocio")
         return r
@@ -93,7 +94,8 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
                     "mia": txt(ap.apartado_por) == _correo(u)} if ap else None
         tarimas.append({"apartada": apartada, "tarima": clave, "nombre": nombre, "equipos": len(lista), "ubicaciones": sorted({txt(e.ubicacion) for e in lista if e.ubicacion}),
                         "unidades": sorted({txt(e.unidad_negocio) for e in lista}), "grados": sorted({txt(e.grado) for e in lista}, key=lambda g: GRADOS.index(g) if g in GRADOS else 9),
-                        "partidas": ps, "total": round(sum(p["subtotal"] for p in ps), 2)})
+                        "partidas": ps, "total": round(sum(p["subtotal"] for p in ps), 2),
+                        "descuento_pct": d_tar, "total_con_descuento": round(sum(p["subtotal"] for p in ps) * (1 - d_tar / 100), 2)})
     vendibles = [e for e in sueltos if pasa([e]) and txt(e.grado) != "D" and txt(e.unidad_negocio) and precios.get((txt(e.modelo), txt(e.grado))) is not None]
     sp = partidas(vendibles)
     ubic = defaultdict(set)
@@ -104,7 +106,7 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
         p["ubicaciones"] = sorted(ubic[(p["modelo"], p["grado"])])
     tarimas.sort(key=lambda t: t["nombre"])
     out = {"tarimas": tarimas, "sueltos": sp,
-           "totales": {"apartadas": sum(1 for t in tarimas if t["apartada"]), "tarimas": len(tarimas), "equipos": sum(t["equipos"] for t in tarimas), "valor": round(sum(t["total"] for t in tarimas), 2),
+           "totales": {"apartadas": sum(1 for t in tarimas if t["apartada"]), "tarimas": len(tarimas), "equipos": sum(t["equipos"] for t in tarimas), "valor": round(sum(t["total"] for t in tarimas), 2), "valor_con_descuento": round(sum(t["total_con_descuento"] for t in tarimas), 2),
                        "sueltos": sum(p["cantidad"] for p in sp), "valor_sueltos": round(sum(p["subtotal"] for p in sp), 2)}}
     if u["rol"] in GERENCIA:
         out["no_ofertadas"] = no_ofertadas
@@ -125,7 +127,9 @@ async def _tarima_equipos(db, clave):
 @router.get("/config")
 async def config_leer(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
     from routers.comercial_venta import cfg_valor
+    from routers.comercial_venta import MARGENES
     return {"desc_max": await cfg_valor(db, "desc_max"), "apartado_dias": int(await cfg_valor(db, "apartado_dias")), "apartado_max": APARTADO_DIAS,
+            "desc_tarima": await cfg_valor(db, "desc_tarima"), "margenes": {g: await cfg_valor(db, "margen_" + g) for g in MARGENES},
             "puede_editar": u["rol"] in ("admin", "gerente_comercial")}
 
 
@@ -134,16 +138,25 @@ async def config_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict
     """Reglas de venta: solo el gerente comercial (o admin)."""
     if u["rol"] not in ("admin", "gerente_comercial"):
         raise HTTPException(403, "Estas reglas las administra el gerente comercial")
+    from routers.comercial_venta import MARGENES, cfg_valor
     try:
-        desc, dias = float(body.get("desc_max")), int(body.get("apartado_dias"))
+        dias = int(body.get("apartado_dias"))
+        desc = await cfg_valor(db, "desc_max")
+        dt = float(body.get("desc_tarima"))
+        mg = {}
+        for g in MARGENES:
+            v = (body.get("margenes") or {}).get(g)
+            mg["margen_" + g] = -1.0 if v is None or str(v).strip() == "" else float(v)
     except (TypeError, ValueError):
         raise HTTPException(422, "Captura números válidos")
-    if not 0 <= desc <= 100:
-        raise HTTPException(422, "El tope de descuento debe estar entre 0 y 100 %")
+    if not 0 <= dt <= 100:
+        raise HTTPException(422, "El descuento por tarima completa debe estar entre 0 y 100 %")
+    if any(v < -1 or v > 1000 for v in mg.values()):
+        raise HTTPException(422, "Los márgenes deben ser 0 % o más (vacío = sin definir)")
     if not 1 <= dias <= APARTADO_DIAS:
         raise HTTPException(422, f"Los días de apartado deben estar entre 1 y {APARTADO_DIAS}")
     from routers.inventario import log
-    for k, v in (("desc_max", desc), ("apartado_dias", float(dias))):
+    for k, v in (("desc_max", desc), ("apartado_dias", float(dias)), ("desc_tarima", dt), *mg.items()):
         r = await db.get(RehabConfig, k)
         if not r:
             r = RehabConfig(clave=k); db.add(r)
