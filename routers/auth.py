@@ -26,7 +26,7 @@ async def verificar(user: dict = Depends(usuario_actual)):
 async def yo(user: dict = Depends(usuario_actual)):
     """Datos frescos del usuario: a que modulos entra y con que rol."""
     return {"usuario": user["sub"], "nombre": user.get("nombre"),
-            "es_admin": user["rol"] == "admin", "modulos": user["modulos"]}
+            "es_admin": user["rol"] == "admin", "modulos": user["modulos"], "solo_lectura": user.get("solo_lectura", [])}
 
 @router.get("/modulos")
 async def modulos(user: dict = Depends(usuario_actual)):

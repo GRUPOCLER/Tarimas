@@ -222,6 +222,8 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+from services import solo_lectura
+app.middleware("http")(solo_lectura.middleware)
 app.add_middleware(Medidor)
 app.add_middleware(
     CORSMiddleware,

@@ -25,6 +25,7 @@ ROLES_INFO = {
     "gerente_comercial": "Gerente comercial: igual que Comercial y autoriza la cancelacion de ventas de rehabilitados",
     "comercial":   "Comercial: captura precios, aparta y vende rehabilitados",
     "garantias":   "Servicio y Garantia (ventas): ve las ofertas y registra ventas de rehabilitados, sin ver la lista de precios",
+    "visualizador": "Solo lectura: ve toda la informacion del modulo y no puede crear, editar, cargar, aprobar, imprimir ni cancelar nada",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
 }
 
@@ -66,6 +67,10 @@ MODULOS = {
     },
 }
 
+for _m in MODULOS.values():          # cualquier modulo puede darse en solo lectura
+    _m["roles"].append("visualizador")
+
+
 def catalogo():
     return [{"id": k, **v} for k, v in MODULOS.items()]
 
@@ -99,7 +104,10 @@ async def usuario_actual(authorization: str = Header(None), db: AsyncSession = D
     if not u or not u.activo:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
     mods = await modulos_de(db, u)
-    return {**payload, "rol": "admin" if u.rol == "admin" else "usuario", "modulos": mods}
+    # El visualizador lee con el rol 'admin' del modulo; lo de escribir lo bloquea services/solo_lectura.py
+    solo = sorted(m for m, r in mods.items() if r == "visualizador")
+    mods = {m: ("admin" if r == "visualizador" else r) for m, r in mods.items()}
+    return {**payload, "rol": "admin" if u.rol == "admin" else "usuario", "modulos": mods, "solo_lectura": solo}
 
 def acceso_modulo(modulo: str):
     async def dep(user: dict = Depends(usuario_actual)):
