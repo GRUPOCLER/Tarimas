@@ -16,9 +16,10 @@ from services.rehab_core import GRADOS, GRADO_TXT, norm_grado
 
 router = APIRouter()
 
-# margen_<clasificacion>: % sobre el costo de Odoo (-1 = sin definir: esa clasificacion no tiene precio por costo); desc_tarima: % al llevarse la tarima completa
+# desc_<clasificacion>: % de descuento sobre la lista "costo + 15" (costo / base_div); -1 = sin definir (esa clasificacion no tiene precio por costo)
+# piso_div: si el precio con descuento queda bajo el costo se usa costo / piso_div (costo + 1 %); desc_tarima: % al llevarse la tarima completa
 CFG_DEFECTO = {"desc_max": float(os.getenv("DESC_MAX_COMERCIAL", "10")), "apartado_dias": 5.0, "desc_tarima": 10.0,
-               "margen_AA": -1.0, "margen_A": -1.0, "margen_B": 30.0, "margen_C": 15.0}
+               "desc_AA": -1.0, "desc_A": 10.0, "desc_B": 15.0, "desc_C": 30.0, "base_div": 0.85, "piso_div": 0.99}
 MARGENES = ("AA", "A", "B", "C")
 COSTO_VIGENCIA_H = 12   # el gerente comercial los cambia en Ventas y Seguimiento
 
@@ -77,12 +78,15 @@ def redondeo_59(x: float) -> float:
     return float(int(x // 10) * 10 + (5 if m <= 5 else 9))
 
 
-def precio_por_costo(costo: float, margen_pct: float) -> float:
-    """Precio sin IVA = costo x (1 + margen), redondeado a terminar en 5 o 9; nunca menos de costo + 0.1 %."""
-    bruto = costo * (1 + margen_pct / 100)
-    p = redondeo_59(bruto) if bruto >= 10 else round(bruto, 2)      # los centavos de piezas baratas no se redondean a 5/9
-    minimo = round(costo * 1.001, 2)
-    return p if p >= minimo else minimo
+def precio_por_costo(costo: float, desc_pct: float, base_div: float = 0.85, piso_div: float = 0.99) -> float:
+    """Como la hoja de precios (STOCK LIMPIO), todo sin IVA:
+    lista = costo / 0.85 (lista costo + 15); K = lista - descuento de la clasificacion;
+    si K queda bajo el costo se usa costo / 0.99 (costo + 1 %); el resultado termina en 5 o 9."""
+    lista = costo / base_div
+    k = lista * (1 - desc_pct / 100)
+    if k < costo - 0.005:
+        k = costo / piso_div
+    return redondeo_59(k) if k >= 10 else round(k, 2)      # los centavos de piezas baratas no se redondean a 5/9
 
 
 _COSTO_NO_ENCONTRADO = {}      # modelo -> momento en que Odoo no lo encontro (no se vuelve a preguntar por una hora)
@@ -132,12 +136,12 @@ async def costos_odoo(db, modelos, forzar=False):
 
 
 async def margenes(db):
-    return {g: await cfg_valor(db, "margen_" + g) for g in MARGENES}
+    return {g: await cfg_valor(db, "desc_" + g) for g in MARGENES}
 
 
 async def _calcular_precios(db, forzar=False):
-    """Precio de lista por (modelo, clasificacion) = costo de Odoo x (1 + margen de la clasificacion).
-    Sin margen definido para la clasificacion (o sin costo en Odoo) se usa el precio capturado antes (propio o de su grupo), si existe."""
+    """Precio de lista por (modelo, clasificacion) = lista costo+15 (costo / 0.85) menos el descuento de la clasificacion; si queda bajo el costo, costo + 1 %.
+    Sin descuento definido para la clasificacion (o sin costo en Odoo) se usa el precio capturado antes (propio o de su grupo), si existe."""
     manual = {(txt(m), txt(g)): pr for m, g, pr in (await db.execute(select(RehabPrecio.modelo, RehabPrecio.grado, RehabPrecio.precio))).all() if pr is not None}
     gp = {(g, gr): pr for g, gr, pr in (await db.execute(select(RehabPrecioGrupo.grupo, RehabPrecioGrupo.grado, RehabPrecioGrupo.precio))).all() if pr is not None}
     pares = (await db.execute(select(RehabEquipo.modelo, RehabEquipo.grado, RehabEquipo.descripcion).where(RehabEquipo.estado.in_(("ubicado", "por_recibir", "faltante")), RehabEquipo.modelo != ""))).all()
@@ -150,14 +154,14 @@ async def _calcular_precios(db, forzar=False):
             continue
         c, mj = costos.get(k[0]), mg.get(k[1], -1)
         if c and c > 0 and mj is not None and mj >= 0:
-            precios[k] = precio_por_costo(c, mj)
-            detalle[k] = {"costo": c, "margen": mj, "origen": "costo"}
+            precios[k] = precio_por_costo(c, mj, await cfg_valor(db, "base_div"), await cfg_valor(db, "piso_div"))
+            detalle[k] = {"costo": c, "descuento": mj, "origen": "costo"}
         elif k in manual:
-            precios[k] = manual[k]; detalle[k] = {"costo": c, "margen": None, "origen": "manual"}
+            precios[k] = manual[k]; detalle[k] = {"costo": c, "descuento": None, "origen": "manual"}
         elif (_grupo(d), k[1]) in gp:
-            precios[k] = gp[(_grupo(d), k[1])]; detalle[k] = {"costo": c, "margen": None, "origen": "manual"}
+            precios[k] = gp[(_grupo(d), k[1])]; detalle[k] = {"costo": c, "descuento": None, "origen": "manual"}
         else:
-            detalle[k] = {"costo": c, "margen": mj if mj is not None and mj >= 0 else None, "origen": "sin_precio"}
+            detalle[k] = {"costo": c, "descuento": mj if mj is not None and mj >= 0 else None, "origen": "sin_precio"}
     return precios, detalle, info
 
 
@@ -261,7 +265,7 @@ async def venta(ids: str = Form(...), descuento_pct: str = Form("0"), tipo_doc: 
     precios = await _precios_lista(db)
     sin_precio = sorted({f"{e.modelo or e.folio} ({e.grado})" for e in eqs if (txt(e.modelo), txt(e.grado)) not in precios})
     if sin_precio:
-        raise HTTPException(409, "No hay precio de lista (falta el costo en Odoo o el margen de su clasificacion) de: " + ", ".join(sin_precio[:8]))
+        raise HTTPException(409, "No hay precio de lista (falta el costo en Odoo o el descuento de su clasificacion) de: " + ", ".join(sin_precio[:8]))
     doc = None
     if datos:
         doc = RehabDocumento(tipo=tipo_doc, folio=folio_doc[:80], nombre=txt(archivo.filename or "documento")[:150], mime=mime, tam=len(datos), subido_por=u["email"], contenido=datos)
@@ -371,7 +375,7 @@ async def _lista_precios(db, estado="ubicado", grado=""):
         out.append({"codigo": txt(m), "descripcion": o[1] if o and o[1] else txt(d_local), "en_odoo": bool(o), "cantidad": n, "clasificacion": txt(g),
                     "clasificacion_txt": GRADO_TXT.get(g, ""), "precio": precios.get((txt(m), txt(g)), (None, ""))[0],
                     "grupo": _grupo(d_local), "precio_efectivo": efectivos.get((txt(m), txt(g))),
-                    "costo": detalle.get((txt(m), txt(g)), {}).get("costo"), "margen": detalle.get((txt(m), txt(g)), {}).get("margen"),
+                    "costo": detalle.get((txt(m), txt(g)), {}).get("costo"), "descuento": detalle.get((txt(m), txt(g)), {}).get("descuento"),
                     "origen": detalle.get((txt(m), txt(g)), {}).get("origen", "sin_precio")})
     return out, odoo_ok
 
@@ -382,13 +386,13 @@ async def lista_precios(estado: str = "ubicado", grado: str = "", db: AsyncSessi
     no_sy(u)
     filas, odoo_ok = await _lista_precios(db, estado, grado)
     ult = (await db.execute(select(func.min(RehabCosto.actualizado_en)))).scalar()
-    return {"costos_actualizado": iso(ult) if ult else None, "margenes": await margenes(db), "filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio_efectivo"] is None)}
+    return {"costos_actualizado": iso(ult) if ult else None, "descuentos": await margenes(db), "filas": filas, "odoo_conectado": odoo_ok, "sin_odoo": sum(1 for f in filas if not f["en_odoo"]), "sin_precio": sum(1 for f in filas if f["precio_efectivo"] is None)}
 
 
 @router.put("/precios")
 async def precios_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
     no_sy(u)
-    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo mas el margen de cada clasificacion (Reglas).")
+    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo y el descuento de cada clasificacion (Reglas).")
     """body: {items:[{codigo, clasificacion, precio}]}. precio vacio = quitar el precio."""
     exige_comercial(u)
     n, cambios = 0, []
@@ -441,7 +445,7 @@ async def precios_grupo(estado: str = "ubicado", grado: str = "", db: AsyncSessi
 @router.put("/precios-grupo")
 async def precios_grupo_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
     no_sy(u)
-    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo mas el margen de cada clasificacion (Reglas).")
+    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo y el descuento de cada clasificacion (Reglas).")
     """body: {items:[{grupo, clasificacion, precio}]}. precio vacio = quitar el precio del grupo."""
     exige_comercial(u)
     n = 0
@@ -512,7 +516,7 @@ async def lista_precios_exportar(estado: str = "ubicado", grado: str = "", db: A
 @router.post("/precios/importar")
 async def precios_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
     no_sy(u)
-    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo mas el margen de cada clasificacion (Reglas).")
+    raise HTTPException(410, "Los precios ya no se capturan: salen del costo de Odoo y el descuento de cada clasificacion (Reglas).")
     """Carga los precios que Comercial lleno en el Excel exportado (columnas Codigo, Clasificacion, Precio de venta)."""
     exige_comercial(u)
     from openpyxl import load_workbook

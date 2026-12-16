@@ -63,7 +63,7 @@ async def ofertas(q: str = "", grado: str = "", unidad: str = "", db: AsyncSessi
             r.append("Tiene equipos grado D (no aptos para venta)")
         sp = sum(1 for e in lista if txt(e.grado) != "D" and precios.get((txt(e.modelo), txt(e.grado))) is None)
         if sp:
-            r.append(f"Sin precio de lista en {sp} equipo(s) (falta costo en Odoo o margen de su clasificacion)")
+            r.append(f"Sin precio de lista en {sp} equipo(s) (falta costo en Odoo o descuento de su clasificacion)")
         if any(not txt(e.unidad_negocio) for e in lista):
             r.append("Falta la unidad de negocio")
         return r
@@ -129,7 +129,7 @@ async def config_leer(db: AsyncSession = Depends(get_db), u: dict = Depends(get_
     from routers.comercial_venta import cfg_valor
     from routers.comercial_venta import MARGENES
     return {"desc_max": await cfg_valor(db, "desc_max"), "apartado_dias": int(await cfg_valor(db, "apartado_dias")), "apartado_max": APARTADO_DIAS,
-            "desc_tarima": await cfg_valor(db, "desc_tarima"), "margenes": {g: await cfg_valor(db, "margen_" + g) for g in MARGENES},
+            "desc_tarima": await cfg_valor(db, "desc_tarima"), "descuentos": {g: await cfg_valor(db, "desc_" + g) for g in MARGENES},
             "puede_editar": u["rol"] in ("admin", "gerente_comercial")}
 
 
@@ -145,14 +145,14 @@ async def config_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict
         dt = float(body.get("desc_tarima"))
         mg = {}
         for g in MARGENES:
-            v = (body.get("margenes") or {}).get(g)
-            mg["margen_" + g] = -1.0 if v is None or str(v).strip() == "" else float(v)
+            v = (body.get("descuentos") or {}).get(g)
+            mg["desc_" + g] = -1.0 if v is None or str(v).strip() == "" else float(v)
     except (TypeError, ValueError):
         raise HTTPException(422, "Captura números válidos")
     if not 0 <= dt <= 100:
         raise HTTPException(422, "El descuento por tarima completa debe estar entre 0 y 100 %")
-    if any(v < -1 or v > 1000 for v in mg.values()):
-        raise HTTPException(422, "Los márgenes deben ser 0 % o más (vacío = sin definir)")
+    if any(v < -1 or v > 100 for v in mg.values()):
+        raise HTTPException(422, "Los descuentos deben estar entre 0 y 100 % (vacío = sin definir)")
     if not 1 <= dias <= APARTADO_DIAS:
         raise HTTPException(422, f"Los días de apartado deben estar entre 1 y {APARTADO_DIAS}")
     from routers.inventario import log
