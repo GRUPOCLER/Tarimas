@@ -18,7 +18,7 @@ router = APIRouter()
 
 # margen_<clasificacion>: % sobre el costo de Odoo (-1 = sin definir: esa clasificacion no tiene precio por costo); desc_tarima: % al llevarse la tarima completa
 CFG_DEFECTO = {"desc_max": float(os.getenv("DESC_MAX_COMERCIAL", "10")), "apartado_dias": 5.0, "desc_tarima": 10.0,
-               "margen_AA": -1.0, "margen_A": -1.0, "margen_B": 15.0, "margen_C": 30.0}
+               "margen_AA": -1.0, "margen_A": -1.0, "margen_B": 30.0, "margen_C": 15.0}
 MARGENES = ("AA", "A", "B", "C")
 COSTO_VIGENCIA_H = 12   # el gerente comercial los cambia en Ventas y Seguimiento
 
