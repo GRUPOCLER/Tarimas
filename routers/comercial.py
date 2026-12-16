@@ -142,8 +142,14 @@ async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSe
     ts = [t for t in o["tarimas"] if not elegidas or t["tarima"] in elegidas]
     if not ts:
         raise HTTPException(404, "No hay tarimas ofertadas con esa seleccion")
-    cab = ["Tarima", "SKU", "Descripción", "Clasificación", "Piezas en la tarima", "Precio venta sin IVA", "Precio venta con IVA", "Precio venta en tarima completa sin IVA", "Precio venta en tarima completa con IVA"]
-    filas = [[t.get("nombre") or t["tarima"], p["modelo"], p["descripcion"], p["grado"], p["cantidad"], p["precio"], p["precio_iva"], p["precio_tarima"], p["precio_tarima_iva"]] for t in ts for p in t["partidas"]]
+    cab = ["Tarima", "SKU", "Descripción", "Clasificación", "Piezas en la tarima",
+           "Precio unitario sin IVA", "Precio unitario con IVA", "Precio total sin IVA", "Precio total con IVA",
+           "Precio unitario tarima completa sin IVA", "Precio unitario tarima completa con IVA", "Precio total tarima completa sin IVA", "Precio total tarima completa con IVA"]
+    m = lambda v, n: None if v is None else round(v * n, 2)
+    filas = [[t.get("nombre") or t["tarima"], p["modelo"], p["descripcion"], p["grado"], p["cantidad"],
+              p["precio"], p["precio_iva"], m(p["precio"], p["cantidad"]), m(p["precio_iva"], p["cantidad"]),
+              p["precio_tarima"], p["precio_tarima_iva"], m(p["precio_tarima"], p["cantidad"]), m(p["precio_tarima_iva"], p["cantidad"])]
+             for t in ts for p in t["partidas"]]
     if formato == "csv":
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -160,9 +166,9 @@ async def ofertas_exportar(tarimas: str = "", formato: str = "xlsx", db: AsyncSe
         c.font = Font(bold=True)
     for f in filas:
         ws.append(f)
-    for col, ancho in zip("ABCDEFGHI", (22, 18, 60, 14, 12, 20, 20, 30, 30)):
+    for col, ancho in zip("ABCDEFGHIJKLM", (22, 18, 60, 14, 12, 18, 18, 18, 18, 24, 24, 24, 24)):
         ws.column_dimensions[col].width = ancho
-    for row in ws.iter_rows(min_row=2, min_col=6, max_col=9):
+    for row in ws.iter_rows(min_row=2, min_col=6, max_col=13):
         for c in row:
             c.number_format = '"$"#,##0.00'
     out = io.BytesIO()
