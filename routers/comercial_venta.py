@@ -69,6 +69,22 @@ def _grupo(desc) -> str:
     return re.sub(r"[^A-Z0-9]+", " ", "".join(c for c in t if unicodedata.category(c) != "Mn")).strip()[:200]
 
 
+def redondeo_59(x: float) -> float:
+    """Redondeo de la hoja de precios: el entero termina en 5 o en 9 (mod 10 = 0 -> x-1; hasta 5 -> ...5; mas de 5 -> ...9)."""
+    m = x % 10
+    if m == 0:
+        return round(x - 1, 2)
+    return float(int(x // 10) * 10 + (5 if m <= 5 else 9))
+
+
+def precio_por_costo(costo: float, margen_pct: float) -> float:
+    """Precio sin IVA = costo x (1 + margen), redondeado a terminar en 5 o 9; nunca menos de costo + 0.1 %."""
+    bruto = costo * (1 + margen_pct / 100)
+    p = redondeo_59(bruto) if bruto >= 10 else round(bruto, 2)      # los centavos de piezas baratas no se redondean a 5/9
+    minimo = round(costo * 1.001, 2)
+    return p if p >= minimo else minimo
+
+
 _COSTO_NO_ENCONTRADO = {}      # modelo -> momento en que Odoo no lo encontro (no se vuelve a preguntar por una hora)
 
 
@@ -134,7 +150,7 @@ async def _calcular_precios(db, forzar=False):
             continue
         c, mj = costos.get(k[0]), mg.get(k[1], -1)
         if c and c > 0 and mj is not None and mj >= 0:
-            precios[k] = round(c * (1 + mj / 100), 2)
+            precios[k] = precio_por_costo(c, mj)
             detalle[k] = {"costo": c, "margen": mj, "origen": "costo"}
         elif k in manual:
             precios[k] = manual[k]; detalle[k] = {"costo": c, "margen": None, "origen": "manual"}
