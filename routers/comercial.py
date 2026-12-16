@@ -129,7 +129,7 @@ async def config_leer(db: AsyncSession = Depends(get_db), u: dict = Depends(get_
     from routers.comercial_venta import cfg_valor
     from routers.comercial_venta import MARGENES
     return {"desc_max": await cfg_valor(db, "desc_max"), "apartado_dias": int(await cfg_valor(db, "apartado_dias")), "apartado_max": APARTADO_DIAS,
-            "desc_tarima": await cfg_valor(db, "desc_tarima"), "descuentos": {g: await cfg_valor(db, "desc_" + g) for g in MARGENES},
+            "desc_tarima": await cfg_valor(db, "desc_tarima"), "base_div": await cfg_valor(db, "base_div"), "piso_div": await cfg_valor(db, "piso_div"), "descuentos": {g: await cfg_valor(db, "desc_" + g) for g in MARGENES},
             "puede_editar": u["rol"] in ("admin", "gerente_comercial")}
 
 
@@ -143,12 +143,15 @@ async def config_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict
         dias = int(body.get("apartado_dias"))
         desc = await cfg_valor(db, "desc_max")
         dt = float(body.get("desc_tarima"))
+        bd, pd = float(body.get("base_div")), float(body.get("piso_div"))
         mg = {}
         for g in MARGENES:
             v = (body.get("descuentos") or {}).get(g)
             mg["desc_" + g] = -1.0 if v is None or str(v).strip() == "" else float(v)
     except (TypeError, ValueError):
         raise HTTPException(422, "Captura números válidos")
+    if not (0 < bd <= 1 and 0 < pd <= 1):
+        raise HTTPException(422, "Los divisores deben estar entre 0 y 1 (ej. 0.85 y 0.99)")
     if not 0 <= dt <= 100:
         raise HTTPException(422, "El descuento por tarima completa debe estar entre 0 y 100 %")
     if any(v < -1 or v > 100 for v in mg.values()):
@@ -156,7 +159,7 @@ async def config_guardar(body: dict, db: AsyncSession = Depends(get_db), u: dict
     if not 1 <= dias <= APARTADO_DIAS:
         raise HTTPException(422, f"Los días de apartado deben estar entre 1 y {APARTADO_DIAS}")
     from routers.inventario import log
-    for k, v in (("desc_max", desc), ("apartado_dias", float(dias)), ("desc_tarima", dt), *mg.items()):
+    for k, v in (("desc_max", desc), ("apartado_dias", float(dias)), ("desc_tarima", dt), ("base_div", bd), ("piso_div", pd), *mg.items()):
         r = await db.get(RehabConfig, k)
         if not r:
             r = RehabConfig(clave=k); db.add(r)
