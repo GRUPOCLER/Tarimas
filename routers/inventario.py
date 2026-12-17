@@ -203,7 +203,15 @@ async def api_ubicacion(codigo: str, db: AsyncSession = Depends(get_db), u: dict
     if not ub:
         raise HTTPException(404, f"No existe la ubicacion {codigo}")
     return {"codigo": ub.codigo, "bodega": txt(ub.bodega), "zona": txt(ub.zona), "rack": rack_de_codigo(ub.codigo), "nivel": txt(ub.nivel),
-            "capacidad": ub.capacidad, "productos": (await exist_por_codigo(db)).get(ub.codigo, [])}
+            "capacidad": ub.capacidad, "productos": (await exist_por_codigo(db)).get(ub.codigo, []), "fuera_odoo": await ocupacion_fuera_odoo(db, ub.codigo)}
+
+
+async def ocupacion_fuera_odoo(db, codigo):
+    """Equipos rehabilitados con esta ubicacion asignada en la plataforma (no existen en Odoo, asi que no salen en las existencias)."""
+    from models.models import RehabEquipo
+    c = txt(codigo).strip().upper()
+    eqs = (await db.execute(select(RehabEquipo).where(func.upper(func.trim(RehabEquipo.ubicacion)) == c, RehabEquipo.estado != "salido").order_by(RehabEquipo.folio))).scalars().all()
+    return [{"fuente": "Rehabilitados (fuera de Odoo)", "folio": e.folio, "modelo": txt(e.modelo), "serie": txt(e.serie), "grado": txt(e.grado), "estado": txt(e.estado), "tarima": txt(e.tarima_nombre or e.tarima)} for e in eqs]
 
 
 @router.get("/producto")
