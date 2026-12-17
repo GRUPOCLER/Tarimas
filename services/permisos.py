@@ -56,8 +56,13 @@ MODULOS = {
         "roles": ["vendedor", "comercial", "gerente_comercial", "garantias"],
     },
     "calculadora": {
-        "nombre": "Pesos y Medidas", "ruta": "/calculadora", "disponible": True,
-        "desc": "Calculadora de pesos y medidas: peso, volumen, unidad recomendada y Excel para Carta Porte 3.1, con el catalogo del sistema",
+        "nombre": "Cálculo de unidad", "ruta": "/calculadora", "disponible": True,
+        "desc": "Peso, volumen, unidad recomendada y Excel para Carta Porte 3.1, con el Catalogo de Pesos y Medidas",
+        "roles": ["operador", "gerente"],
+    },
+    "catalogo": {
+        "nombre": "Catálogo de Pesos y Medidas", "ruta": "/catalogo", "disponible": True,
+        "desc": "Pesos, medidas y caja master de cada SKU, completados con Odoo; avisa de los productos nuevos por registrar",
         "roles": ["operador", "gerente"],
     },
     "portal_ov": {

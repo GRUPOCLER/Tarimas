@@ -166,6 +166,10 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[migracion] omitida ({stmt}): {type(e).__name__}: {e}")
     await _migrar_accesos_por_modulo()
+    try:
+        await _migrar_catalogo()
+    except Exception as e:
+        print(f"[migracion] catalogo omitida: {type(e).__name__}: {e}")
     await _asegurar_admins()
     tarea_sync = None
     if inventario.INTERVALO_MIN and os.getenv("ODOO_URL"):
@@ -173,6 +177,28 @@ async def lifespan(app: FastAPI):
     yield
     if tarea_sync:
         tarea_sync.cancel()
+
+async def _migrar_catalogo():
+    """Una sola vez: el Catalogo de Pesos y Medidas pasa a ser modulo propio. Quien lo usaba desde Embarques o Refacciones
+    lo conserva (gerente si era gerente; solo lectura si todos sus roles eran de solo lectura; operador en los demas)."""
+    from sqlalchemy import select, func
+    from database import AsyncSessionLocal
+    from models.models import UsuarioModulo, CatalogoEditor
+    async with AsyncSessionLocal() as db:
+        if (await db.execute(select(func.count()).select_from(UsuarioModulo).where(UsuarioModulo.modulo == "catalogo"))).scalar():
+            return
+        filas = (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo.in_(("embarques", "refacciones"))))).scalars().all()
+        roles = {}
+        for f in filas:
+            roles.setdefault(f.usuario, []).append(f.rol)
+        for e in (await db.execute(select(CatalogoEditor))).scalars():
+            roles.setdefault(e.usuario, ["operador"])
+        for u, rs in roles.items():
+            rol = "gerente" if "gerente" in rs else "visualizador" if all(r == "visualizador" for r in rs) else "operador"
+            db.add(UsuarioModulo(usuario=u, modulo="catalogo", rol=rol))
+        await db.commit()
+        print(f"[migracion] Catalogo como modulo propio: {len(roles)} usuarios")
+
 
 async def _migrar_accesos_por_modulo():
     """Una sola vez: pasa el rol global anterior a accesos por modulo.

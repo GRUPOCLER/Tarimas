@@ -14,7 +14,7 @@ SEGURAS = {"GET", "HEAD", "OPTIONS"}
 # prefijo de ruta -> modulos a los que pertenece (si el usuario es visualizador en todos los que tiene de esta lista, no escribe)
 PREFIJOS = {
     "/api/entregas": ["embarques"], "/api/reimpresiones": ["embarques"], "/api/analisis": ["embarques"], "/api/dashboard": ["embarques"],
-    "/api/catalogo": ["embarques", "calculadora"], "/api/calculadora": ["calculadora"],
+    "/api/catalogo": ["catalogo"], "/api/calculadora": ["calculadora"],
     "/api/inventario": ["inventario"], "/api/acomodo": ["inventario", "rehab"], "/api/recepcion": ["inventario", "rehab"],
     "/api/ov": ["refacciones"], "/api/ov-alertas": ["refacciones"], "/api/ov-cuadrillas": ["refacciones"], "/api/ov-reportes": ["refacciones"],
     "/api/incidencias": ["refacciones"], "/api/seguimiento": ["refacciones", "comercial"],
