@@ -26,6 +26,7 @@ ROLES_INFO = {
     "comercial":   "Comercial: captura precios, aparta y vende rehabilitados",
     "garantias":   "Servicio y Garantia (ventas): ve las ofertas y registra ventas de rehabilitados, sin ver la lista de precios",
     "visualizador": "Solo lectura: ve toda la informacion del modulo y no puede crear, editar, cargar, aprobar, imprimir ni cancelar nada",
+    "seguimiento": "Seguimiento: consulta cualquier OV y ve el listado completo de guias de paqueteria",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
 }
 
@@ -51,8 +52,8 @@ MODULOS = {
         "roles": ["sy", "almacen", "auditor"],
     },
     "comercial": {
-        "nombre": "Ventas y Seguimiento", "ruta": "/comercial", "disponible": True,
-        "desc": "Precios, ofertas y venta de rehabilitados; rastreo de OV de Refacciones y seguimiento de guias de paqueteria",
+        "nombre": "Ventas de rehabilitados", "ruta": "/comercial", "disponible": True,
+        "desc": "Precios, ofertas y venta de equipos rehabilitados",
         "roles": ["vendedor", "comercial", "gerente_comercial", "garantias"],
     },
     "calculadora": {
@@ -66,9 +67,9 @@ MODULOS = {
         "roles": ["operador", "gerente"],
     },
     "portal_ov": {
-        "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
-        "desc": "Vendedores: busca tu OV y sigue su avance. Sucursal Raiker: confirma lo recibido y reporta diferencias",
-        "roles": ["vendedor", "sucursal"],
+        "nombre": "Seguimiento de OV y guías", "ruta": "/portal", "disponible": True,
+        "desc": "Avance de una OV y guías de paquetería. Sucursal Raiker: confirma lo recibido y reporta diferencias",
+        "roles": ["vendedor", "seguimiento", "sucursal"],
     },
 }
 
@@ -120,6 +121,19 @@ def acceso_modulo(modulo: str):
         if not rol:
             raise HTTPException(status_code=403, detail="No tienes acceso a este modulo")
         return {**user, "rol": rol, "modulo": modulo}
+    return dep
+
+def acceso_seguimiento():
+    """OV y guias: entra quien tiene Seguimiento de OV y guias (vendedor o seguimiento) o, como antes, Ventas (comercial).
+    El rol que ven las rutas es el de Comercial: 'comercial' = listado completo; 'vendedor' = solo lo suyo."""
+    async def dep(user: dict = Depends(usuario_actual)):
+        m = user["modulos"]
+        rp = m.get("portal_ov")
+        if rp in ("vendedor", "seguimiento", "admin"):
+            return {**user, "rol": {"seguimiento": "comercial"}.get(rp, rp), "modulo": "portal_ov"}
+        if m.get("comercial"):
+            return {**user, "rol": m["comercial"], "modulo": "comercial"}
+        raise HTTPException(status_code=403, detail="No tienes acceso a este modulo")
     return dep
 
 async def guardar_modulos(db: AsyncSession, usuario: str, modulos: dict):

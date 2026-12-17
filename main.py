@@ -167,6 +167,10 @@ async def lifespan(app: FastAPI):
             print(f"[migracion] omitida ({stmt}): {type(e).__name__}: {e}")
     await _migrar_accesos_por_modulo()
     try:
+        await _migrar_seguimiento()
+    except Exception as e:
+        print(f"[migracion] seguimiento omitida: {type(e).__name__}: {e}")
+    try:
         await _migrar_catalogo()
     except Exception as e:
         print(f"[migracion] catalogo omitida: {type(e).__name__}: {e}")
@@ -177,6 +181,28 @@ async def lifespan(app: FastAPI):
     yield
     if tarea_sync:
         tarea_sync.cancel()
+
+async def _migrar_seguimiento():
+    """Una sola vez: OV y guias pasan de Ventas al modulo Seguimiento de OV y guias (portal_ov). Quien las usaba conserva el acceso:
+    comercial y gerente_comercial -> seguimiento; vendedor y garantias -> vendedor. No toca a quien ya tiene portal_ov."""
+    from sqlalchemy import select
+    from database import AsyncSessionLocal
+    from models.models import UsuarioModulo, RehabConfig
+    async with AsyncSessionLocal() as db:
+        if await db.get(RehabConfig, "migr_seguimiento"):
+            return
+        con_portal = {m.usuario for m in (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "portal_ov"))).scalars()}
+        n = 0
+        for m in (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "comercial"))).scalars().all():
+            if m.usuario in con_portal:
+                continue
+            rol = "seguimiento" if m.rol in ("comercial", "gerente_comercial") else "vendedor" if m.rol in ("vendedor", "garantias") else None
+            if rol:
+                db.add(UsuarioModulo(usuario=m.usuario, modulo="portal_ov", rol=rol)); n += 1
+        db.add(RehabConfig(clave="migr_seguimiento", valor=1))
+        await db.commit()
+        print(f"[migracion] Seguimiento de OV y guias: {n} usuarios")
+
 
 async def _migrar_catalogo():
     """Una sola vez: el Catalogo de Pesos y Medidas pasa a ser modulo propio. Quien lo usaba desde Embarques o Refacciones
