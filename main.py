@@ -226,12 +226,12 @@ app = FastAPI(
 from services import solo_lectura
 app.middleware("http")(solo_lectura.middleware)
 app.add_middleware(Medidor)
+# Origenes extra (p. ej. el front de pruebas) en la variable ORIGENES_PERMITIDOS, separados por coma
+_origenes = ["https://cler-frontend-production.up.railway.app", "http://localhost:5173"]   # produccion y desarrollo local
+_origenes += [o.strip().rstrip("/") for o in os.getenv("ORIGENES_PERMITIDOS", "").split(",") if o.strip().startswith("http")]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://cler-frontend-production.up.railway.app",
-        "http://localhost:5173",  # desarrollo local
-    ],
+    allow_origins=list(dict.fromkeys(_origenes)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
