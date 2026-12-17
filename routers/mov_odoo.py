@@ -3,9 +3,11 @@ Odoo NUNCA se modifica. Para un SKU reconstruye las existencias por ubicacion co
 import re
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
+from models.models import RehabEquipo, RehabHistorial
 from routers.inventario import inv_user, exige_gestor
 from services import inv_odoo as O
 from services.inv_core import ahora
@@ -13,6 +15,35 @@ from services.inv_core import ahora
 router = APIRouter()
 EPS = 1e-6
 MAX_LINEAS = 5000
+FUENTE_REHAB = "Rehabilitados (plataforma, fuera de Odoo)"
+DESDE = {"UBICADO": "Recepción en Rehabilitados", "ALTA": "Alta en Rehabilitados", "REUBICA": "Reubicación en Rehabilitados"}
+
+
+async def rehabilitados_de(db, clave: str, d_ini: datetime, d_fin: datetime) -> dict:
+    """Equipos rehabilitados del SKU (modelo) con la ubicacion asignada en la plataforma y desde donde se asigno, mas sus movimientos del periodo."""
+    eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.modelo.ilike(f"%{clave[:3]}%")))).scalars().all() if O.norm_sku(e.modelo) == clave]
+    if not eqs:
+        return {"equipos": [], "movimientos": []}
+    por_id = {e.id: e for e in eqs}
+    hist = (await db.execute(select(RehabHistorial).where(RehabHistorial.equipo_id.in_(list(por_id))).order_by(RehabHistorial.fecha, RehabHistorial.id))).scalars().all()
+    ultima = {}
+    for h in hist:
+        if h.accion in DESDE:
+            ultima[h.equipo_id] = h
+    activos = []
+    for e in eqs:
+        if e.estado == "salido" or not (e.ubicacion or e.ubicacion_prevista):
+            continue
+        h = ultima.get(e.id)
+        if h:
+            desde, por, en = DESDE[h.accion], h.usuario, h.fecha
+        else:
+            desde, por, en = "Precarga de la relación de Servicio (sin confirmar en almacén)", "", None
+        activos.append({"folio": e.folio, "serie": e.serie or "", "grado": e.grado or e.grado_servicio or "", "estado": e.estado, "tarima": e.tarima_nombre or e.tarima or "",
+                        "ubicacion": e.ubicacion or e.ubicacion_prevista or "", "asignada_desde": desde, "asignada_por": por or "", "asignada_en": en.isoformat() if en else "", "fuente": FUENTE_REHAB})
+    movs = [{"fecha": h.fecha.isoformat() if h.fecha else "", "folio": por_id[h.equipo_id].folio, "serie": por_id[h.equipo_id].serie or "", "accion": h.accion, "detalle": h.detalle or "", "usuario": h.usuario or "", "fuente": FUENTE_REHAB}
+            for h in reversed(hist) if h.fecha and d_ini <= h.fecha < d_fin and h.accion in ("UBICADO", "ALTA", "REUBICA", "SALIDA", "ENTREGA")]
+    return {"equipos": sorted(activos, key=lambda x: x["ubicacion"]), "movimientos": movs}
 
 
 def orden_ubic(cod: str):
@@ -89,13 +120,14 @@ async def movimientos_odoo(sku: str, desde: str = "", hasta: str = "", historia_
 
     prods = await O.rpc("product.product", "search_read", [[["default_code", "ilike", sku.strip()]]], {"fields": ["default_code", "name"], "limit": 50})
     prods = [p for p in prods if O.norm_sku(p.get("default_code")) == clave]
-    if not prods:
-        raise HTTPException(404, "Odoo no tiene ese SKU")
-    raw = await _lineas_de_producto([p["id"] for p in prods], inicio)
+    reh = await rehabilitados_de(db, clave, d_ini, d_fin)
+    if not prods and not reh["equipos"]:
+        raise HTTPException(404, "Ese SKU no esta en Odoo ni en Rehabilitados")
+    raw = await _lineas_de_producto([p["id"] for p in prods], inicio) if prods else []
     truncado = len(raw) > MAX_LINEAS
     raw = raw[-MAX_LINEAS:]
     if not raw:
-        return {"sku": clave, "descripcion": prods[0].get("name") or "", "desde": d_ini.strftime("%Y-%m-%d"), "movimientos": [], "existencias": [], "documentos": [], "resumen": {"salidas": 0, "avisos": 0}, "ventana_dias": historia, "truncado": False}
+        return {"sku": clave, "descripcion": (prods[0].get("name") if prods else "") or "", "desde": d_ini.strftime("%Y-%m-%d"), "rehabilitados": reh["equipos"], "rehab_movimientos": reh["movimientos"], "movimientos": [], "existencias": [], "documentos": [], "resumen": {"salidas": 0, "avisos": 0}, "ventana_dias": historia, "truncado": False}
 
     uso = await _usos_ubicacion([l[k][0] for l in raw for k in ("location_id", "location_dest_id") if l.get(k)])
     fmt = await O._formatear_lineas(raw)
@@ -112,7 +144,7 @@ async def movimientos_odoo(sku: str, desde: str = "", hasta: str = "", historia_
     por_ub = {}
     for m in salidas:
         por_ub[m["origen"]] = por_ub.get(m["origen"], 0) + m["cantidad"]
-    return {"sku": clave, "descripcion": prods[0].get("name") or "", "desde": d_ini.strftime("%Y-%m-%d"), "hasta": (d_fin - timedelta(days=1)).strftime("%Y-%m-%d"),
+    return {"sku": clave, "descripcion": (prods[0].get("name") if prods else "") or "", "rehabilitados": reh["equipos"], "rehab_movimientos": reh["movimientos"], "desde": d_ini.strftime("%Y-%m-%d"), "hasta": (d_fin - timedelta(days=1)).strftime("%Y-%m-%d"),
             "ventana_dias": historia, "truncado": truncado, "movimientos": list(reversed(en_rango)), "existencias": res["existencias"], "documentos": por_documento([m for m in salidas if m["tipo"] == "OV"])[:300],
             "resumen": {"salidas": len(salidas), "avisos": sum(1 for m in salidas if m["aviso"]),
                         "por_ubicacion": sorted(([k, round(v, 3)] for k, v in por_ub.items()), key=lambda x: -x[1])}}
