@@ -1076,6 +1076,9 @@ class SygOR(Base):
     problema      = Column(String(40), index=True)
     area          = Column(String(40), index=True)
     cliente_tipo  = Column(String(30))
+    cliente       = Column(String(160))
+    estado_origen = Column(String(60))
+    resolucion    = Column(Text)
 
 
 class SygLinea(Base):

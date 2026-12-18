@@ -17,10 +17,10 @@ def ok(c, m):
     if not c: fallas.append(m); print("FALLA:", m)
 
 COLS = ["Articulo", "Nombre Articulo", "Cantidad", "Descripcion", "Estatus OR", "Fecha Cierre", "Fecha Creacion", "ID Llamada", "Importe antes IVA", "Item", "Piezas",
-        "Usuario SAP OK", "Tipo de Item", "Tipo de Problema", "Tiempo Transcurrido en Dias", "Folio Entrega", "Tipo de Cliente"]
+        "Usuario SAP OK", "Tipo de Item", "Tipo de Problema", "Tiempo Transcurrido en Dias", "Folio Entrega", "Tipo de Cliente", "Nombre Cliente", "Estado Origen", "Resolucion"]
 def fila(**k):
     base = {"Articulo": "EQA", "Nombre Articulo": "Equipo A", "Estatus OR": "Cerrado", "Fecha Creacion": datetime(2026, 11, 3), "Fecha Cierre": datetime(2026, 11, 13), "Piezas": 1,
-            "Usuario SAP OK": "SERVICIO Y GARANTIA TSYG-CSM", "Tipo de Item": "Refacción", "Tipo de Problema": "DEFECTO DE FABRICA", "Tiempo Transcurrido en Dias": 10, "Tipo de Cliente": "CLIENTE PROMEDIO"}
+            "Usuario SAP OK": "SERVICIO Y GARANTIA TSYG-CSM", "Tipo de Item": "Refacción", "Tipo de Problema": "DEFECTO DE FABRICA", "Tiempo Transcurrido en Dias": 10, "Tipo de Cliente": "CLIENTE PROMEDIO", "Nombre Cliente": "CLIENTE UNO", "Estado Origen": "VERACRUZ", "Resolucion": "SE CAMBIA\nPIEZA   Y SE PRUEBA"}
     base.update(k); return [base.get(c) for c in COLS]
 
 def libro():
@@ -68,7 +68,7 @@ async def run():
     c = cal["conteos"]
     ok(c.get("filas_sin_id_o_totales_descartadas") == 3, f"Total, renglon vacio y nota descartados {c}")
     ok(c.get("renglones_duplicados_descartados") == 1, "duplicado exacto descartado")
-    ok(c.get("renglones_de_servicio_fuera_del_reporte") == 1, "mano de obra fuera (su Cantidad es en pesos)")
+    ok(c.get("renglones_de_servicio_guardados_aparte") == 1, "mano de obra aparte (su Cantidad es en pesos)")
     ok(c.get("insumos_de_taller_reclasificados_a_consumible") == 1, "thinner pasa a consumible")
     ok(c.get("servicios_o_genericos_que_no_son_refaccion") == 1, "CTALLER no es refaccion")
     ok(ors[300]["equipo"] == "EQAA" and ors[200]["problema"] == "REVISIÓN DE FUNCIONAMIENTO" and ors[400]["problema"] == "SIN CLASIFICAR", "equipo normalizado y problema completado")
@@ -85,8 +85,22 @@ async def run():
     ok(r["pendientes_total"] == 1 and r["pendientes"][0]["or"] == 300, "pendientes (OR abierta con su refaccion)")
     ok(k["equipos_distintos"] == 3 and k["ors_sin_equipo"] == 0, f"productos distintos {k}")
     ok(S.reporte(ors, ln, desde="2026-01-01", hasta="2026-12-31", fallas=True)["kpis"]["ors"] == 8, "solo fallas excluye lo sin clasificar")
-    d = S.detalle_equipo(ors, ln, "eqa", desde="2026-01-01", hasta="2026-12-31")
-    ok(d["atenciones"] == 5 and d["refacciones"][0]["item"] == "PIE1", "detalle de equipo")
+    p = S.producto(ors, ln, "eq-a", desde="2026-01-01", hasta="2026-12-31")           # el codigo se acepta con guion y en minusculas
+    kp = p["kpis"]
+    ok(p["encontrado"] and p["equipo"] == "EQA" and kp["ors_asignadas"] == 5 and kp["atenciones"] == 5 and kp["cerradas"] == 5, f"ficha: ORs {kp}")
+    ok(kp["dias_prom"] == 10 and kp["dias_mediana"] == 10 and kp["dias_p90"] == 10 and kp["dias_max"] == 10, "tiempos de cierre")
+    ok(kp["lugar"] == 1 and kp["de_productos"] == 3 and kp["clase"] == "A", f"lugar en el 80/20 {kp['lugar']} {kp['de_productos']} {kp['clase']}")
+    ok(p["causas"][0]["problema"] == "DEFECTO DE FÁBRICA" and p["causas"][0]["ors"] == 5 and p["causas"][0]["dias_prom"] == 10, "tipos de falla con dias")
+    rf = {x["item"]: x for x in p["refacciones"]}
+    ok(rf["PIE1"]["unidades"] == 10 and rf["PIE1"]["ors"] == 5 and rf["PIE1"]["pct_atenciones"] == 1.0 and rf["PIE2"]["unidades"] == 1 and "THI200L" not in rf, f"refacciones de la ficha {rf.keys()}")
+    ok(p["servicios"][0]["item"] == "PUESTA EN MARCHA CLASE B" and p["servicios"][0]["importe"] == 1000 and p["servicios"][0]["ors"] == 1, "servicio realizado (mano de obra) aparte de las piezas")
+    ok(p["consumibles"][0]["item"] == "THI200L", "consumibles de la ficha")
+    ok(sum(h["ors"] for h in p["histograma_dias"]) == 5 and p["histograma_dias"][1]["ors"] == 5, "histograma de dias")
+    ok(len(p["ors"]) == 5 and p["ors"][0]["resolucion"] == "SE CAMBIA PIEZA Y SE PRUEBA" and p["ors"][0]["estado"] == "VERACRUZ", "lista de ORs con resolucion limpia")
+    ok(S.producto(ors, ln, "EQB", desde="2026-01-01", hasta="2026-12-31")["kpis"]["canceladas"] == 1, "cancelada no es atencion")
+    ok([b["equipo"] for b in S.buscar(ors, "eqa")][:2] == ["EQA", "EQAA"] and S.buscar(ors, "equipo b")[0]["equipo"] == "EQB", "buscador por codigo y por nombre")
+    ok(S.buscar(ors, "eqaaa")[0]["equipo"] == "EQAA" and S.buscar(ors, "eqaaa")[0]["parecido"] is True, "buscador sugiere el codigo mas parecido")
+    ok(S.producto(ors, ln, "NOEXISTE")["encontrado"] is False, "producto inexistente")
     # --- API ---
     tr = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=tr, base_url="http://t") as cl:
@@ -101,7 +115,11 @@ async def run():
         r = await cl.post("/api/syg-compras/cargar", headers=Hg, files={"archivo": ("x.xlsx", b"no es excel", "application/octet-stream")}); ok(r.status_code == 400, "archivo invalido")
         r = await cl.get("/api/syg-compras/resumen?desde=2026-01-01&hasta=2026-12-31", headers=Hc); j = r.json()
         ok(r.status_code == 200 and j["kpis"]["ors"] == 9 and j["equipos"][0]["equipo"] == "EQA", "compras ve el reporte")
-        r = await cl.get("/api/syg-compras/equipo?sku=EQA&desde=2026-01-01&hasta=2026-12-31", headers=Hc); ok(r.json()["atenciones"] == 5, "detalle por API")
+        r = await cl.get("/api/syg-compras/producto?sku=eqa&desde=2026-01-01&hasta=2026-12-31", headers=Hc); j = r.json()
+        ok(r.status_code == 200 and j["kpis"]["atenciones"] == 5 and j["catalogo"]["en_catalogo"] and j["catalogo"]["descripcion"] == "Equipo A", f"ficha por API {r.text[:200]}")
+        ok((await cl.get("/api/syg-compras/producto?sku=EQAA", headers=Hc)).json()["catalogo"]["en_catalogo"] is False, "producto mal capturado: fuera de catalogo")
+        ok([x["equipo"] for x in (await cl.get("/api/syg-compras/buscar?q=eq", headers=Hc)).json()][0] == "EQA", "buscador por API")
+        ok((await cl.get("/api/syg-compras/producto?sku=ZZZ", headers=Hx)).status_code == 403, "sin modulo no consulta")
         r = await cl.get("/api/syg-compras/validacion", headers=Hc); v = r.json()
         ok(r.status_code == 200 and [e["codigo"] for e in v["equipos_fuera_de_catalogo"]] == ["EQAA"] and v["equipos_fuera_de_catalogo"][0]["sugerido"] == "EQA", f"equipo mal capturado con sugerencia {v.get('equipos_fuera_de_catalogo')}")
         ok(any(x["codigo"] == "PIEX9" and x["sugerido"] == "" or x["codigo"] == "PIEX9" for x in v["refacciones_fuera_de_catalogo"]), "refaccion fuera de catalogo")

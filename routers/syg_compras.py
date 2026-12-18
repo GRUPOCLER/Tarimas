@@ -22,7 +22,8 @@ async def _cargar_mem(db):
         return None, {}, []
     if _mem["id"] != c.id:
         ors = {o.id: {"id": o.id, "equipo": o.equipo, "equipo_nombre": o.equipo_nombre or "", "estatus": o.estatus, "grupo": o.grupo, "creada": o.creada, "cierre": o.cierre,
-                      "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or ""}
+                      "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or "",
+                      "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or ""}
                for o in (await db.execute(select(SygOR))).scalars()}
         ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0}
               for l in (await db.execute(select(SygLinea))).scalars()]
@@ -57,7 +58,8 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
         raise HTTPException(400, "El archivo no trae ORs.")
     await db.execute(delete(SygLinea)); await db.execute(delete(SygOR))
     db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
-                      dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"]) for o in ors.values()])
+                      dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"],
+                      cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"]) for o in ors.values()])
     db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"]) for l in lineas])
     c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
     db.add(c)
@@ -74,12 +76,24 @@ async def resumen(desde: str = "", hasta: str = "", area: str = "", problema: st
     return S.reporte(ors, ln, desde or None, hasta or None, area, problema, fallas=fallas)
 
 
-@router.get("/equipo")
-async def equipo(sku: str, desde: str = "", hasta: str = "", fallas: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+@router.get("/buscar")
+async def buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, ors, ln = await _cargar_mem(db)
+    return S.buscar(ors, q) if c else []
+
+
+@router.get("/producto")
+async def producto(sku: str, desde: str = "", hasta: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Ficha completa de un producto por SKU (acepta el codigo con o sin guiones y en minusculas)."""
     c, ors, ln = await _cargar_mem(db)
     if not c:
         raise HTTPException(404, "Aun no se carga la base.")
-    return S.detalle_equipo(ors, ln, sku, desde or None, hasta or None, fallas)
+    r = S.producto(ors, ln, sku, desde or None, hasta or None)
+    if r.get("encontrado"):
+        k = S.norm(sku)
+        cat = [i for i in (await db.execute(select(CatalogoItem).where(CatalogoItem.sku.ilike(f"%{k[:4]}%")))).scalars() if S.norm(i.sku) == k]
+        r["catalogo"] = {"en_catalogo": bool(cat), "descripcion": (cat[0].descripcion or "") if cat else ""}
+    return r
 
 
 @router.get("/validacion")
