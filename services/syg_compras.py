@@ -15,7 +15,13 @@ _INSUMO_COD = re.compile(r"^(THI\d|SPRAPIN|PIN-|ESMER\d)", re.I)   # el codigo, 
 ABIERTOS = ("Abierto", "Facturación", "Pedido", "Pendiente")
 CAMPOS = {"id": "ID Llamada", "equipo": "Articulo", "nombre": "Nombre Articulo", "estatus": "Estatus OR", "creada": "Fecha Creacion", "cierre": "Fecha Cierre",
           "dias": "Tiempo Transcurrido en Dias", "problema": "Tipo de Problema", "area": "Usuario SAP OK", "cliente": "Tipo de Cliente", "nombre_cliente": "Nombre Cliente", "estado": "Estado Origen", "resolucion": "Resolucion",
-          "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
+          "ticket": "Ticket", "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
+
+
+def norm_ticket(s) -> str:
+    """Ticket de la plataforma Korei: KMX + 6 digitos (en mayusculas). Cualquier otra cosa no sirve para cruzar."""
+    t = re.sub(r"\s+", "", str(s or "")).upper()
+    return t if re.fullmatch(r"KMX\d{6}", t) else ""
 
 
 def norm(s) -> str:
@@ -94,9 +100,18 @@ def limpiar(filas: list) -> tuple:
             o = ors[oid] = {"id": oid, "equipo": norm(f.get(CAMPOS["equipo"])) or "SIN-EQUIPO", "equipo_nombre": str(f.get(CAMPOS["nombre"]) or "").strip(),
                             "estatus": est, "grupo": "cerrado" if est == "Cerrado" else "cancelado" if est == "Cancelado" else "abierto",
                             "creada": _fecha(f.get(CAMPOS["creada"])), "cierre": _fecha(f.get(CAMPOS["cierre"])), "dias_cierre": _num(f.get(CAMPOS["dias"])),
-                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "cliente": str(f.get(CAMPOS["nombre_cliente"]) or "").strip(), "estado_origen": str(f.get(CAMPOS["estado"]) or "").strip(), "resolucion": ""}
+                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "cliente": str(f.get(CAMPOS["nombre_cliente"]) or "").strip(), "estado_origen": str(f.get(CAMPOS["estado"]) or "").strip(), "resolucion": "", "ticket": ""}
             if o["equipo"] == "SIN-EQUIPO":
                 marca("or_sin_equipo", oid)
+        if not o["ticket"] and f.get(CAMPOS["ticket"]):
+            t_raw = str(f.get(CAMPOS["ticket"])).strip()
+            t = norm_ticket(t_raw)
+            if t:
+                o["ticket"] = t
+                if t_raw != t:
+                    marca("ticket_normalizado", t_raw)
+            else:
+                marca("ticket_invalido", t_raw)
         if not o["resolucion"] and f.get(CAMPOS["resolucion"]):
             o["resolucion"] = re.sub(r"\s+", " ", str(f.get(CAMPOS["resolucion"]))).strip()[:500]
         item = str(f.get(CAMPOS["item"]) or "").strip()

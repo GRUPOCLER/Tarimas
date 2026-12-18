@@ -1079,6 +1079,33 @@ class SygOR(Base):
     cliente       = Column(String(160))
     estado_origen = Column(String(60))
     resolucion    = Column(Text)
+    ticket        = Column(String(12), index=True)             # KMX + 6 digitos, normalizado
+
+
+class SygTicket(Base):
+    """Tickets de la plataforma Korei (copia local; se actualiza por folio al cargar el CSV del BI). Sin cliente ni descripcion."""
+    __tablename__ = "syg_ticket"
+    ticket        = Column(String(20), primary_key=True)
+    distribuidor  = Column(String(120))
+    factura       = Column(String(60))
+    modelo        = Column(String(80), index=True)
+    creado        = Column(DateTime, index=True)
+    cierre        = Column(DateTime)
+    estatus       = Column(String(60))
+    centro        = Column(String(120))
+    clasificacion = Column(String(40), index=True)
+
+
+class SygTicketCarga(Base):
+    __tablename__ = "syg_ticket_carga"
+    id       = Column(Integer, primary_key=True, autoincrement=True)
+    archivo  = Column(String(200))
+    por      = Column(String(50))
+    en       = Column(DateTime, server_default=func.now())
+    filas    = Column(Integer, default=0)
+    nuevos   = Column(Integer, default=0)
+    actualizados = Column(Integer, default=0)
+    calidad  = Column(Text)
 
 
 class SygLinea(Base):
