@@ -158,3 +158,31 @@ async def run():
     print("FALLAS:", fallas or "ninguna")
 
 asyncio.run(run())
+
+# ---- Tickets Korei ----
+from services import syg_tickets as T
+from services.syg_compras import norm_ticket
+assert norm_ticket(" kmx011338 ") == "KMX011338" and norm_ticket("KMX16810") == "" and norm_ticket("KMX00000") == "" and norm_ticket("KMX000 (P") == ""
+csv_ok = ("Ticket #,Cliente,Distribuidor,Factura Equipo,Fecha Creación Raw,Modelo Equipo,Descripción,Nombre Estatus Web,Centro de Servicio,Clasificación de Centro,Fecha Cierre Raw\n"
+          "KMX000001,Juan,D1,F1,2026-01-05 10:00:00,HKS-140,falla,Cierre del proceso,KOREI GDL,Centros de Servicio KOREI,2026-01-20 10:00:00\n"
+          "kmx000002,Ana,ELIGE UN DISTRIBUIDOR...,F2,2026-01-06 10:00:00,FORTE750XT,x,Abierto,Raiker Pue,Centro de Servicio Raiker,\n"
+          "KMX000003,Z,D3,F3,0000-00-00 00:00:00,H,y,Abierto,T,Centro de Servicio Autorizado,\n"
+          "KMX000004,Y,D3,F4,2026-02-01 10:00:00,H,y,Cierre del proceso,T,Centro de Servicio Autorizado,2026-01-01 10:00:00\n"
+          "KMX000005,Y,D3,F4,2026-03-01 10:00:00,H,y,Abierto,T,Centro de Servicio Autorizado,\n").encode("utf-8")
+tk, cal = T.leer(csv_ok)
+assert set(tk) == {"KMX000001", "KMX000002", "KMX000004", "KMX000005"}, set(tk)
+assert cal["conteos"]["sin_fecha_creacion"] == 1 and cal["conteos"]["distribuidor_sin_elegir"] == 1 and cal["conteos"]["cierre_antes_de_creacion"] == 1
+assert tk["KMX000002"]["distribuidor"] == "" and tk["KMX000004"]["cierre"] is None and tk["KMX000001"]["modelo"] == "HKS140"
+assert "cliente" not in tk["KMX000001"] and "descripcion" not in tk["KMX000001"]
+assert T.leer(csv_ok.replace(b",", b";"))[0].keys() == tk.keys()                       # separador ;
+ors_t = {1: {"id": 1, "ticket": "KMX000001"}, 2: {"id": 2, "ticket": "KMX000001"}, 3: {"id": 3, "ticket": "KMX999999"}, 4: {"id": 4, "ticket": ""}}
+r = T.reporte(tk, ors_t)
+k = r["kpis"]
+assert (k["tickets"], k["cerrados"], k["con_or"], k["sin_or"]) == (4, 1, 1, 3) and k["tasa_cierre"] == 0.25 and k["dias_mediana"] == 15.0
+assert (k["ors_con_ticket"], k["ors_sin_ticket"], k["ors_ticket_no_encontrado"], k["sin_distribuidor"]) == (3, 1, 1, 1)
+assert r["por_mes"][-1].get("incompleto") and {c["clasificacion"] for c in r["por_clasificacion"]} == {"Centros de Servicio KOREI", "Centro de Servicio Raiker", "Centro de Servicio Autorizado"}
+try:
+    T.leer(b"a,b\n1,2\n"); assert False
+except ValueError:
+    pass
+print("tickets OK")

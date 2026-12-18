@@ -6,8 +6,8 @@ from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import SygCarga, SygOR, SygLinea, CatalogoItem, CatalogoRefacciones
-from services import syg_compras as S
+from models.models import SygCarga, SygOR, SygLinea, SygTicket, SygTicketCarga, CatalogoItem, CatalogoRefacciones
+from services import syg_compras as S, syg_tickets as T
 from services.permisos import acceso_modulo
 
 router = APIRouter()
@@ -23,7 +23,7 @@ async def _cargar_mem(db):
     if _mem["id"] != c.id:
         ors = {o.id: {"id": o.id, "equipo": o.equipo, "equipo_nombre": o.equipo_nombre or "", "estatus": o.estatus, "grupo": o.grupo, "creada": o.creada, "cierre": o.cierre,
                       "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or "",
-                      "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or ""}
+                      "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or "", "ticket": o.ticket or ""}
                for o in (await db.execute(select(SygOR))).scalars()}
         ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0, "alerta": [a for a in (l.alerta or "").split(",") if a]}
               for l in (await db.execute(select(SygLinea))).scalars()]
@@ -75,7 +75,7 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
     await db.execute(delete(SygLinea)); await db.execute(delete(SygOR))
     db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
                       dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"],
-                      cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"]) for o in ors.values()])
+                      cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"], ticket=o.get("ticket") or None) for o in ors.values()])
     db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"], alerta=",".join(l.get("alerta") or [])) for l in lineas])
     c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
     db.add(c)
@@ -146,3 +146,61 @@ async def exportar(que: str = "refacciones", desde: str = "", hasta: str = "", f
     for f in filas:
         w.writerow([" | ".join(f.get(k)) if isinstance(f.get(k), list) else f.get(k, "") for k, _ in cols])
     return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="syg_{que}.csv"'})
+
+
+# ---- Tickets de la plataforma Korei (copia local, cargada desde el CSV del BI) ----
+_mt = {"id": None, "t": {}}
+
+
+async def _tickets_mem(db):
+    c = (await db.execute(select(SygTicketCarga).order_by(SygTicketCarga.id.desc()).limit(1))).scalar_one_or_none()
+    if c and _mt["id"] != c.id:
+        _mt.update(id=c.id, t={t.ticket: {"ticket": t.ticket, "distribuidor": t.distribuidor or "", "factura": t.factura or "", "modelo": t.modelo or "", "creado": t.creado, "cierre": t.cierre,
+                                          "estatus": t.estatus or "", "centro": t.centro or "", "clasificacion": t.clasificacion or ""} for t in (await db.execute(select(SygTicket))).scalars()})
+    return c, _mt["t"]
+
+
+@router.get("/tickets/estado")
+async def tickets_estado(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c = (await db.execute(select(SygTicketCarga).order_by(SygTicketCarga.id.desc()).limit(1))).scalar_one_or_none()
+    if not c:
+        return {"cargada": False}
+    n = len((await _tickets_mem(db))[1])
+    return {"cargada": True, "archivo": c.archivo, "por": c.por, "en": c.en.isoformat() if c.en else None, "filas": c.filas, "nuevos": c.nuevos, "actualizados": c.actualizados, "total": n, "calidad": json.loads(c.calidad or "{}")}
+
+
+@router.post("/tickets/cargar")
+async def tickets_cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Suma o actualiza por folio (no borra los que no vengan): se puede cargar todo el historico o solo lo nuevo. Solo gerente o admin."""
+    if u["rol"] not in ("admin", "gerente"):
+        raise HTTPException(403, "Solo un gerente o el administrador carga los tickets.")
+    data = await archivo.read()
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "El archivo es demasiado grande.")
+    try:
+        tk, cal = T.leer(data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception:
+        raise HTTPException(400, "No se pudo leer el archivo. Debe ser el CSV o Excel que sale de la consulta del BI.")
+    if not tk:
+        raise HTTPException(400, "El archivo no trae tickets validos.")
+    folios = list(tk)
+    existentes = set()
+    for i in range(0, len(folios), 5000):
+        existentes |= set((await db.execute(select(SygTicket.ticket).where(SygTicket.ticket.in_(folios[i:i + 5000])))).scalars())
+        await db.execute(delete(SygTicket).where(SygTicket.ticket.in_(folios[i:i + 5000])))
+    db.add_all([SygTicket(**v) for v in tk.values()])
+    db.add(SygTicketCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(tk), nuevos=len(tk) - len(existentes), actualizados=len(existentes), calidad=json.dumps(cal, ensure_ascii=False)))
+    await db.commit()
+    _mt["id"] = None
+    return {"ok": True, "tickets": len(tk), "nuevos": len(tk) - len(existentes), "actualizados": len(existentes), "calidad": cal}
+
+
+@router.get("/tickets/resumen")
+async def tickets_resumen(desde: str = "", hasta: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, tk = await _tickets_mem(db)
+    if not c:
+        return {"vacio": True}
+    _, ors, _ = await _cargar_mem(db)
+    return T.reporte(tk, ors or {}, desde or None, hasta or None)
