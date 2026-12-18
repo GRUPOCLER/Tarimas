@@ -28,6 +28,7 @@ ROLES_INFO = {
     "visualizador": "Solo lectura: ve toda la informacion del modulo y no puede crear, editar, cargar, aprobar, imprimir ni cancelar nada",
     "seguimiento": "Seguimiento: consulta cualquier OV y ve el listado completo de guias de paqueteria",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
+    "compras":     "Compras: consulta el reporte de Servicio y Garantia (incidencias y refacciones); no carga la base",
 }
 
 MODULOS = {
@@ -65,6 +66,11 @@ MODULOS = {
         "nombre": "Catálogo de Pesos y Medidas", "ruta": "/catalogo", "disponible": True,
         "desc": "Pesos, medidas y caja master de cada SKU, completados con Odoo; avisa de los productos nuevos por registrar",
         "roles": ["operador", "gerente"],
+    },
+    "compras_syg": {
+        "nombre": "Servicio y Garantía para Compras", "ruta": "/compras-syg", "disponible": True,
+        "desc": "Incidencias por producto, refacciones utilizadas, 80/20 y revisión de errores de captura contra los catálogos",
+        "roles": ["compras", "gerente"],
     },
     "portal_ov": {
         "nombre": "Seguimiento de OV y guías", "ruta": "/portal", "disponible": True,

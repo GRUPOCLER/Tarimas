@@ -1048,3 +1048,43 @@ class RehabCosto(Base):
     costo          = Column(Float)
     iva            = Column(Float)        # tasa de IVA de venta del producto en Odoo (0.16, 0 ...); vacio = no se pudo leer
     actualizado_en = Column(DateTime)
+
+
+# ── REPORTE DE SERVICIO Y GARANTIA PARA COMPRAS (base de ORs cargada desde Excel) ─────────────
+class SygCarga(Base):
+    """Ultima carga de la base de ORs de Servicio y Garantia (se reemplaza completa en cada carga)."""
+    __tablename__ = "syg_carga"
+    id       = Column(Integer, primary_key=True, autoincrement=True)
+    archivo  = Column(String(200))
+    por      = Column(String(50))
+    en       = Column(DateTime, server_default=func.now())
+    filas    = Column(Integer, default=0)
+    ors      = Column(Integer, default=0)
+    calidad  = Column(Text)          # JSON con lo corregido y lo marcado al cargar
+
+
+class SygOR(Base):
+    __tablename__ = "syg_or"
+    id            = Column(Integer, primary_key=True)          # ID Llamada
+    equipo        = Column(String(60), index=True)
+    equipo_nombre = Column(Text)
+    estatus       = Column(String(20))                          # Cerrado | Cancelado | Abierto | Facturación | Pedido | Pendiente
+    grupo         = Column(String(12), index=True)             # cerrado | cancelado | abierto
+    creada        = Column(DateTime, index=True)
+    cierre        = Column(DateTime)
+    dias_cierre   = Column(Float)
+    problema      = Column(String(40), index=True)
+    area          = Column(String(40), index=True)
+    piezas_eq     = Column(Integer, default=1)
+    cliente_tipo  = Column(String(30))
+
+
+class SygLinea(Base):
+    __tablename__ = "syg_linea"
+    id          = Column(Integer, primary_key=True, autoincrement=True)
+    or_id       = Column(Integer, index=True, nullable=False)
+    tipo        = Column(String(12), index=True)               # refaccion | consumible | otro
+    item        = Column(String(60), index=True)
+    descripcion = Column(Text)
+    cantidad    = Column(Float, default=0)
+    importe     = Column(Float, default=0)
