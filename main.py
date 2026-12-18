@@ -26,6 +26,7 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS cliente VARCHAR(160)"))
         await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS estado_origen VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS resolucion TEXT"))
+        await conn.execute(text("ALTER TABLE syg_linea ADD COLUMN IF NOT EXISTS alerta VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE inv_ubicaciones ADD COLUMN IF NOT EXISTS almacen_id INTEGER"))
         await conn.execute(text("ALTER TABLE inv_ubicaciones ADD COLUMN IF NOT EXISTS almacen VARCHAR(120)"))
         await conn.execute(text("ALTER TABLE ov_cajas ADD COLUMN IF NOT EXISTS reimpresion_libre BOOLEAN DEFAULT false"))

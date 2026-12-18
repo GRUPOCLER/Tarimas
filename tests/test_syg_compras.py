@@ -107,6 +107,20 @@ async def run():
     ok(all("perfil" in e and len(e["tendencia"]) == 6 for e in r2["equipos"]) and all(x["xyz"] in "XYZ" for x in r2["refacciones"]), "perfil de productos y XYZ de refacciones")
     ok(any(m["dias_prom"] == 10 for m in r2["por_mes"]), "dias de cierre por mes")
     ok(len(r2["curva_equipos"]) == r2["equipos_total"] and abs(r2["curva_equipos"][-1] - 1) < 1e-3 and sum(h["ors"] for h in r2["histograma_dias"]) == k2["cerradas"], "curva de concentracion e histograma de dias")
+    # --- alertas de captura: siguen contando, pero se marcan para revisar ---
+    sin = S.reporte(ors, ln, "2026-01-01", "2026-12-31")
+    al = S.alertas_por_item(ln)
+    ok(all("revisar" in x for x in sin["refacciones"]), "toda refaccion trae su lista de alertas")
+    atip = [l["item"] for l in ln if l["tipo"] == "refaccion" and l["cantidad"] > 100]
+    ok(all("cant_atipica" in al.get(i, []) for i in atip), f"cantidad atipica marcada {atip}")
+    uni_sin = sum(x["unidades"] for x in sin["refacciones"])
+    cat = S.reporte(ors, ln, "2026-01-01", "2026-12-31", refs_cat={"PIE1": "OTRA COSA DISTINTA"})
+    ok(abs(sum(x["unidades"] for x in cat["refacciones"]) - uni_sin) < 1e-6 and cat["kpis"]["ors"] == sin["kpis"]["ors"], "marcar alertas NO cambia ninguna cifra")
+    rc = {x["item"]: x for x in cat["refacciones"]}
+    ok(any("no está en el catálogo" in t for t in rc["PIE2"]["revisar"]) and any("no coincide" in t for t in rc["PIE1"]["revisar"]), f"catalogo marca fuera y descripcion distinta {rc['PIE2']['revisar']} {rc['PIE1']['revisar']}")
+    ok(cat["kpis"]["refs_con_alerta"] >= 2 and 0 < cat["kpis"]["pct_piezas_con_alerta"] <= 1, "KPI de refacciones con alerta")
+    ok(all("revisar" in x for x in cat["refacciones_de_equipos_a"]) and all("revisar" in x for x in S.producto(ors, ln, "EQA", refs_cat={"PIE1": "X"})["refacciones"]), "alertas en equipos A y en la ficha")
+    ok(any("sin_cantidad" in l["alerta"] for l in ln) == (cal["conteos"].get("renglones_sin_cantidad_tomados_como_1", 0) + cal["conteos"].get("renglones_cantidad_cero_o_negativa", 0) > 0), "renglones sin cantidad marcados")
     # --- API ---
     tr = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=tr, base_url="http://t") as cl:
