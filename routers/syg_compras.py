@@ -25,10 +25,26 @@ async def _cargar_mem(db):
                       "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or "",
                       "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or ""}
                for o in (await db.execute(select(SygOR))).scalars()}
-        ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0}
+        ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0, "alerta": [a for a in (l.alerta or "").split(",") if a]}
               for l in (await db.execute(select(SygLinea))).scalars()]
         _mem.update(id=c.id, ors=ors, ln=ln)
     return c, _mem["ors"], _mem["ln"]
+
+
+async def _catalogos(db):
+    """Catalogos precargados: (equipos, refacciones) por codigo normalizado."""
+    equipos, refs = {}, {}
+    for it in (await db.execute(select(CatalogoItem))).scalars():
+        (refs if it.linea == "refaccion" else equipos)[S.norm(it.sku)] = it.descripcion or ""
+    for r in (await db.execute(select(CatalogoRefacciones))).scalars():
+        refs.setdefault(r.codigo_norm or S.norm(r.codigo), r.descripcion or "")
+    return equipos, refs
+
+
+async def _refs_cat(db):
+    """Catalogo de refacciones para marcar alertas; si esta casi vacio no se usa (marcaria todo como fuera de catalogo)."""
+    refs = (await _catalogos(db))[1]
+    return refs if len(refs) >= 20 else None
 
 
 @router.get("/estado")
@@ -60,7 +76,7 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
     db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
                       dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"],
                       cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"]) for o in ors.values()])
-    db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"]) for l in lineas])
+    db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"], alerta=",".join(l.get("alerta") or [])) for l in lineas])
     c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
     db.add(c)
     await db.commit()
@@ -73,7 +89,7 @@ async def resumen(desde: str = "", hasta: str = "", area: str = "", problema: st
     c, ors, ln = await _cargar_mem(db)
     if not c:
         return {"vacio": True}
-    return S.reporte(ors, ln, desde or None, hasta or None, area, problema, fallas=fallas)
+    return S.reporte(ors, ln, desde or None, hasta or None, area, problema, fallas=fallas, refs_cat=await _refs_cat(db))
 
 
 @router.get("/buscar")
@@ -88,7 +104,7 @@ async def producto(sku: str, desde: str = "", hasta: str = "", db: AsyncSession 
     c, ors, ln = await _cargar_mem(db)
     if not c:
         raise HTTPException(404, "Aun no se carga la base.")
-    r = S.producto(ors, ln, sku, desde or None, hasta or None)
+    r = S.producto(ors, ln, sku, desde or None, hasta or None, refs_cat=await _refs_cat(db))
     if r.get("encontrado"):
         k = S.norm(sku)
         cat = [i for i in (await db.execute(select(CatalogoItem).where(CatalogoItem.sku.ilike(f"%{k[:4]}%")))).scalars() if S.norm(i.sku) == k]
@@ -102,11 +118,7 @@ async def validacion(db: AsyncSession = Depends(get_db), u: dict = Depends(get_u
     c, ors, ln = await _cargar_mem(db)
     if not c:
         raise HTTPException(404, "Aun no se carga la base.")
-    equipos, refs = {}, {}
-    for it in (await db.execute(select(CatalogoItem))).scalars():
-        (refs if it.linea == "refaccion" else equipos)[S.norm(it.sku)] = it.descripcion or ""
-    for r in (await db.execute(select(CatalogoRefacciones))).scalars():
-        refs.setdefault(r.codigo_norm or S.norm(r.codigo), r.descripcion or "")
+    equipos, refs = await _catalogos(db)
     if not equipos and not refs:
         return {"sin_catalogos": True}
     r = S.validar_catalogos(ors, ln, equipos, refs)
@@ -119,18 +131,18 @@ async def exportar(que: str = "refacciones", desde: str = "", hasta: str = "", f
     c, ors, ln = await _cargar_mem(db)
     if not c:
         raise HTTPException(404, "Aun no se carga la base.")
-    r = S.reporte(ors, ln, desde or None, hasta or None, fallas=fallas)
+    r = S.reporte(ors, ln, desde or None, hasta or None, fallas=fallas, refs_cat=await _refs_cat(db))
     if que == "equipos":
         cols = [("equipo", "Equipo"), ("nombre", "Descripción"), ("atenciones", "Atenciones"), ("pct", "% del total"), ("acum", "% acumulado"), ("clase", "Clase 80/20"),
                 ("pct_defecto", "% defecto de fábrica"), ("dias_prom", "Días promedio de cierre"), ("refacciones_unidades", "Refacciones (piezas)"), ("refaccion_principal", "Refacción principal")]
         filas = r["equipos"]
     else:
         cols = [("item", "Refacción"), ("descripcion", "Descripción"), ("unidades", "Piezas"), ("ors", "ORs"), ("equipos", "Equipos distintos"), ("importe", "Importe sin IVA"),
-                ("precio_unit", "Precio unitario"), ("pct", "% del total"), ("acum", "% acumulado"), ("clase", "Clase 80/20"), ("equipo_principal", "Equipo principal")]
+                ("precio_unit", "Precio unitario"), ("pct", "% del total"), ("acum", "% acumulado"), ("clase", "Clase 80/20"), ("equipo_principal", "Equipo principal"), ("revisar", "Revisar captura")]
         filas = r["refacciones"]
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([t for _, t in cols])
     for f in filas:
-        w.writerow([f.get(k, "") for k, _ in cols])
+        w.writerow([" | ".join(f.get(k)) if isinstance(f.get(k), list) else f.get(k, "") for k, _ in cols])
     return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="syg_{que}.csv"'})

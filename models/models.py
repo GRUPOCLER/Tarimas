@@ -1090,3 +1090,4 @@ class SygLinea(Base):
     descripcion = Column(Text)
     cantidad    = Column(Float, default=0)
     importe     = Column(Float, default=0)
+    alerta      = Column(String(60))                          # sin_cantidad,desc_varia (lo demas se calcula al leer)

@@ -106,7 +106,7 @@ def limpiar(filas: list) -> tuple:
         if tipo_o.startswith("Concepto"):
             # mano de obra (reparacion menor, puesta en marcha...): su Cantidad viene en pesos, no en piezas; se guarda aparte con cantidad 1
             marca("renglones_de_servicio_guardados_aparte")
-            lineas.append({"or_id": oid, "tipo": "servicio", "item": item, "descripcion": str(f.get(CAMPOS["desc"]) or "").strip(), "cantidad": 1.0, "importe": _num(f.get(CAMPOS["importe"])) or 0.0})
+            lineas.append({"or_id": oid, "tipo": "servicio", "item": item, "descripcion": str(f.get(CAMPOS["desc"]) or "").strip(), "cantidad": 1.0, "importe": _num(f.get(CAMPOS["importe"])) or 0.0, "alerta": []})
             continue
         cant, imp = _num(f.get(CAMPOS["cant"])), _num(f.get(CAMPOS["importe"]))
         llave = (oid, item, f.get(CAMPOS["folio"]), cant, imp)
@@ -122,9 +122,11 @@ def limpiar(filas: list) -> tuple:
         elif tipo == "refaccion" and (_INSUMO_DESC.search(txt_c) or _INSUMO_COD.search(item)):
             tipo = "consumible"
             marca("insumos_de_taller_reclasificados_a_consumible", item)
+        fl = []
         if cant is None or cant <= 0:
             marca("renglones_sin_cantidad_tomados_como_1" if cant is None else "renglones_cantidad_cero_o_negativa", f"OR {oid} {item}")
             cant = 1.0
+            fl.append("sin_cantidad")
         elif tipo == "refaccion" and cant > 100:
             marca("cantidades_atipicas_mayores_a_100", f"OR {oid} {item}: {cant:g}")
         if imp is None or imp <= 0:
@@ -133,12 +135,14 @@ def limpiar(filas: list) -> tuple:
         d = str(f.get(CAMPOS["desc"]) or "").strip()
         if d:
             desc_item[item][d] += 1
-        lineas.append({"or_id": oid, "tipo": tipo, "item": item, "descripcion": d, "cantidad": cant, "importe": imp})
-    # una sola descripcion por codigo (la mas frecuente)
+        lineas.append({"or_id": oid, "tipo": tipo, "item": item, "descripcion": d, "cantidad": cant, "importe": imp, "alerta": fl})
+    # una sola descripcion por codigo (la mas frecuente); el codigo con varias descripciones queda marcado para revisar
     for ln in lineas:
         c = desc_item.get(ln["item"])
         if c:
             ln["descripcion"] = c.most_common(1)[0][0]
+            if len(c) > 1 and "alerta" in ln:
+                ln["alerta"].append("desc_varia")
     pu = defaultdict(list)
     for ln_ in lineas:
         if ln_["tipo"] == "refaccion" and ln_["importe"] > 0 and ln_["cantidad"] > 0:
@@ -180,7 +184,7 @@ def _meses_atras(hasta: datetime, n: int) -> list:
 FALLAS = ("DEFECTO DE FÁBRICA", "REVISIÓN DE FUNCIONAMIENTO", "REPARACIÓN CON COSTO", "REINCIDENCIA")   # el producto fallo (no es rehabilitacion, ensamble ni devolucion)
 
 
-def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="", tope=15, fallas=False) -> dict:
+def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="", tope=15, fallas=False, refs_cat=None) -> dict:
     """Todo el reporte con un periodo (por fecha de creacion de la OR) y filtros opcionales de area y tipo de problema."""
     todas = list(ors.values())
     fechas = [o["creada"] for o in todas if o["creada"]]
@@ -274,6 +278,10 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
              "equipo_principal": v["equipos"].most_common(1)[0][0], "tendencia": [round(v["meses"].get(m, 0), 1) for m in meses6]} for k, v in g.items()]
     refs.sort(key=lambda r: (-r["unidades"], r["item"]))
     _pareto(refs, "unidades")
+    al = alertas_por_item(lineas)
+    marcar_alertas(refs, al, refs_cat)
+    kpis["refs_con_alerta"] = sum(1 for r_ in refs if r_["revisar"])
+    kpis["pct_piezas_con_alerta"] = round(sum(r_["unidades"] for r_ in refs if r_["revisar"]) / (sum(r_["unidades"] for r_ in refs) or 1), 4)
     n_m = max(2, min(36, (fin.year - ini.year) * 12 + fin.month - ini.month + 1))
     meses_p = _meses_atras(fin, n_m)
     for r_ in refs:
@@ -294,6 +302,7 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
                "equipos": ", ".join(e for e, _ in v["equipos"].most_common(3))} for k, v in gp.items()]
     refs_a.sort(key=lambda r: (-r["unidades"], r["item"]))
     _pareto(refs_a, "unidades")
+    marcar_alertas(refs_a, al, refs_cat)
     # --- consumibles ---
     gc = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "desc": ""})
     for l in ln:
@@ -317,6 +326,7 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
     pend.sort(key=lambda p: -p["dias_abierta"])
     por_estatus = Counter(p["estatus"] for p in pend)
     pend_ref = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"])} for k, v in dem.items()), key=lambda r: -r["unidades"])
+    marcar_alertas(pend_ref, al, refs_cat)
     return {"periodo": {"desde": ini.date().isoformat(), "hasta": fin.date().isoformat()}, "kpis": kpis,
             "por_mes": [{"mes": m, **por_mes[m], "dias_prom": (round(sum(dm[m]) / len(dm[m]), 1) if dm.get(m) else None)} for m in sorted(por_mes)], "causas": [{"problema": k, "ors": v, "pct": round(v / len(sel), 4)} for k, v in causas.most_common()],
             "equipos": equipos[:200], "curva_equipos": _curva(equipos, "atenciones"), "histograma_dias": _histograma(dias), "equipos_total": len(equipos), "equipos_80": n80, "equipos_pct_80": round(n80 / len(equipos), 3) if equipos else None,
@@ -324,6 +334,56 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
             "refacciones_de_equipos_a": refs_a[:100], "consumibles": cons[:tope], "pendientes": pend[:100], "pendientes_total": len(pend), "pendientes_por_estatus": dict(por_estatus),
             "pendientes_refacciones": pend_ref[:50], "meses_tendencia": meses6,
             "problemas": sorted({o["problema"] for o in todas}), "areas": sorted({o["area"] for o in todas})}
+
+
+ALERTAS = {
+    "cant_atipica": "Cantidad atípica: algún renglón trae más de 100 piezas",
+    "sin_cantidad": "Algún renglón no trae cantidad (o está en cero): se contó como 1 pieza",
+    "sin_importe": "Algún renglón no trae importe",
+    "desc_varia": "El código se capturó con varias descripciones distintas",
+    "precio_variable": "El precio unitario varía más de 10 veces entre ORs",
+    "fuera_catalogo": "El código no está en el catálogo de refacciones",
+    "desc_distinta": "La descripción capturada no coincide con la del catálogo",
+}
+
+
+def alertas_por_item(lineas: list) -> dict:
+    """{codigo: [claves de alerta]} de las refacciones con algo raro en su captura. Siguen contando en todas las cifras; solo se marcan para revisarlas."""
+    out, pu = defaultdict(set), defaultdict(list)
+    for l in lineas:
+        if l["tipo"] != "refaccion":
+            continue
+        it = l["item"]
+        for a in l.get("alerta") or []:
+            out[it].add(a)
+        if l["cantidad"] > 100:
+            out[it].add("cant_atipica")
+        if l["importe"] <= 0:
+            out[it].add("sin_importe")
+        else:
+            pu[it].append(l["importe"] / l["cantidad"])
+    for it, v in pu.items():
+        if len(v) >= 3 and max(v) / min(v) > 10:
+            out[it].add("precio_variable")
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def marcar_alertas(filas: list, alertas: dict, refs_cat: dict = None) -> int:
+    """Agrega a cada fila de refaccion la lista `revisar` (textos). Con catalogo cargado tambien marca fuera de catalogo / descripcion distinta. Devuelve cuantas filas quedaron con alerta."""
+    n = 0
+    for f in filas:
+        cl = list(alertas.get(f["item"], []))
+        if refs_cat:
+            k = norm(f["item"])
+            if k not in refs_cat:
+                cl.append("fuera_catalogo")
+            else:
+                dc, dx = (refs_cat.get(k) or "").strip().upper(), f.get("descripcion") or ""
+                if dc and dx and norm(dc)[:12] != norm(dx)[:12]:
+                    cl.append("desc_distinta")
+        f["revisar"] = [ALERTAS[c] for c in cl]
+        n += 1 if cl else 0
+    return n
 
 
 CORTES_DIAS = [(0, 7, "0 a 7"), (8, 15, "8 a 15"), (16, 30, "16 a 30"), (31, 60, "31 a 60"), (61, 90, "61 a 90"), (91, 10 ** 6, "más de 90")]
@@ -369,7 +429,7 @@ def _pct(v, p):
     return v[min(len(v) - 1, int(round(p * (len(v) - 1))))] if v else None
 
 
-def producto(ors: dict, lineas: list, sku: str, desde=None, hasta=None) -> dict:
+def producto(ors: dict, lineas: list, sku: str, desde=None, hasta=None, refs_cat=None) -> dict:
     """Ficha completa de un producto: ORs asignadas, fallas y su clasificacion, refacciones usadas, tiempos de cierre, servicios realizados y la lista de ORs.
     Compara contra todos los productos del mismo periodo (promedio de cierre, % de defecto de fabrica y lugar en el 80/20)."""
     eq = norm(sku)
@@ -416,6 +476,7 @@ def producto(ors: dict, lineas: list, sku: str, desde=None, hasta=None) -> dict:
         return filas[:tope] if tope else filas
     refs = agrupa("refaccion")
     _pareto(refs, "unidades")
+    marcar_alertas(refs, alertas_por_item(lineas), refs_cat)
     cau = Counter(o["problema"] for o in at)
     causas = []
     for p, n in cau.most_common():
@@ -444,7 +505,7 @@ def producto(ors: dict, lineas: list, sku: str, desde=None, hasta=None) -> dict:
                      "lugar": lugar, "de_productos": len(por_eq), "clase": clase, "pct_del_total": round(pct_prod, 4) if pct_prod else None,
                      "refacciones_unidades": round(unid, 1), "refacciones_por_atencion": round(unid / len(at), 2) if at else None, "refacciones_importe": round(sum(r["importe"] for r in refs), 2),
                      "servicio_importe": round(sum(r["importe"] for r in agrupa("servicio")), 2), "reincidencias": cau.get("REINCIDENCIA", 0), "ors_con_refacciones": sum(1 for oid in ids if any(l["tipo"] == "refaccion" for l in por_or.get(oid, [])))},
-            "causas": causas, "servicios": agrupa("servicio", 15), "refacciones": refs[:60], "refacciones_total": len(refs), "consumibles": agrupa("consumible", 10), "histograma_dias": hist,
+            "causas": causas, "servicios": agrupa("servicio", 15), "refacciones": refs[:60], "refacciones_total": len(refs), "refs_con_alerta": sum(1 for r_ in refs if r_["revisar"]), "consumibles": agrupa("consumible", 10), "histograma_dias": hist,
             "por_mes": [{"mes": m, **mes[m]} for m in sorted(mes)], "estados": [{"estado": k or "Sin dato", "ors": n} for k, n in Counter(o["estado_origen"] for o in at).most_common(6)],
             "clientes": [{"cliente": k or "Sin dato", "ors": n} for k, n in Counter(o["cliente"] for o in at).most_common(6)], "ors": lista, "ors_mostradas": len(lista),
             "aviso_serie": "La base no trae número de serie: se cuentan las veces que el modelo recibió atención, no las de una unidad en particular."}
