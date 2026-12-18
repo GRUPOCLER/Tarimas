@@ -202,7 +202,16 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
     for o in sel.values():
         por_mes[_mes(o["creada"])][o["grupo"]] += 1
     causas = Counter(o["problema"] for o in sel.values())
-    kpis = {"ors": len(sel), "cerradas": len(cer), "abiertas": abi, "canceladas": can, "tasa_cierre": round(len(cer) / util, 4) if util else None,
+    hoy0 = datetime.now()
+    dm = defaultdict(list)
+    for o in cer:
+        if o["dias_cierre"] is not None:
+            dm[_mes(o["creada"])].append(o["dias_cierre"])
+    nc = [o for o in sel.values() if o["grupo"] != "cancelado"]
+    abiertas_old = sum(1 for o in nc if o["grupo"] == "abierto" and (hoy0 - o["creada"]).days > 90)
+    kpis = {"dias_mediana": _pct(dias, 0.5), "dias_p90": _pct(dias, 0.9), "pct_cerradas_30d": round(sum(1 for d in dias if d <= 30) / len(dias), 4) if dias else None,
+            "abiertas_mas_90d": abiertas_old, "pct_defecto": round(sum(1 for o in nc if o["problema"] == "DEFECTO DE FÁBRICA") / len(nc), 4) if nc else None,
+            "ors": len(sel), "cerradas": len(cer), "abiertas": abi, "canceladas": can, "tasa_cierre": round(len(cer) / util, 4) if util else None,
             "dias_prom": round(sum(dias) / len(dias), 1) if dias else None,
             "equipos_distintos": 0, "ors_con_refacciones": len({l["or_id"] for l in ref}),
             "refacciones_unidades": round(sum(l["cantidad"] for l in ref), 1), "refacciones_importe": round(sum(l["importe"] for l in ref), 2),
@@ -236,8 +245,20 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
     equipos.sort(key=lambda e: (-e["atenciones"], e["equipo"]))
     _pareto(equipos, "atenciones")
     n80 = sum(1 for e in equipos if e["clase"] == "A")
-    # --- refacciones: incidencia y 80/20 ---
     meses6 = _meses_atras(fin, 6)
+    mes_eq = defaultdict(Counter)
+    for eq_, lst_ in ors_eq.items():
+        for o in lst_:
+            mes_eq[eq_][_mes(o["creada"])] += 1
+    for e in equipos:
+        e["tendencia"] = [mes_eq[e["equipo"]].get(m, 0) for m in meses6]
+        ult, ant = sum(e["tendencia"][3:]), sum(e["tendencia"][:3])
+        # etiquetas de decision (reglas fijas y visibles en la pantalla):
+        e["perfil"] = [t for t, c in (("Falla de fábrica recurrente", e["clase"] == "A" and e["pct_defecto"] >= 0.5),
+                                      ("Reparación lenta", e["atenciones"] >= 5 and e["dias_prom"] is not None and kpis["dias_prom"] and e["dias_prom"] > 1.5 * kpis["dias_prom"]),
+                                      ("Al alza", ult >= 5 and ult >= 1.5 * max(ant, 1)),
+                                      ("Con ORs abiertas", e["abiertas"] >= 3)) if c]
+    # --- refacciones: incidencia y 80/20 ---
     g = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "equipos": Counter(), "meses": Counter(), "defecto": 0.0, "desc": "", "pu": []})
     for l in ref:
         o = sel[l["or_id"]]
@@ -253,6 +274,14 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
              "equipo_principal": v["equipos"].most_common(1)[0][0], "tendencia": [round(v["meses"].get(m, 0), 1) for m in meses6]} for k, v in g.items()]
     refs.sort(key=lambda r: (-r["unidades"], r["item"]))
     _pareto(refs, "unidades")
+    n_m = max(2, min(36, (fin.year - ini.year) * 12 + fin.month - ini.month + 1))
+    meses_p = _meses_atras(fin, n_m)
+    for r_ in refs:
+        # XYZ = que tan regular es el consumo mes a mes (coeficiente de variacion): X estable, Y variable, Z irregular
+        v_ = [g[r_["item"]]["meses"].get(m, 0) for m in meses_p]
+        mu = sum(v_) / len(v_)
+        cv = (statistics.pstdev(v_) / mu) if mu else 9
+        r_["xyz"] = "X" if cv < 0.5 else "Y" if cv < 1 else "Z"
     # --- refacciones principales de los equipos del 80 % ---
     a_eq = {e["equipo"] for e in equipos if e["clase"] == "A"}
     gp = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "desc": "", "equipos": Counter()})
@@ -289,9 +318,9 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
     por_estatus = Counter(p["estatus"] for p in pend)
     pend_ref = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"])} for k, v in dem.items()), key=lambda r: -r["unidades"])
     return {"periodo": {"desde": ini.date().isoformat(), "hasta": fin.date().isoformat()}, "kpis": kpis,
-            "por_mes": [{"mes": m, **por_mes[m]} for m in sorted(por_mes)], "causas": [{"problema": k, "ors": v, "pct": round(v / len(sel), 4)} for k, v in causas.most_common()],
+            "por_mes": [{"mes": m, **por_mes[m], "dias_prom": (round(sum(dm[m]) / len(dm[m]), 1) if dm.get(m) else None)} for m in sorted(por_mes)], "causas": [{"problema": k, "ors": v, "pct": round(v / len(sel), 4)} for k, v in causas.most_common()],
             "equipos": equipos[:200], "equipos_total": len(equipos), "equipos_80": n80, "equipos_pct_80": round(n80 / len(equipos), 3) if equipos else None,
-            "refacciones": refs[:200], "refacciones_total": len(refs), "refacciones_80": sum(1 for r in refs if r["clase"] == "A"),
+            "refacciones": refs[:200], "refacciones_total": len(refs), "meses_xyz": n_m, "refacciones_80": sum(1 for r in refs if r["clase"] == "A"),
             "refacciones_de_equipos_a": refs_a[:100], "consumibles": cons[:tope], "pendientes": pend[:100], "pendientes_total": len(pend), "pendientes_por_estatus": dict(por_estatus),
             "pendientes_refacciones": pend_ref[:50], "meses_tendencia": meses6,
             "problemas": sorted({o["problema"] for o in todas}), "areas": sorted({o["area"] for o in todas})}
