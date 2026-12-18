@@ -32,6 +32,8 @@ def libro():
     ws.append(fila(**{"ID Llamada": 101, "Item": "PIE2", "Descripcion": "Pieza dos", "Cantidad": 1, "Importe antes IVA": 50, "Folio Entrega": 5001}))   # duplicado exacto
     ws.append(fila(**{"ID Llamada": 101, "Item": "ARM-2", "Descripcion": "PUESTA EN MARCHA CLASE B", "Cantidad": 1000, "Importe antes IVA": 1000, "Tipo de Item": "Concepto de Taller (Servicio)", "Folio Entrega": 5002}))
     ws.append(fila(**{"ID Llamada": 101, "Item": "THI200L", "Descripcion": "THINNER 1RA.", "Cantidad": 3, "Importe antes IVA": 75, "Folio Entrega": 5003}))   # insumo
+    ws.append(fila(**{"ID Llamada": 103, "Item": "TAP-ACE", "Descripcion": "TAPON DE ACEITE P/EQUIPO", "Cantidad": 1, "Importe antes IVA": 15, "Folio Entrega": 5010}))      # refaccion real, no insumo
+    ws.append(fila(**{"ID Llamada": 104, "Item": "CUB-1", "Descripcion": "CUBIERTA DEL VOLANTE", "Cantidad": 1, "Importe antes IVA": 15, "Folio Entrega": 5011}))        # refaccion real
     ws.append(fila(**{"ID Llamada": 102, "Item": "CTALLER", "Descripcion": "MATERIAL DE CONSUMO", "Cantidad": 350, "Importe antes IVA": 9000, "Folio Entrega": 5004}))
     ws.append(fila(**{"ID Llamada": 200, "Articulo": "EQB", "Nombre Articulo": "Equipo B", "Item": "PIE3", "Descripcion": "Pieza tres", "Cantidad": 1, "Importe antes IVA": 30, "Piezas": "4/10", "Folio Entrega": 6000,
                       "Tipo de Problema": "REVISION FUNCIONAMIE"}))
@@ -69,9 +71,7 @@ async def run():
     ok(c.get("renglones_de_servicio_fuera_del_reporte") == 1, "mano de obra fuera (su Cantidad es en pesos)")
     ok(c.get("insumos_de_taller_reclasificados_a_consumible") == 1, "thinner pasa a consumible")
     ok(c.get("servicios_o_genericos_que_no_son_refaccion") == 1, "CTALLER no es refaccion")
-    ok(c.get("piezas_invalidas_tomadas_como_1") == 2, f"piezas 4/10 y folio gigante tomadas como 1 {c.get('piezas_invalidas_tomadas_como_1')}")
     ok(ors[300]["equipo"] == "EQAA" and ors[200]["problema"] == "REVISIÓN DE FUNCIONAMIENTO" and ors[400]["problema"] == "SIN CLASIFICAR", "equipo normalizado y problema completado")
-    ok(ors[400]["piezas_eq"] == 1, "folio como piezas no infla equipos")
     r = S.reporte(ors, ln, desde="2026-01-01", hasta="2026-12-31")
     k = r["kpis"]
     ok(k["ors"] == 9 and k["canceladas"] == 1 and k["abiertas"] == 1 and k["cerradas"] == 7, f"estatus {k}")
@@ -81,7 +81,9 @@ async def run():
     ok(all(x["item"] != "PIE3" or x["unidades"] == 1 for x in r["refacciones"]), "la OR cancelada no suma refacciones")
     ok(r["refacciones"][0]["clase"] == "A" and r["equipos"][0]["clase"] == "A", "clase A 80/20")
     ok(any(x["item"] == "THI200L" for x in r["consumibles"]), "consumibles aparte")
+    ok(c.get("insumos_de_taller_reclasificados_a_consumible") == 1 and {x["item"] for x in r["refacciones"]} >= {"TAP-ACE", "CUB-1"}, "tapon de aceite y cubierta siguen siendo refacciones")
     ok(r["pendientes_total"] == 1 and r["pendientes"][0]["or"] == 300, "pendientes (OR abierta con su refaccion)")
+    ok(k["equipos_distintos"] == 3 and k["ors_sin_equipo"] == 0, f"productos distintos {k}")
     ok(S.reporte(ors, ln, desde="2026-01-01", hasta="2026-12-31", fallas=True)["kpis"]["ors"] == 8, "solo fallas excluye lo sin clasificar")
     d = S.detalle_equipo(ors, ln, "eqa", desde="2026-01-01", hasta="2026-12-31")
     ok(d["atenciones"] == 5 and d["refacciones"][0]["item"] == "PIE1", "detalle de equipo")

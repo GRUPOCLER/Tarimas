@@ -22,7 +22,7 @@ async def _cargar_mem(db):
         return None, {}, []
     if _mem["id"] != c.id:
         ors = {o.id: {"id": o.id, "equipo": o.equipo, "equipo_nombre": o.equipo_nombre or "", "estatus": o.estatus, "grupo": o.grupo, "creada": o.creada, "cierre": o.cierre,
-                      "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "piezas_eq": o.piezas_eq or 1, "cliente_tipo": o.cliente_tipo or ""}
+                      "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or ""}
                for o in (await db.execute(select(SygOR))).scalars()}
         ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0}
               for l in (await db.execute(select(SygLinea))).scalars()]
@@ -57,7 +57,7 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
         raise HTTPException(400, "El archivo no trae ORs.")
     await db.execute(delete(SygLinea)); await db.execute(delete(SygOR))
     db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
-                      dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], piezas_eq=o["piezas_eq"], cliente_tipo=o["cliente_tipo"]) for o in ors.values()])
+                      dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"]) for o in ors.values()])
     db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"]) for l in lineas])
     c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
     db.add(c)

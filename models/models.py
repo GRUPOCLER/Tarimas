@@ -1075,7 +1075,6 @@ class SygOR(Base):
     dias_cierre   = Column(Float)
     problema      = Column(String(40), index=True)
     area          = Column(String(40), index=True)
-    piezas_eq     = Column(Integer, default=1)
     cliente_tipo  = Column(String(30))
 
 
