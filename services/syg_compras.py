@@ -1,0 +1,339 @@
+"""Reporte de Servicio y Garantia para Compras: lee la base de ORs (Excel), la limpia y calcula incidencias, refacciones y 80/20.
+Solo lectura sobre los datos cargados; no escribe en Odoo ni SAP."""
+import io, re, statistics, unicodedata
+from collections import defaultdict, Counter
+from datetime import datetime, date
+from difflib import get_close_matches
+
+PROBLEMAS = {"REVISION FUNCIONAMIE": "REVISIÓN DE FUNCIONAMIENTO", "REVISION FUNCIONAMIENTO": "REVISIÓN DE FUNCIONAMIENTO",
+             "MERCANCIA INCOMPLETA": "MERCANCÍA INCOMPLETA", "DAÑO DE PAQUETERIA": "DAÑO DE PAQUETERÍA", "DEFECTO DE FABRICA": "DEFECTO DE FÁBRICA",
+             "REHABILITACION": "REHABILITACIÓN", "REPARACION CON COSTO": "REPARACIÓN CON COSTO", "ATENCION EN SITIO": "ATENCIÓN EN SITIO"}
+GENERICOS = {"CTALLER", "VES-1"}           # material de consumo y capacitacion: se cobran como refaccion pero no lo son
+_SERVICIO = re.compile(r"^(VES-|ENER\d?-|ARM-|REMENP|REPPCB)|^(REHABILITACION|ATENCION|CAPACITACION|PUESTA EN MARCHA|REPARACION|SERVICIO|ENSAMBLE|GRABACION)", re.I)
+_INSUMO = re.compile(r"THINNER|PINTURA|ESMALTE|AEROSOL|LIJA|ESMERIL|MEXLUB|ACEITE|GRASA|ANTICONGELANTE|SOLVENTE|DESENGRAS|X LITRO|CUBETA|^(THI|SPRAPIN|CUB|PIN-)", re.I)
+ABIERTOS = ("Abierto", "Facturación", "Pedido", "Pendiente")
+CAMPOS = {"id": "ID Llamada", "equipo": "Articulo", "nombre": "Nombre Articulo", "estatus": "Estatus OR", "creada": "Fecha Creacion", "cierre": "Fecha Cierre",
+          "dias": "Tiempo Transcurrido en Dias", "problema": "Tipo de Problema", "area": "Usuario SAP OK", "piezas": "Piezas", "cliente": "Tipo de Cliente",
+          "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
+
+
+def norm(s) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(s or "").strip().upper())
+
+
+def _num(v):
+    try:
+        if v is None or v == "":
+            return None
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fecha(v):
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime(v.year, v.month, v.day)
+    try:
+        return datetime.fromisoformat(str(v)[:19]) if v else None
+    except ValueError:
+        return None
+
+
+def _area(u) -> str:
+    t = unicodedata.normalize("NFKD", str(u or "")).encode("ascii", "ignore").decode().upper()
+    if "CALIDAD" in t:
+        return "Calidad y Mejora Continua"
+    if "SERVICIO Y GARANTIA" in t:
+        return "Servicio y Garantía"
+    return "Otras áreas"
+
+
+def leer_xlsx(contenido: bytes) -> list:
+    """Filas de la primera hoja como diccionarios por nombre de columna."""
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(contenido), read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    it = ws.iter_rows(values_only=True)
+    enc = [str(c or "").strip() for c in next(it, [])]
+    faltan = [c for c in ("ID Llamada", "Articulo", "Item", "Cantidad", "Estatus OR", "Fecha Creacion") if c not in enc]
+    if faltan:
+        raise ValueError("Faltan columnas en el archivo: " + ", ".join(faltan))
+    return [dict(zip(enc, r)) for r in it]
+
+
+def limpiar(filas: list) -> tuple:
+    """-> (ors {id: dict}, lineas [dict], calidad {...}). Cada correccion queda contada para que se pueda revisar."""
+    cal = Counter()
+    ejemplos = defaultdict(list)
+
+    def marca(k, ej=None):
+        cal[k] += 1
+        if ej is not None and len(ejemplos[k]) < 6:
+            ejemplos[k].append(ej)
+
+    ors, lineas, vistos = {}, [], set()
+    desc_item = defaultdict(Counter)
+    for f in filas:
+        oid = _num(f.get(CAMPOS["id"]))
+        if oid is None:
+            marca("filas_sin_id_o_totales_descartadas")      # renglon de Total y nota "No se han aplicado filtros"
+            continue
+        oid = int(oid)
+        o = ors.get(oid)
+        if o is None:
+            est = str(f.get(CAMPOS["estatus"]) or "").strip()
+            prob = str(f.get(CAMPOS["problema"]) or "").strip().upper()
+            if not prob:
+                marca("or_sin_tipo_de_problema", oid)
+                prob = "SIN CLASIFICAR"
+            elif prob in PROBLEMAS:
+                prob = PROBLEMAS[prob]
+            o = ors[oid] = {"id": oid, "equipo": norm(f.get(CAMPOS["equipo"])) or "SIN-EQUIPO", "equipo_nombre": str(f.get(CAMPOS["nombre"]) or "").strip(),
+                            "estatus": est, "grupo": "cerrado" if est == "Cerrado" else "cancelado" if est == "Cancelado" else "abierto",
+                            "creada": _fecha(f.get(CAMPOS["creada"])), "cierre": _fecha(f.get(CAMPOS["cierre"])), "dias_cierre": _num(f.get(CAMPOS["dias"])),
+                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "piezas_eq": 1}
+            if o["equipo"] == "SIN-EQUIPO":
+                marca("or_sin_equipo", oid)
+        # equipos recibidos en la OR: la columna Piezas se repite en cada renglon; a veces trae un folio, una fraccion (4/10) o un telefono
+        pz = f.get(CAMPOS["piezas"])
+        pn = _num(pz)
+        if pn is not None and 1 <= pn <= 500 and pn == int(pn):
+            o["piezas_eq"] = max(o["piezas_eq"], int(pn))
+        elif pz not in (None, ""):
+            marca("piezas_invalidas_tomadas_como_1", f"OR {oid}: {str(pz)[:24]}")
+        item = str(f.get(CAMPOS["item"]) or "").strip()
+        if not item:
+            continue                                         # renglon de cabecera de la OR (equipo recibido sin refacciones)
+        tipo_o = str(f.get(CAMPOS["tipo"]) or "")
+        if tipo_o.startswith("Concepto"):
+            marca("renglones_de_servicio_fuera_del_reporte")  # mano de obra: su Cantidad es en pesos, no en piezas
+            continue
+        cant, imp = _num(f.get(CAMPOS["cant"])), _num(f.get(CAMPOS["importe"]))
+        llave = (oid, item, f.get(CAMPOS["folio"]), cant, imp)
+        if llave in vistos:
+            marca("renglones_duplicados_descartados", f"OR {oid} {item}")
+            continue
+        vistos.add(llave)
+        tipo = "consumible" if tipo_o == "Consumible" else "refaccion"
+        txt_c = str(f.get(CAMPOS["desc"]) or "")
+        if item.upper() in GENERICOS or _SERVICIO.search(item) or _SERVICIO.search(txt_c):
+            tipo = "otro"
+            marca("servicios_o_genericos_que_no_son_refaccion", item)
+        elif tipo == "refaccion" and (_INSUMO.search(txt_c) or _INSUMO.search(item)):
+            tipo = "consumible"
+            marca("insumos_de_taller_reclasificados_a_consumible", item)
+        if cant is None or cant <= 0:
+            marca("renglones_sin_cantidad_tomados_como_1" if cant is None else "renglones_cantidad_cero_o_negativa", f"OR {oid} {item}")
+            cant = 1.0
+        elif tipo == "refaccion" and cant > 100:
+            marca("cantidades_atipicas_mayores_a_100", f"OR {oid} {item}: {cant:g}")
+        if imp is None or imp <= 0:
+            marca("renglones_sin_importe", f"OR {oid} {item}")
+            imp = imp or 0.0
+        d = str(f.get(CAMPOS["desc"]) or "").strip()
+        if d:
+            desc_item[item][d] += 1
+        lineas.append({"or_id": oid, "tipo": tipo, "item": item, "descripcion": d, "cantidad": cant, "importe": imp})
+    # una sola descripcion por codigo (la mas frecuente)
+    for ln in lineas:
+        c = desc_item.get(ln["item"])
+        if c:
+            ln["descripcion"] = c.most_common(1)[0][0]
+    cal["codigos_con_varias_descripciones"] = sum(1 for c in desc_item.values() if len(c) > 1)
+    for k, v in list(ejemplos.items()):
+        ejemplos[k] = v
+    return ors, lineas, {"conteos": dict(cal), "ejemplos": dict(ejemplos), "ors": len(ors), "lineas": len(lineas)}
+
+
+def _pareto(filas, clave):
+    tot = sum(f[clave] for f in filas) or 1
+    acum = 0.0
+    for f in filas:
+        acum += f[clave]
+        f["pct"] = round(f[clave] / tot, 4)
+        f["acum"] = round(acum / tot, 4)
+        f["clase"] = "A" if f["acum"] - f["pct"] < 0.8 else ("B" if f["acum"] - f["pct"] < 0.95 else "C")
+    return filas
+
+
+def _mes(d):
+    return d.strftime("%Y-%m") if d else None
+
+
+def _meses_atras(hasta: datetime, n: int) -> list:
+    y, m, out = hasta.year, hasta.month, []
+    for _ in range(n):
+        out.append(f"{y}-{m:02d}")
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    return out[::-1]
+
+
+FALLAS = ("DEFECTO DE FÁBRICA", "REVISIÓN DE FUNCIONAMIENTO", "REPARACIÓN CON COSTO", "REINCIDENCIA")   # el producto fallo (no es rehabilitacion, ensamble ni devolucion)
+
+
+def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="", tope=15, fallas=False) -> dict:
+    """Todo el reporte con un periodo (por fecha de creacion de la OR) y filtros opcionales de area y tipo de problema."""
+    todas = list(ors.values())
+    fechas = [o["creada"] for o in todas if o["creada"]]
+    if not fechas:
+        return {"vacio": True}
+    fin = _fecha(hasta) or max(fechas)
+    ini = _fecha(desde) or datetime(fin.year - 1, fin.month, 1)
+    sel = {o["id"]: o for o in todas if o["creada"] and ini <= o["creada"] <= fin.replace(hour=23, minute=59, second=59)
+           and (not area or o["area"] == area) and (not problema or o["problema"] == problema) and (not fallas or o["problema"] in FALLAS)}
+    # --- general (igual que el reporte original: tasa de cierre = cerradas / (total - canceladas)) ---
+    cer = [o for o in sel.values() if o["grupo"] == "cerrado"]
+    can = sum(1 for o in sel.values() if o["grupo"] == "cancelado")
+    abi = sum(1 for o in sel.values() if o["grupo"] == "abierto")
+    dias = [o["dias_cierre"] for o in cer if o["dias_cierre"] is not None]
+    util = len(sel) - can
+    ln = [l for l in lineas if l["or_id"] in sel and sel[l["or_id"]]["grupo"] != "cancelado"]
+    ref = [l for l in ln if l["tipo"] == "refaccion"]
+    por_mes = defaultdict(lambda: {"cerrado": 0, "abierto": 0, "cancelado": 0})
+    for o in sel.values():
+        por_mes[_mes(o["creada"])][o["grupo"]] += 1
+    causas = Counter(o["problema"] for o in sel.values())
+    kpis = {"ors": len(sel), "cerradas": len(cer), "abiertas": abi, "canceladas": can, "tasa_cierre": round(len(cer) / util, 4) if util else None,
+            "dias_prom": round(sum(dias) / len(dias), 1) if dias else None, "equipos_recibidos": sum(o["piezas_eq"] for o in sel.values() if o["grupo"] != "cancelado"),
+            "equipos_distintos": len({o["equipo"] for o in sel.values()}), "ors_con_refacciones": len({l["or_id"] for l in ref}),
+            "refacciones_unidades": round(sum(l["cantidad"] for l in ref), 1), "refacciones_importe": round(sum(l["importe"] for l in ref), 2),
+            "refacciones_distintas": len({l["item"] for l in ref}), "consumibles_importe": round(sum(l["importe"] for l in ln if l["tipo"] == "consumible"), 2)}
+    # --- incidencia por equipo: veces que recibio atencion (OR no canceladas) y 80/20 ---
+    ors_eq = defaultdict(list)
+    for o in sel.values():
+        if o["grupo"] != "cancelado":
+            ors_eq[o["equipo"]].append(o)
+    ref_eq = defaultdict(list)
+    for l in ref:
+        ref_eq[sel[l["or_id"]]["equipo"]].append(l)
+    equipos = []
+    for eq, lst in ors_eq.items():
+        r = ref_eq.get(eq, [])
+        ces = [o["dias_cierre"] for o in lst if o["grupo"] == "cerrado" and o["dias_cierre"] is not None]
+        defecto = sum(1 for o in lst if o["problema"] == "DEFECTO DE FÁBRICA")
+        top = Counter()
+        for l in r:
+            top[l["item"]] += l["cantidad"]
+        equipos.append({"equipo": eq, "nombre": next((o["equipo_nombre"] for o in lst if o["equipo_nombre"]), ""), "atenciones": len(lst), "equipos_recibidos": sum(o["piezas_eq"] for o in lst),
+                        "abiertas": sum(1 for o in lst if o["grupo"] == "abierto"), "pct_defecto": round(defecto / len(lst), 3), "dias_prom": round(sum(ces) / len(ces), 1) if ces else None,
+                        "refacciones_unidades": round(sum(l["cantidad"] for l in r), 1), "refacciones_importe": round(sum(l["importe"] for l in r), 2),
+                        "refacciones_por_atencion": round(sum(l["cantidad"] for l in r) / len(lst), 2), "refaccion_principal": top.most_common(1)[0][0] if top else ""})
+    equipos.sort(key=lambda e: (-e["atenciones"], e["equipo"]))
+    _pareto(equipos, "atenciones")
+    n80 = sum(1 for e in equipos if e["clase"] == "A")
+    # --- refacciones: incidencia y 80/20 ---
+    meses6 = _meses_atras(fin, 6)
+    g = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "equipos": Counter(), "meses": Counter(), "defecto": 0.0, "desc": "", "pu": []})
+    for l in ref:
+        o = sel[l["or_id"]]
+        x = g[l["item"]]
+        x["unidades"] += l["cantidad"]; x["importe"] += l["importe"]; x["ors"].add(l["or_id"]); x["equipos"][o["equipo"]] += l["cantidad"]
+        x["meses"][_mes(o["creada"])] += l["cantidad"]; x["desc"] = x["desc"] or l["descripcion"]
+        if o["problema"] == "DEFECTO DE FÁBRICA":
+            x["defecto"] += l["cantidad"]
+        if l["importe"] > 0:
+            x["pu"].append(l["importe"] / l["cantidad"])
+    refs = [{"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"]), "equipos": len(v["equipos"]), "importe": round(v["importe"], 2),
+             "precio_unit": round(statistics.median(v["pu"]), 2) if v["pu"] else None, "pct_defecto": round(v["defecto"] / v["unidades"], 3) if v["unidades"] else 0,
+             "equipo_principal": v["equipos"].most_common(1)[0][0], "tendencia": [round(v["meses"].get(m, 0), 1) for m in meses6]} for k, v in g.items()]
+    refs.sort(key=lambda r: (-r["unidades"], r["item"]))
+    _pareto(refs, "unidades")
+    # --- refacciones principales de los equipos del 80 % ---
+    a_eq = {e["equipo"] for e in equipos if e["clase"] == "A"}
+    gp = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "desc": "", "equipos": Counter()})
+    for l in ref:
+        e = sel[l["or_id"]]["equipo"]
+        if e in a_eq:
+            x = gp[l["item"]]
+            x["unidades"] += l["cantidad"]; x["importe"] += l["importe"]; x["ors"].add(l["or_id"]); x["desc"] = x["desc"] or l["descripcion"]; x["equipos"][e] += l["cantidad"]
+    refs_a = [{"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"]), "importe": round(v["importe"], 2),
+               "equipos": ", ".join(e for e, _ in v["equipos"].most_common(3))} for k, v in gp.items()]
+    refs_a.sort(key=lambda r: (-r["unidades"], r["item"]))
+    _pareto(refs_a, "unidades")
+    # --- consumibles ---
+    gc = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "desc": ""})
+    for l in ln:
+        if l["tipo"] == "consumible":
+            x = gc[l["item"]]
+            x["unidades"] += l["cantidad"]; x["importe"] += l["importe"]; x["ors"].add(l["or_id"]); x["desc"] = x["desc"] or l["descripcion"]
+    cons = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"]), "importe": round(v["importe"], 2)} for k, v in gc.items()),
+                  key=lambda r: -r["importe"])
+    # --- pendientes: ORs abiertas con sus refacciones (demanda inmediata para Compras) ---
+    hoy = datetime.now()
+    pend, dem = [], defaultdict(lambda: {"unidades": 0.0, "ors": set(), "desc": ""})
+    por_or = defaultdict(list)
+    for l in lineas:
+        if l["or_id"] in sel and sel[l["or_id"]]["grupo"] == "abierto" and l["tipo"] == "refaccion":
+            por_or[l["or_id"]].append(l)
+            x = dem[l["item"]]; x["unidades"] += l["cantidad"]; x["ors"].add(l["or_id"]); x["desc"] = x["desc"] or l["descripcion"]
+    for o in sel.values():
+        if o["grupo"] == "abierto":
+            pend.append({"or": o["id"], "equipo": o["equipo"], "estatus": o["estatus"], "problema": o["problema"], "dias_abierta": (hoy - o["creada"]).days,
+                         "refacciones": [{"item": l["item"], "descripcion": l["descripcion"], "cantidad": l["cantidad"]} for l in por_or.get(o["id"], [])]})
+    pend.sort(key=lambda p: -p["dias_abierta"])
+    por_estatus = Counter(p["estatus"] for p in pend)
+    pend_ref = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"])} for k, v in dem.items()), key=lambda r: -r["unidades"])
+    return {"periodo": {"desde": ini.date().isoformat(), "hasta": fin.date().isoformat()}, "kpis": kpis,
+            "por_mes": [{"mes": m, **por_mes[m]} for m in sorted(por_mes)], "causas": [{"problema": k, "ors": v, "pct": round(v / len(sel), 4)} for k, v in causas.most_common()],
+            "equipos": equipos[:200], "equipos_total": len(equipos), "equipos_80": n80, "equipos_pct_80": round(n80 / len(equipos), 3) if equipos else None,
+            "refacciones": refs[:200], "refacciones_total": len(refs), "refacciones_80": sum(1 for r in refs if r["clase"] == "A"),
+            "refacciones_de_equipos_a": refs_a[:100], "consumibles": cons[:tope], "pendientes": pend[:100], "pendientes_total": len(pend), "pendientes_por_estatus": dict(por_estatus),
+            "pendientes_refacciones": pend_ref[:50], "meses_tendencia": meses6,
+            "problemas": sorted({o["problema"] for o in todas}), "areas": sorted({o["area"] for o in todas})}
+
+
+def detalle_equipo(ors: dict, lineas: list, equipo: str, desde=None, hasta=None, fallas=False) -> dict:
+    """Pagina de un equipo: cuantas veces se atendio y que refacciones se usaron (como las hojas por equipo del reporte original)."""
+    eq = norm(equipo)
+    base = reporte(ors, lineas, desde, hasta, fallas=fallas)
+    if base.get("vacio"):
+        return base
+    ini, fin = _fecha(base["periodo"]["desde"]), _fecha(base["periodo"]["hasta"]).replace(hour=23, minute=59)
+    mias = {o["id"]: o for o in ors.values() if o["equipo"] == eq and o["creada"] and ini <= o["creada"] <= fin and o["grupo"] != "cancelado" and (not fallas or o["problema"] in FALLAS)}
+    g = defaultdict(lambda: {"unidades": 0.0, "importe": 0.0, "ors": set(), "desc": ""})
+    for l in lineas:
+        if l["or_id"] in mias and l["tipo"] == "refaccion":
+            x = g[l["item"]]; x["unidades"] += l["cantidad"]; x["importe"] += l["importe"]; x["ors"].add(l["or_id"]); x["desc"] = x["desc"] or l["descripcion"]
+    refs = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"]), "importe": round(v["importe"], 2)} for k, v in g.items()), key=lambda r: -r["unidades"])
+    _pareto(refs, "unidades")
+    return {"equipo": eq, "atenciones": len(mias), "causas": [{"problema": k, "ors": v} for k, v in Counter(o["problema"] for o in mias.values()).most_common()],
+            "por_mes": [{"mes": m, "ors": n} for m, n in sorted(Counter(_mes(o["creada"]) for o in mias.values()).items())], "refacciones": refs}
+
+
+def validar_catalogos(ors: dict, lineas: list, equipos_cat: dict, refs_cat: dict) -> dict:
+    """Compara lo capturado contra los catalogos del sistema para encontrar errores de captura.
+    equipos_cat / refs_cat: {codigo_normalizado: descripcion}. Sugiere el codigo mas parecido cuando no existe."""
+    ors_por_eq = Counter()
+    for o in ors.values():
+        ors_por_eq[o["equipo"]] += 1
+    nombres_eq = list(equipos_cat)
+    eq_mal = []
+    for eq, n in ors_por_eq.most_common():
+        if eq == "SIN-EQUIPO" or norm(eq) in equipos_cat:
+            continue
+        sug = get_close_matches(norm(eq), nombres_eq, n=1, cutoff=0.8)
+        eq_mal.append({"codigo": eq, "ors": n, "sugerido": sug[0] if sug else "", "descripcion_sugerida": equipos_cat.get(sug[0], "") if sug else ""})
+    cat_ref = list(refs_cat)
+    cont = defaultdict(lambda: {"ors": set(), "unidades": 0.0, "desc": ""})
+    for l in lineas:
+        if l["tipo"] != "refaccion":
+            continue
+        x = cont[l["item"]]; x["ors"].add(l["or_id"]); x["unidades"] += l["cantidad"]; x["desc"] = x["desc"] or l["descripcion"]
+    ref_mal, desc_dif = [], []
+    for it, x in cont.items():
+        k = norm(it)
+        if k not in refs_cat:
+            sug = get_close_matches(k, cat_ref, n=1, cutoff=0.85)
+            ref_mal.append({"codigo": it, "descripcion": x["desc"], "ors": len(x["ors"]), "unidades": round(x["unidades"], 1), "sugerido": sug[0] if sug else "",
+                            "descripcion_sugerida": refs_cat.get(sug[0], "") if sug else ""})
+        else:
+            dc = (refs_cat.get(k) or "").strip().upper()
+            if dc and x["desc"] and norm(dc)[:12] != norm(x["desc"])[:12]:
+                desc_dif.append({"codigo": it, "capturada": x["desc"], "catalogo": refs_cat[k], "ors": len(x["ors"])})
+    ref_mal.sort(key=lambda r: -r["ors"]); desc_dif.sort(key=lambda r: -r["ors"])
+    return {"equipos_fuera_de_catalogo": eq_mal[:200], "refacciones_fuera_de_catalogo": ref_mal[:300], "descripcion_distinta": desc_dif[:200],
+            "resumen": {"equipos_revisados": len(ors_por_eq), "equipos_fuera": len(eq_mal), "refacciones_revisadas": len(cont), "refacciones_fuera": len(ref_mal), "descripciones_distintas": len(desc_dif)}}

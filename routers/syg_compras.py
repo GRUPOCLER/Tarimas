@@ -1,0 +1,122 @@
+"""Servicio y Garantia para Compras (modulo de pruebas): sube la base de ORs en Excel y reporta incidencias por producto, refacciones usadas,
+80/20 y errores de captura contra los catalogos del sistema. Solo lee lo cargado; no escribe en Odoo ni SAP."""
+import csv, io, json
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Response
+from sqlalchemy import select, delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+from models.models import SygCarga, SygOR, SygLinea, CatalogoItem, CatalogoRefacciones
+from services import syg_compras as S
+from services.permisos import acceso_modulo
+
+router = APIRouter()
+get_user = acceso_modulo("compras_syg")
+MAX_BYTES = 25 * 1024 * 1024
+_mem = {"id": None, "ors": {}, "ln": []}
+
+
+async def _cargar_mem(db):
+    c = (await db.execute(select(SygCarga).order_by(SygCarga.id.desc()).limit(1))).scalar_one_or_none()
+    if not c:
+        return None, {}, []
+    if _mem["id"] != c.id:
+        ors = {o.id: {"id": o.id, "equipo": o.equipo, "equipo_nombre": o.equipo_nombre or "", "estatus": o.estatus, "grupo": o.grupo, "creada": o.creada, "cierre": o.cierre,
+                      "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "piezas_eq": o.piezas_eq or 1, "cliente_tipo": o.cliente_tipo or ""}
+               for o in (await db.execute(select(SygOR))).scalars()}
+        ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0}
+              for l in (await db.execute(select(SygLinea))).scalars()]
+        _mem.update(id=c.id, ors=ors, ln=ln)
+    return c, _mem["ors"], _mem["ln"]
+
+
+@router.get("/estado")
+async def estado(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c = (await db.execute(select(SygCarga).order_by(SygCarga.id.desc()).limit(1))).scalar_one_or_none()
+    if not c:
+        return {"cargada": False}
+    return {"cargada": True, "archivo": c.archivo, "por": c.por, "en": c.en.isoformat() if c.en else None, "filas": c.filas, "ors": c.ors, "calidad": json.loads(c.calidad or "{}")}
+
+
+@router.post("/cargar")
+async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Reemplaza la base completa. Solo gerente o admin. Devuelve lo que se corrigio o se marco."""
+    if u["rol"] not in ("admin", "gerente"):
+        raise HTTPException(403, "Solo un gerente o el administrador carga la base.")
+    data = await archivo.read()
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "El archivo es demasiado grande.")
+    try:
+        filas = S.leer_xlsx(data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception:
+        raise HTTPException(400, "No se pudo leer el archivo. Debe ser un Excel (.xlsx) con la base de ORs.")
+    ors, lineas, cal = S.limpiar(filas)
+    if not ors:
+        raise HTTPException(400, "El archivo no trae ORs.")
+    await db.execute(delete(SygLinea)); await db.execute(delete(SygOR))
+    db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
+                      dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], piezas_eq=o["piezas_eq"], cliente_tipo=o["cliente_tipo"]) for o in ors.values()])
+    db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"]) for l in lineas])
+    c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
+    db.add(c)
+    await db.commit()
+    _mem["id"] = None
+    return {"ok": True, "ors": len(ors), "lineas": len(lineas), "calidad": cal}
+
+
+@router.get("/resumen")
+async def resumen(desde: str = "", hasta: str = "", area: str = "", problema: str = "", fallas: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, ors, ln = await _cargar_mem(db)
+    if not c:
+        return {"vacio": True}
+    return S.reporte(ors, ln, desde or None, hasta or None, area, problema, fallas=fallas)
+
+
+@router.get("/equipo")
+async def equipo(sku: str, desde: str = "", hasta: str = "", fallas: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, ors, ln = await _cargar_mem(db)
+    if not c:
+        raise HTTPException(404, "Aun no se carga la base.")
+    return S.detalle_equipo(ors, ln, sku, desde or None, hasta or None, fallas)
+
+
+@router.get("/validacion")
+async def validacion(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    """Compara equipos y refacciones capturados contra los catalogos precargados (maquinaria, refacciones y categorias SAP) para hallar errores de captura."""
+    c, ors, ln = await _cargar_mem(db)
+    if not c:
+        raise HTTPException(404, "Aun no se carga la base.")
+    equipos, refs = {}, {}
+    for it in (await db.execute(select(CatalogoItem))).scalars():
+        (refs if it.linea == "refaccion" else equipos)[S.norm(it.sku)] = it.descripcion or ""
+    for r in (await db.execute(select(CatalogoRefacciones))).scalars():
+        refs.setdefault(r.codigo_norm or S.norm(r.codigo), r.descripcion or "")
+    if not equipos and not refs:
+        return {"sin_catalogos": True}
+    r = S.validar_catalogos(ors, ln, equipos, refs)
+    r["catalogos"] = {"equipos": len(equipos), "refacciones": len(refs)}
+    return r
+
+
+@router.get("/exportar")
+async def exportar(que: str = "refacciones", desde: str = "", hasta: str = "", fallas: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, ors, ln = await _cargar_mem(db)
+    if not c:
+        raise HTTPException(404, "Aun no se carga la base.")
+    r = S.reporte(ors, ln, desde or None, hasta or None, fallas=fallas)
+    if que == "equipos":
+        cols = [("equipo", "Equipo"), ("nombre", "Descripción"), ("atenciones", "Atenciones"), ("pct", "% del total"), ("acum", "% acumulado"), ("clase", "Clase 80/20"),
+                ("pct_defecto", "% defecto de fábrica"), ("dias_prom", "Días promedio de cierre"), ("refacciones_unidades", "Refacciones (piezas)"), ("refaccion_principal", "Refacción principal")]
+        filas = r["equipos"]
+    else:
+        cols = [("item", "Refacción"), ("descripcion", "Descripción"), ("unidades", "Piezas"), ("ors", "ORs"), ("equipos", "Equipos distintos"), ("importe", "Importe sin IVA"),
+                ("precio_unit", "Precio unitario"), ("pct", "% del total"), ("acum", "% acumulado"), ("clase", "Clase 80/20"), ("equipo_principal", "Equipo principal")]
+        filas = r["refacciones"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([t for _, t in cols])
+    for f in filas:
+        w.writerow([f.get(k, "") for k, _ in cols])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="syg_{que}.csv"'})

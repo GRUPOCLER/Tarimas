@@ -27,6 +27,7 @@ ROLES_INFO = {
     "garantias":   "Servicio y Garantia (ventas): ve las ofertas y registra ventas de rehabilitados, sin ver la lista de precios",
     "visualizador": "Solo lectura: ve toda la informacion del modulo y no puede crear, editar, cargar, aprobar, imprimir ni cancelar nada",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
+    "compras":     "Compras: consulta el reporte de Servicio y Garantia (incidencias y refacciones); no carga la base",
 }
 
 MODULOS = {
@@ -59,6 +60,11 @@ MODULOS = {
         "nombre": "Pesos y Medidas", "ruta": "/calculadora", "disponible": True,
         "desc": "Calculadora de pesos y medidas: peso, volumen, unidad recomendada y Excel para Carta Porte 3.1, con el catalogo del sistema",
         "roles": ["operador", "gerente"],
+    },
+    "compras_syg": {
+        "nombre": "Servicio y Garantía para Compras", "ruta": "/compras-syg", "disponible": True,
+        "desc": "Incidencias por producto, refacciones utilizadas, 80/20 y revisión de errores de captura contra los catálogos",
+        "roles": ["compras", "gerente"],
     },
     "portal_ov": {
         "nombre": "Consulta de OV", "ruta": "/portal", "disponible": True,
