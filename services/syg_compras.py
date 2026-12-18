@@ -10,10 +10,11 @@ PROBLEMAS = {"REVISION FUNCIONAMIE": "REVISIÓN DE FUNCIONAMIENTO", "REVISION FU
              "REHABILITACION": "REHABILITACIÓN", "REPARACION CON COSTO": "REPARACIÓN CON COSTO", "ATENCION EN SITIO": "ATENCIÓN EN SITIO"}
 GENERICOS = {"CTALLER", "VES-1"}           # material de consumo y capacitacion: se cobran como refaccion pero no lo son
 _SERVICIO = re.compile(r"^(VES-|ENER\d?-|ARM-|REMENP|REPPCB)|^(REHABILITACION|ATENCION|CAPACITACION|PUESTA EN MARCHA|REPARACION|SERVICIO|ENSAMBLE|GRABACION)", re.I)
-_INSUMO = re.compile(r"THINNER|PINTURA|ESMALTE|AEROSOL|LIJA|ESMERIL|MEXLUB|ACEITE|GRASA|ANTICONGELANTE|SOLVENTE|DESENGRAS|X LITRO|CUBETA|^(THI|SPRAPIN|CUB|PIN-)", re.I)
+_INSUMO_DESC = re.compile(r"THINNER|PINTURA|ESMALTE|AEROSOL|LIJA |LIMPIADOR|AFLOJA TODO|MEXLUB|X LITRO|CUBETA|ANTICONGELANTE|SOLVENTE|DESENGRAS", re.I)
+_INSUMO_COD = re.compile(r"^(THI\d|SPRAPIN|PIN-|ESMER\d)", re.I)   # el codigo, no la descripcion: 'CUBIERTA...' es una refaccion real
 ABIERTOS = ("Abierto", "Facturación", "Pedido", "Pendiente")
 CAMPOS = {"id": "ID Llamada", "equipo": "Articulo", "nombre": "Nombre Articulo", "estatus": "Estatus OR", "creada": "Fecha Creacion", "cierre": "Fecha Cierre",
-          "dias": "Tiempo Transcurrido en Dias", "problema": "Tipo de Problema", "area": "Usuario SAP OK", "piezas": "Piezas", "cliente": "Tipo de Cliente",
+          "dias": "Tiempo Transcurrido en Dias", "problema": "Tipo de Problema", "area": "Usuario SAP OK", "cliente": "Tipo de Cliente",
           "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
 
 
@@ -93,16 +94,9 @@ def limpiar(filas: list) -> tuple:
             o = ors[oid] = {"id": oid, "equipo": norm(f.get(CAMPOS["equipo"])) or "SIN-EQUIPO", "equipo_nombre": str(f.get(CAMPOS["nombre"]) or "").strip(),
                             "estatus": est, "grupo": "cerrado" if est == "Cerrado" else "cancelado" if est == "Cancelado" else "abierto",
                             "creada": _fecha(f.get(CAMPOS["creada"])), "cierre": _fecha(f.get(CAMPOS["cierre"])), "dias_cierre": _num(f.get(CAMPOS["dias"])),
-                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "piezas_eq": 1}
+                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip()}
             if o["equipo"] == "SIN-EQUIPO":
                 marca("or_sin_equipo", oid)
-        # equipos recibidos en la OR: la columna Piezas se repite en cada renglon; a veces trae un folio, una fraccion (4/10) o un telefono
-        pz = f.get(CAMPOS["piezas"])
-        pn = _num(pz)
-        if pn is not None and 1 <= pn <= 500 and pn == int(pn):
-            o["piezas_eq"] = max(o["piezas_eq"], int(pn))
-        elif pz not in (None, ""):
-            marca("piezas_invalidas_tomadas_como_1", f"OR {oid}: {str(pz)[:24]}")
         item = str(f.get(CAMPOS["item"]) or "").strip()
         if not item:
             continue                                         # renglon de cabecera de la OR (equipo recibido sin refacciones)
@@ -121,7 +115,7 @@ def limpiar(filas: list) -> tuple:
         if item.upper() in GENERICOS or _SERVICIO.search(item) or _SERVICIO.search(txt_c):
             tipo = "otro"
             marca("servicios_o_genericos_que_no_son_refaccion", item)
-        elif tipo == "refaccion" and (_INSUMO.search(txt_c) or _INSUMO.search(item)):
+        elif tipo == "refaccion" and (_INSUMO_DESC.search(txt_c) or _INSUMO_COD.search(item)):
             tipo = "consumible"
             marca("insumos_de_taller_reclasificados_a_consumible", item)
         if cant is None or cant <= 0:
@@ -141,6 +135,13 @@ def limpiar(filas: list) -> tuple:
         c = desc_item.get(ln["item"])
         if c:
             ln["descripcion"] = c.most_common(1)[0][0]
+    pu = defaultdict(list)
+    for ln_ in lineas:
+        if ln_["tipo"] == "refaccion" and ln_["importe"] > 0 and ln_["cantidad"] > 0:
+            pu[ln_["item"]].append(ln_["importe"] / ln_["cantidad"])
+    for it, v in pu.items():
+        if len(v) >= 3 and max(v) / min(v) > 10:
+            marca("refacciones_con_precio_unitario_muy_variable_revisar", f"{it}: ${min(v):.2f} a ${max(v):.2f}")
     cal["codigos_con_varias_descripciones"] = sum(1 for c in desc_item.values() if len(c) > 1)
     for k, v in list(ejemplos.items()):
         ejemplos[k] = v
@@ -198,14 +199,18 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
         por_mes[_mes(o["creada"])][o["grupo"]] += 1
     causas = Counter(o["problema"] for o in sel.values())
     kpis = {"ors": len(sel), "cerradas": len(cer), "abiertas": abi, "canceladas": can, "tasa_cierre": round(len(cer) / util, 4) if util else None,
-            "dias_prom": round(sum(dias) / len(dias), 1) if dias else None, "equipos_recibidos": sum(o["piezas_eq"] for o in sel.values() if o["grupo"] != "cancelado"),
-            "equipos_distintos": len({o["equipo"] for o in sel.values()}), "ors_con_refacciones": len({l["or_id"] for l in ref}),
+            "dias_prom": round(sum(dias) / len(dias), 1) if dias else None,
+            "equipos_distintos": 0, "ors_con_refacciones": len({l["or_id"] for l in ref}),
             "refacciones_unidades": round(sum(l["cantidad"] for l in ref), 1), "refacciones_importe": round(sum(l["importe"] for l in ref), 2),
             "refacciones_distintas": len({l["item"] for l in ref}), "consumibles_importe": round(sum(l["importe"] for l in ln if l["tipo"] == "consumible"), 2)}
     # --- incidencia por equipo: veces que recibio atencion (OR no canceladas) y 80/20 ---
     ors_eq = defaultdict(list)
+    sin_equipo = 0
     for o in sel.values():
         if o["grupo"] != "cancelado":
+            if o["equipo"] == "SIN-EQUIPO":
+                sin_equipo += 1          # no se puede asignar a un producto: se avisa, no se cuenta como un producto
+                continue
             ors_eq[o["equipo"]].append(o)
     ref_eq = defaultdict(list)
     for l in ref:
@@ -218,10 +223,12 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
         top = Counter()
         for l in r:
             top[l["item"]] += l["cantidad"]
-        equipos.append({"equipo": eq, "nombre": next((o["equipo_nombre"] for o in lst if o["equipo_nombre"]), ""), "atenciones": len(lst), "equipos_recibidos": sum(o["piezas_eq"] for o in lst),
+        equipos.append({"equipo": eq, "nombre": next((o["equipo_nombre"] for o in lst if o["equipo_nombre"]), ""), "atenciones": len(lst),
                         "abiertas": sum(1 for o in lst if o["grupo"] == "abierto"), "pct_defecto": round(defecto / len(lst), 3), "dias_prom": round(sum(ces) / len(ces), 1) if ces else None,
                         "refacciones_unidades": round(sum(l["cantidad"] for l in r), 1), "refacciones_importe": round(sum(l["importe"] for l in r), 2),
                         "refacciones_por_atencion": round(sum(l["cantidad"] for l in r) / len(lst), 2), "refaccion_principal": top.most_common(1)[0][0] if top else ""})
+    kpis["equipos_distintos"] = len(ors_eq)
+    kpis["ors_sin_equipo"] = sin_equipo
     equipos.sort(key=lambda e: (-e["atenciones"], e["equipo"]))
     _pareto(equipos, "atenciones")
     n80 = sum(1 for e in equipos if e["clase"] == "A")
