@@ -319,11 +319,28 @@ def reporte(ors: dict, lineas: list, desde=None, hasta=None, area="", problema="
     pend_ref = sorted(({"item": k, "descripcion": v["desc"], "unidades": round(v["unidades"], 1), "ors": len(v["ors"])} for k, v in dem.items()), key=lambda r: -r["unidades"])
     return {"periodo": {"desde": ini.date().isoformat(), "hasta": fin.date().isoformat()}, "kpis": kpis,
             "por_mes": [{"mes": m, **por_mes[m], "dias_prom": (round(sum(dm[m]) / len(dm[m]), 1) if dm.get(m) else None)} for m in sorted(por_mes)], "causas": [{"problema": k, "ors": v, "pct": round(v / len(sel), 4)} for k, v in causas.most_common()],
-            "equipos": equipos[:200], "equipos_total": len(equipos), "equipos_80": n80, "equipos_pct_80": round(n80 / len(equipos), 3) if equipos else None,
-            "refacciones": refs[:200], "refacciones_total": len(refs), "meses_xyz": n_m, "refacciones_80": sum(1 for r in refs if r["clase"] == "A"),
+            "equipos": equipos[:200], "curva_equipos": _curva(equipos, "atenciones"), "histograma_dias": _histograma(dias), "equipos_total": len(equipos), "equipos_80": n80, "equipos_pct_80": round(n80 / len(equipos), 3) if equipos else None,
+            "refacciones": refs[:200], "curva_refacciones": _curva(refs, "unidades"), "refacciones_total": len(refs), "meses_xyz": n_m, "refacciones_80": sum(1 for r in refs if r["clase"] == "A"),
             "refacciones_de_equipos_a": refs_a[:100], "consumibles": cons[:tope], "pendientes": pend[:100], "pendientes_total": len(pend), "pendientes_por_estatus": dict(por_estatus),
             "pendientes_refacciones": pend_ref[:50], "meses_tendencia": meses6,
             "problemas": sorted({o["problema"] for o in todas}), "areas": sorted({o["area"] for o in todas})}
+
+
+CORTES_DIAS = [(0, 7, "0 a 7"), (8, 15, "8 a 15"), (16, 30, "16 a 30"), (31, 60, "31 a 60"), (61, 90, "61 a 90"), (91, 10 ** 6, "más de 90")]
+
+
+def _histograma(dias):
+    return [{"rango": t, "ors": sum(1 for d in dias if a <= d <= b)} for a, b, t in CORTES_DIAS]
+
+
+def _curva(filas, clave):
+    """Curva de concentracion: acumulado de la metrica ordenada de mayor a menor (un punto por producto o refaccion)."""
+    tot = sum(f[clave] for f in filas) or 1
+    acum, out = 0.0, []
+    for f in filas:
+        acum += f[clave]
+        out.append(round(acum / tot, 4))
+    return out
 
 
 def buscar(ors: dict, q: str, limite: int = 15) -> list:
@@ -404,8 +421,7 @@ def producto(ors: dict, lineas: list, sku: str, desde=None, hasta=None) -> dict:
     for p, n in cau.most_common():
         dd = [o["dias_cierre"] for o in cer if o["problema"] == p and o["dias_cierre"] is not None]
         causas.append({"problema": p, "ors": n, "pct": round(n / len(at), 4), "dias_prom": round(sum(dd) / len(dd), 1) if dd else None})
-    cortes = [(0, 7, "0 a 7 días"), (8, 15, "8 a 15"), (16, 30, "16 a 30"), (31, 60, "31 a 60"), (61, 90, "61 a 90"), (91, 10 ** 6, "más de 90")]
-    hist = [{"rango": t, "ors": sum(1 for d in dias if a <= d <= b)} for a, b, t in cortes]
+    hist = _histograma(dias)
     mes = defaultdict(lambda: {"cerrado": 0, "abierto": 0, "cancelado": 0})
     for o in mias:
         mes[_mes(o["creada"])][o["grupo"]] += 1

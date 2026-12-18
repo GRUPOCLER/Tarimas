@@ -106,6 +106,7 @@ async def run():
     ok(k2["dias_mediana"] == 10 and k2["pct_cerradas_30d"] == 1.0 and k2["pct_defecto"] is not None, f"KPIs de decision {k2}")
     ok(all("perfil" in e and len(e["tendencia"]) == 6 for e in r2["equipos"]) and all(x["xyz"] in "XYZ" for x in r2["refacciones"]), "perfil de productos y XYZ de refacciones")
     ok(any(m["dias_prom"] == 10 for m in r2["por_mes"]), "dias de cierre por mes")
+    ok(len(r2["curva_equipos"]) == r2["equipos_total"] and abs(r2["curva_equipos"][-1] - 1) < 1e-3 and sum(h["ors"] for h in r2["histograma_dias"]) == k2["cerradas"], "curva de concentracion e histograma de dias")
     # --- API ---
     tr = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=tr, base_url="http://t") as cl:
