@@ -101,6 +101,11 @@ async def run():
     ok([b["equipo"] for b in S.buscar(ors, "eqa")][:2] == ["EQA", "EQAA"] and S.buscar(ors, "equipo b")[0]["equipo"] == "EQB", "buscador por codigo y por nombre")
     ok(S.buscar(ors, "eqaaa")[0]["equipo"] == "EQAA" and S.buscar(ors, "eqaaa")[0]["parecido"] is True, "buscador sugiere el codigo mas parecido")
     ok(S.producto(ors, ln, "NOEXISTE")["encontrado"] is False, "producto inexistente")
+    r2 = S.reporte(ors, ln, "2026-01-01", "2026-12-31")
+    k2 = r2["kpis"]
+    ok(k2["dias_mediana"] == 10 and k2["pct_cerradas_30d"] == 1.0 and k2["pct_defecto"] is not None, f"KPIs de decision {k2}")
+    ok(all("perfil" in e and len(e["tendencia"]) == 6 for e in r2["equipos"]) and all(x["xyz"] in "XYZ" for x in r2["refacciones"]), "perfil de productos y XYZ de refacciones")
+    ok(any(m["dias_prom"] == 10 for m in r2["por_mes"]), "dias de cierre por mes")
     # --- API ---
     tr = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=tr, base_url="http://t") as cl:
