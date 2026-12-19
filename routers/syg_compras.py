@@ -23,7 +23,7 @@ async def _cargar_mem(db):
     if _mem["id"] != c.id:
         ors = {o.id: {"id": o.id, "equipo": o.equipo, "equipo_nombre": o.equipo_nombre or "", "estatus": o.estatus, "grupo": o.grupo, "creada": o.creada, "cierre": o.cierre,
                       "dias_cierre": o.dias_cierre, "problema": o.problema, "area": o.area, "cliente_tipo": o.cliente_tipo or "",
-                      "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or "", "ticket": o.ticket or ""}
+                      "cliente": o.cliente or "", "estado_origen": o.estado_origen or "", "resolucion": o.resolucion or "", "ticket": o.ticket or "", "origen": o.origen or ""}
                for o in (await db.execute(select(SygOR))).scalars()}
         ln = [{"or_id": l.or_id, "tipo": l.tipo, "item": l.item, "descripcion": l.descripcion or "", "cantidad": l.cantidad or 0, "importe": l.importe or 0, "alerta": [a for a in (l.alerta or "").split(",") if a]}
               for l in (await db.execute(select(SygLinea))).scalars()]
@@ -75,7 +75,7 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
     await db.execute(delete(SygLinea)); await db.execute(delete(SygOR))
     db.add_all([SygOR(id=o["id"], equipo=o["equipo"][:60], equipo_nombre=o["equipo_nombre"], estatus=o["estatus"], grupo=o["grupo"], creada=o["creada"], cierre=o["cierre"],
                       dias_cierre=o["dias_cierre"], problema=o["problema"][:40], area=o["area"], cliente_tipo=o["cliente_tipo"],
-                      cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"], ticket=o.get("ticket") or None) for o in ors.values()])
+                      cliente=o["cliente"][:160], estado_origen=o["estado_origen"][:60], resolucion=o["resolucion"], ticket=o.get("ticket") or None, origen=(o.get("origen") or None)) for o in ors.values()])
     db.add_all([SygLinea(or_id=l["or_id"], tipo=l["tipo"], item=l["item"][:60], descripcion=l["descripcion"], cantidad=l["cantidad"], importe=l["importe"], alerta=",".join(l.get("alerta") or [])) for l in lineas])
     c = SygCarga(archivo=(archivo.filename or "")[:200], por=u.get("sub"), filas=len(filas), ors=len(ors), calidad=json.dumps(cal, ensure_ascii=False))
     db.add(c)
@@ -215,3 +215,11 @@ async def tickets_validacion(db: AsyncSession = Depends(get_db), u: dict = Depen
     if not oc:
         return {"sin_ors": True, "tickets_cargados": len(tk)}
     return T.validar_cruce(tk, ors)
+
+
+@router.get("/politica")
+async def politica(desde: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, ors, _ = await _cargar_mem(db)
+    if not c:
+        return {"vacio": True}
+    return S.politica(ors, desde or None)

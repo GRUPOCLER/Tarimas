@@ -196,3 +196,12 @@ v2 = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001", "problema": "DEFEC
                        3: {"id": 3, "ticket": "", "problema": "REHABILITACIÓN"}, 4: {"id": 4, "ticket": "", "problema": "ENSAMBLE"}})
 assert (v2["ors_deben_traer_ticket"], v2["ors_deben_sin_folio"], v2["ors_internas_sin_folio"]) == (2, 1, 2) and v2["deben_sin_folio_lista"][0]["or"] == 2, v2
 print("politica de captura OK")
+
+from datetime import datetime as _dt
+_o = lambda i, og, pr, tk="", gr="cerrado", rs="se repara bien": {"id": i, "origen": og, "problema": pr, "ticket": tk, "grupo": gr, "resolucion": rs, "estatus": "Cerrado", "equipo": "X", "creada": _dt(2026, 1, i)}
+pol = S.politica({1: _o(1, "DIST-TIKET", "DEFECTO DE FÁBRICA", "KMX000001"), 2: _o(2, "IVAN AGUILAR NOVOA", "DEFECTO DE FÁBRICA", "KMX000002"), 3: _o(3, "INT", "DEFECTO DE FÁBRICA"),
+                  4: _o(4, "CF-TICKET", "DEFECTO DE FÁBRICA", ""), 5: _o(5, "INT", "REHABILITACIÓN", rs=""), 6: _o(6, "", "ENSAMBLE", gr="abierto", rs=""), 7: _o(7, "DEV-ECOM", "DVM A SYG")})
+cr = {r["regla"]: r["ors"] for r in pol["reglas"]}
+assert cr == {"origen_no_estandar": 2, "tipo_no_corresponde": 1, "falta_ticket": 2, "cerrada_sin_resolucion": 1}, cr     # 3 por tipo y falta_ticket (INT con defecto exige ticket)
+assert pol["variante_dist_tiket"] == 1 and pol["ors_con_observacion"] == 5
+print("politica por origen OK")

@@ -1080,6 +1080,7 @@ class SygOR(Base):
     estado_origen = Column(String(60))
     resolucion    = Column(Text)
     ticket        = Column(String(12), index=True)             # KMX + 6 digitos, normalizado
+    origen        = Column(String(60))                         # Etiqueta de SAP (DIST-TIKET, CF-TICKET, INT...)
 
 
 class SygTicket(Base):
