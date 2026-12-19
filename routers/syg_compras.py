@@ -223,3 +223,14 @@ async def politica(desde: str = "", db: AsyncSession = Depends(get_db), u: dict 
     if not c:
         return {"vacio": True}
     return S.politica(ors, desde or None)
+
+
+@router.get("/tickets/coherencia")
+async def tickets_coherencia(desde: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, tk = await _tickets_mem(db)
+    if not c:
+        return {"vacio": True}
+    oc, ors, _ = await _cargar_mem(db)
+    if not oc:
+        return {"sin_ors": True}
+    return T.coherencia(tk, ors, desde or None)

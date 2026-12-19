@@ -179,3 +179,50 @@ def validar_cruce(tickets: dict, ors: dict) -> dict:
             "ors_internas_sin_folio": (len(ors) - len(con_folio)) - len(deben_sin),
             "deben_sin_folio_lista": [{"or": o["id"], "problema": o["problema"], "estatus": o["estatus"], "equipo": o["equipo"], "creada": o["creada"].date().isoformat() if o.get("creada") else ""} for o in sorted(deben_sin, key=lambda o: o.get("creada") or 0, reverse=True)[:200]],
             "lectura": "Un folio de OR fuera del rango cargado casi siempre significa que falta cargar ese tramo del CSV, no que la OR este mal capturada."}
+
+
+def _toks(t):
+    return {w for w in re.findall(r"[a-z0-9]+", _k_espacios(t)) if len(w) >= 4 and w not in ("sociedad", "comercial", "agro", "equipos", "maquinaria", "servicios", "refacciones")}
+
+
+def _k_espacios(t):
+    t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", " ", t)
+
+
+COHERENCIA = {"modelo_distinto": "El producto de la OR no coincide con el modelo que declara el ticket",
+              "distribuidor_distinto": "El socio de negocios de la OR no se parece al distribuidor del ticket",
+              "or_antes_del_ticket": "La OR se creó antes que el ticket de plataforma",
+              "ticket_cerrado_or_abierta": "El ticket ya cerró y la OR sigue abierta",
+              "or_cerrada_ticket_abierto": "La OR está cerrada y el ticket sigue sin cierre en la plataforma"}
+
+
+def coherencia(tickets: dict, ors: dict, desde=None) -> dict:
+    """OR ligada contra su ticket (fuente de verdad segun la politica). Solo marca para revisar."""
+    cuenta, lista, ligadas = Counter(), [], 0
+    for o in ors.values():
+        t = tickets.get(o.get("ticket") or "")
+        if not t or (desde and (not o.get("creada") or o["creada"].date().isoformat() < desde)):
+            continue
+        ligadas += 1
+        fallas = []
+        eq, mo = re.sub(r"[^A-Z0-9]", "", str(o.get("equipo") or "").upper()), t.get("modelo") or ""
+        if eq and mo and eq not in ("SINEQUIPO",) and eq not in mo and mo not in eq:
+            fallas.append(("modelo_distinto", f"OR: {o.get('equipo')} · ticket: {mo}"))
+        a, b = _toks(o.get("cliente")), _toks(t.get("distribuidor"))
+        if a and b and not (a & b) and (o.get("origen") or "").startswith(("DIST", "CF", "REM")):
+            fallas.append(("distribuidor_distinto", f"OR: {o.get('cliente')} · ticket: {t.get('distribuidor')}"))
+        if o.get("creada") and o["creada"] < t["creado"].replace(hour=0, minute=0, second=0) :
+            fallas.append(("or_antes_del_ticket", f"OR {o['creada'].date()} · ticket {t['creado'].date()}"))
+        if t.get("cierre") and o.get("grupo") == "abierto":
+            fallas.append(("ticket_cerrado_or_abierta", f"ticket cerró {t['cierre'].date()} · OR {o.get('estatus')}"))
+        if o.get("grupo") == "cerrado" and not t.get("cierre"):
+            fallas.append(("or_cerrada_ticket_abierto", f"ticket: {t.get('estatus') or 'sin estatus'}"))
+        for r, det in fallas:
+            cuenta[r] += 1
+            lista.append({"or": o["id"], "ticket": t["ticket"], "regla": r, "detalle": det, "estatus": o.get("estatus", ""), "creada": o["creada"].date().isoformat() if o.get("creada") else ""})
+    n_obs = len({x["or"] for x in lista})
+    lista.sort(key=lambda x: x["creada"], reverse=True)
+    return {"ors_ligadas": ligadas, "ors_con_observacion": n_obs, "pct": round(n_obs / ligadas, 4) if ligadas else 0,
+            "reglas": [{"regla": r, "texto": t, "ors": cuenta.get(r, 0)} for r, t in COHERENCIA.items()], "lista": lista[:500],
+            "nota": "El ticket de la plataforma es la fuente de verdad para el tipo de problema y el asunto (GUI-ECO-SYG-003). Son observaciones para revisar, no errores confirmados."}

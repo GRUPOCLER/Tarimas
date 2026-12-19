@@ -205,3 +205,13 @@ cr = {r["regla"]: r["ors"] for r in pol["reglas"]}
 assert cr == {"origen_no_estandar": 2, "tipo_no_corresponde": 1, "falta_ticket": 2, "cerrada_sin_resolucion": 1}, cr     # 3 por tipo y falta_ticket (INT con defecto exige ticket)
 assert pol["variante_dist_tiket"] == 1 and pol["ors_con_observacion"] == 5
 print("politica por origen OK")
+
+tkc = {"KMX000001": {"ticket": "KMX000001", "modelo": "HKS140", "distribuidor": "FERRETERIA LOPEZ SA DE CV", "creado": _dt(2026, 3, 10, 9), "cierre": _dt(2026, 3, 20), "estatus": "Cierre del proceso"},
+       "KMX000002": {"ticket": "KMX000002", "modelo": "FORTE750XT", "distribuidor": "D", "creado": _dt(2026, 3, 10), "cierre": None, "estatus": "Abierto"}}
+oc = lambda i, tk, eq, cl, gr, cr: {"id": i, "ticket": tk, "equipo": eq, "cliente": cl, "origen": "DIST-TIKET", "grupo": gr, "estatus": gr.title(), "creada": cr}
+co = T.coherencia(tkc, {1: oc(1, "KMX000001", "HKS140", "FERRETERIA LOPEZ", "cerrado", _dt(2026, 3, 11)),
+                        2: oc(2, "KMX000001", "FORTE750XT", "AGRO DEL BAJIO", "abierto", _dt(2026, 3, 1)),
+                        3: oc(3, "KMX000002", "FORTE750XT", "D", "cerrado", _dt(2026, 3, 12)), 4: oc(4, "", "X", "Y", "abierto", _dt(2026, 3, 12))})
+cc = {r["regla"]: r["ors"] for r in co["reglas"]}
+assert co["ors_ligadas"] == 3 and cc == {"modelo_distinto": 1, "distribuidor_distinto": 1, "or_antes_del_ticket": 1, "ticket_cerrado_or_abierta": 1, "or_cerrada_ticket_abierto": 1}, (co["ors_ligadas"], cc)
+print("coherencia OR-ticket OK")
