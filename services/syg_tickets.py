@@ -5,6 +5,9 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from statistics import median
 
+# GUI-ECO-SYG-003 (matriz de captura): solo estos tipos de problema nacen de un ticket de plataforma y deben traer su folio KMX.
+# Rehabilitacion, despiece, ensamble, revision, activacion, devoluciones, uso interno, etc. NO llevan ticket: no se cuentan como falta.
+REQUIEREN_TICKET = {"DEFECTO DE FÁBRICA", "REPARACIÓN CON COSTO", "DAÑO DE PAQUETERÍA", "MERCANCÍA INCOMPLETA"}
 PLACEHOLDER_DIST = "ELIGE UN DISTRIBUIDOR"
 COLS = {  # campo -> nombres posibles (normalizados)
     "ticket": ("ticket", "ticketnum", "ticketno", "folio"),
@@ -142,7 +145,7 @@ def reporte(tickets: dict, ors: dict, desde=None, hasta=None) -> dict:
     por_modelo = sorted(({"modelo": k, **_stats(v)} for k, v in grupo("modelo").items()), key=lambda x: -x["tickets"])[:15]
     abiertos_viejos = sorted((t for t in ts if not t["cierre"] and (ult - t["creado"]).days > 90), key=lambda t: t["creado"])[:25] if ult else []
     return {"kpis": {**_stats(ts), "con_or": con_or, "sin_or": len(sin_or), "pct_sin_or": round(len(sin_or) / len(ts), 4) if ts else 0,
-                     "ors_con_ticket": ors_con, "ors_sin_ticket": len(ors) - ors_con, "ors_ticket_no_encontrado": ors_ticket_desconocido,
+                     "ors_con_ticket": ors_con, "ors_sin_ticket": len(ors) - ors_con, "ors_garantia_sin_ticket": sum(1 for o in ors.values() if o.get("problema") in REQUIEREN_TICKET and not o.get("ticket")), "ors_ticket_no_encontrado": ors_ticket_desconocido,
                      "sin_distribuidor": sum(1 for t in ts if not t["distribuidor"]), "ultimo_ticket": ult.isoformat() if ult else None},
             "por_mes": por_mes, "por_clasificacion": sorted(cls, key=lambda x: -x["tickets"]), "por_distribuidor": dist, "por_modelo": por_modelo,
             "por_estatus": [{"estatus": k, "tickets": v} for k, v in est.most_common()],
@@ -161,6 +164,8 @@ def validar_cruce(tickets: dict, ors: dict) -> dict:
     por_folio = defaultdict(list)
     for o in encontrados:
         por_folio[o["ticket"]].append(o["id"])
+    deben = [o for o in ors.values() if o.get("problema") in REQUIEREN_TICKET]
+    deben_sin = [o for o in deben if not o.get("ticket")]
     rango = (min(tickets), max(tickets)) if tickets else (None, None)
     fuera_de_rango = [f for f in no_enc if rango[0] and not (rango[0] <= f <= rango[1])]
     sin_or = [t for t in tickets.values() if t["ticket"] not in por_folio]
@@ -170,4 +175,7 @@ def validar_cruce(tickets: dict, ors: dict) -> dict:
             "tickets_con_varias_ors": sum(1 for v in por_folio.values() if len(v) > 1), "tickets_sin_or": len(sin_or), "rango_folios_cargados": list(rango),
             "no_encontrados": [{"folio": f, "ors": v[:5], "fuera_de_rango": f in fuera_de_rango} for f, v in sorted(no_enc.items(), key=lambda x: -len(x[1]))[:200]],
             "tickets_sin_or_lista": [{"ticket": t["ticket"], "creado": t["creado"].date().isoformat(), "estatus": t["estatus"], "centro": t["centro"]} for t in sorted(sin_or, key=lambda t: t["creado"], reverse=True)[:200]],
+            "ors_deben_traer_ticket": len(deben), "ors_deben_sin_folio": len(deben_sin),
+            "ors_internas_sin_folio": (len(ors) - len(con_folio)) - len(deben_sin),
+            "deben_sin_folio_lista": [{"or": o["id"], "problema": o["problema"], "estatus": o["estatus"], "equipo": o["equipo"], "creada": o["creada"].date().isoformat() if o.get("creada") else ""} for o in sorted(deben_sin, key=lambda o: o.get("creada") or 0, reverse=True)[:200]],
             "lectura": "Un folio de OR fuera del rango cargado casi siempre significa que falta cargar ese tramo del CSV, no que la OR este mal capturada."}

@@ -191,3 +191,8 @@ v = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001"}, 2: {"id": 2, "tick
 assert (v["ors_ligadas"], v["ors_sin_folio"], v["folios_no_encontrados"], v["ors_no_ligadas"], v["tickets_con_varias_ors"], v["tickets_sin_or"]) == (2, 1, 2, 2, 1, 3), v
 assert {x["folio"]: x["fuera_de_rango"] for x in v["no_encontrados"]} == {"KMX999999": True, "KMX000000": True}
 print("validacion cruce OK")
+
+v2 = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001", "problema": "DEFECTO DE FÁBRICA"}, 2: {"id": 2, "ticket": "", "problema": "DEFECTO DE FÁBRICA", "estatus": "Cerrado", "equipo": "X", "creada": datetime(2026, 1, 1)},
+                       3: {"id": 3, "ticket": "", "problema": "REHABILITACIÓN"}, 4: {"id": 4, "ticket": "", "problema": "ENSAMBLE"}})
+assert (v2["ors_deben_traer_ticket"], v2["ors_deben_sin_folio"], v2["ors_internas_sin_folio"]) == (2, 1, 2) and v2["deben_sin_folio_lista"][0]["or"] == 2, v2
+print("politica de captura OK")
