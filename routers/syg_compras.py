@@ -204,3 +204,14 @@ async def tickets_resumen(desde: str = "", hasta: str = "", db: AsyncSession = D
         return {"vacio": True}
     _, ors, _ = await _cargar_mem(db)
     return T.reporte(tk, ors or {}, desde or None, hasta or None)
+
+
+@router.get("/tickets/validacion")
+async def tickets_validacion(db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+    c, tk = await _tickets_mem(db)
+    if not c:
+        return {"vacio": True}
+    oc, ors, _ = await _cargar_mem(db)
+    if not oc:
+        return {"sin_ors": True, "tickets_cargados": len(tk)}
+    return T.validar_cruce(tk, ors)

@@ -186,3 +186,8 @@ try:
 except ValueError:
     pass
 print("tickets OK")
+
+v = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001"}, 2: {"id": 2, "ticket": "KMX000001"}, 3: {"id": 3, "ticket": "KMX999999"}, 4: {"id": 4, "ticket": ""}, 5: {"id": 5, "ticket": "KMX000000"}})
+assert (v["ors_ligadas"], v["ors_sin_folio"], v["folios_no_encontrados"], v["ors_no_ligadas"], v["tickets_con_varias_ors"], v["tickets_sin_or"]) == (2, 1, 2, 2, 1, 3), v
+assert {x["folio"]: x["fuera_de_rango"] for x in v["no_encontrados"]} == {"KMX999999": True, "KMX000000": True}
+print("validacion cruce OK")

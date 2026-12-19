@@ -148,3 +148,26 @@ def reporte(tickets: dict, ors: dict, desde=None, hasta=None) -> dict:
             "por_estatus": [{"estatus": k, "tickets": v} for k, v in est.most_common()],
             "abiertos_antiguos": [{"ticket": t["ticket"], "creado": t["creado"].date().isoformat(), "dias": (ult - t["creado"]).days, "centro": t["centro"], "estatus": t["estatus"], "tiene_or": t["ticket"] in folios_or} for t in abiertos_viejos],
             "nota": "La tasa del mes mas reciente es baja porque esos tickets aun estan en proceso; no es un deterioro."}
+
+
+def validar_cruce(tickets: dict, ors: dict) -> dict:
+    """Paso previo a la relacion: de cada OR toma su folio KMX, lo busca en los tickets cargados y dice que si y que no se pudo ligar."""
+    con_folio = [o for o in ors.values() if o.get("ticket")]
+    encontrados = [o for o in con_folio if o["ticket"] in tickets]
+    no_enc = defaultdict(list)
+    for o in con_folio:
+        if o["ticket"] not in tickets:
+            no_enc[o["ticket"]].append(o["id"])
+    por_folio = defaultdict(list)
+    for o in encontrados:
+        por_folio[o["ticket"]].append(o["id"])
+    rango = (min(tickets), max(tickets)) if tickets else (None, None)
+    fuera_de_rango = [f for f in no_enc if rango[0] and not (rango[0] <= f <= rango[1])]
+    sin_or = [t for t in tickets.values() if t["ticket"] not in por_folio]
+    return {"tickets_cargados": len(tickets), "ors_total": len(ors), "ors_sin_folio": len(ors) - len(con_folio), "ors_con_folio": len(con_folio),
+            "ors_ligadas": len(encontrados), "folios_distintos_en_ors": len({o["ticket"] for o in con_folio}), "folios_ligados": len(por_folio),
+            "folios_no_encontrados": len(no_enc), "ors_no_ligadas": sum(len(v) for v in no_enc.values()), "folios_fuera_del_rango_cargado": len(fuera_de_rango),
+            "tickets_con_varias_ors": sum(1 for v in por_folio.values() if len(v) > 1), "tickets_sin_or": len(sin_or), "rango_folios_cargados": list(rango),
+            "no_encontrados": [{"folio": f, "ors": v[:5], "fuera_de_rango": f in fuera_de_rango} for f, v in sorted(no_enc.items(), key=lambda x: -len(x[1]))[:200]],
+            "tickets_sin_or_lista": [{"ticket": t["ticket"], "creado": t["creado"].date().isoformat(), "estatus": t["estatus"], "centro": t["centro"]} for t in sorted(sin_or, key=lambda t: t["creado"], reverse=True)[:200]],
+            "lectura": "Un folio de OR fuera del rango cargado casi siempre significa que falta cargar ese tramo del CSV, no que la OR este mal capturada."}
