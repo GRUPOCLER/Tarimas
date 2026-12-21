@@ -17,7 +17,7 @@ _lock_sync = asyncio.Lock()
 # Sincronizacion automatica con Odoo: cada INV_SYNC_MIN minutos (0 = solo manual) y al entrar si los datos estan viejos.
 INTERVALO_MIN = max(0, int(os.getenv("INV_SYNC_MIN", "10") or 0))
 _auto = {"error": "", "error_fecha": None, "tarea": None}
-NIVEL = {"admin": 3, "gerente": 3, "auditor": 2, "operador": 1}
+NIVEL = {"admin": 3, "gerente": 3, "auditor_lider": 2, "auditor": 2, "operador": 1}
 
 
 async def inv_user(user: dict = Depends(usuario_actual)):
@@ -39,6 +39,16 @@ def exige_gestor(u):
 
 def es_gestor(u) -> bool:
     return u["nivel"] >= 3
+
+
+def puede_crear_ciclico(u) -> bool:
+    """Conteos ciclicos (aleatorio / una ubicacion): gestores y el auditor lider."""
+    return u["nivel"] >= 3 or u["rol"] == "auditor_lider"
+
+
+def exige_creador(u):
+    if not puede_crear_ciclico(u):
+        raise HTTPException(403, "Solo gerente, administrador o auditor lider pueden crear conteos ciclicos")
 
 
 async def existencias_ocultas(db, u) -> bool:
@@ -113,14 +123,14 @@ async def estado_sync(db):
 
 @router.get("/yo")
 async def yo(u: dict = Depends(inv_user)):
-    return {"usuario": u["email"], "rol": u["rol"], "nivel": u["nivel"], "gestor": es_gestor(u)}
+    return {"usuario": u["email"], "rol": u["rol"], "nivel": u["nivel"], "gestor": es_gestor(u), "ciclico": puede_crear_ciclico(u)}
 
 
 @router.get("/usuarios")
 async def usuarios_asignables(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """Quien puede contar: auditores y gerentes de Inventario y administradores activos."""
     exige_gestor(u)
-    mods = (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "inventario", UsuarioModulo.rol.in_(["auditor", "gerente"])))).scalars().all()
+    mods = (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "inventario", UsuarioModulo.rol.in_(["auditor", "auditor_lider", "gerente"])))).scalars().all()
     por_rol = {m.usuario: m.rol for m in mods}
     us = (await db.execute(select(Usuario).where(Usuario.activo == True))).scalars().all()  # noqa: E712
     out = []
@@ -483,6 +493,11 @@ async def api_listar_conteos(db: AsyncSession = Depends(get_db), u: dict = Depen
 @router.post("/conteos")
 async def api_crear_conteo(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
+    body = {k: v for k, v in body.items() if k not in ("codigos", "mixto")}   # esos campos solo los usan los conteos ciclicos
+    return await crear_conteo(body, db, u)
+
+
+async def crear_conteo(body, db, u, asignar_a=""):
     nombre = txt(body.get("nombre"))
     if len(nombre) < 3:
         raise HTTPException(422, "Escribe un nombre para el conteo")
@@ -502,22 +517,27 @@ async def api_crear_conteo(body: dict, db: AsyncSession = Depends(get_db), u: di
         if not skus: raise HTTPException(422, "Escribe al menos una clave de producto")
         if len(skus) > 200: raise HTTPException(422, "Maximo 200 productos por conteo")
         sku_set = {x.upper() for x in skus}
-    en_lista = lambda e: not sku_set or txt(e["clave"]).upper() in sku_set
+    codigos = {txt(x) for x in (body.get("codigos") or [])}
+    mixto = bool(body.get("mixto")) and bool(codigos) and bool(sku_set)     # ubicaciones sorteadas (completas) + ubicaciones de los SKUs sorteados (tambien completas)
+    en_lista = lambda e: mixto or not sku_set or txt(e["clave"]).upper() in sku_set
     ubics = []
     for r in (await db.execute(select(InvUbicacion))).scalars():
         c = txt(r.codigo)
         if es_plano(r): continue
+        if codigos and not mixto and c not in codigos: continue
+        if mixto and c not in codigos and not any(txt(e["clave"]).upper() in sku_set for e in ex.get(c, [])): continue
         if bodega and txt(r.bodega) != bodega: continue
         if zona and txt(r.zona) != zona: continue
         if pref and not c.upper().startswith(pref): continue
         if solo_ex and c not in ex: continue
-        if sku_set and not any(en_lista(e) for e in ex.get(c, [])): continue
+        if sku_set and not mixto and not any(en_lista(e) for e in ex.get(c, [])): continue
         ubics.append(r)
     ubics.sort(key=lambda r: txt(r.codigo))
     partes = []
     if bodega: partes.append(bodega)
     if zona: partes.append("Zona " + zona)
     if pref: partes.append("prefijo " + pref)
+    if body.get("_alcance"): partes.insert(0, txt(body["_alcance"]))
     if solo_ex: partes.append("solo con existencia")
     if sku_set:
         hallados = {txt(e["clave"]).upper() for r in ubics for e in ex.get(txt(r.codigo), []) if en_lista(e)}
@@ -531,14 +551,14 @@ async def api_crear_conteo(body: dict, db: AsyncSession = Depends(get_db), u: di
         raise HTTPException(422, f"El filtro trae {len(ubics)} ubicaciones; el maximo por conteo es {MAX_UBICACIONES_CONTEO}. Afina el filtro.")
     id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
     c = InvConteo(id=id_, nombre=nombre, alcance=(", ".join(partes) or "Todo el almacen")[:250], ciego=body.get("ciego") is not False, estatus="abierto",
-                  creado_por=u["email"], fecha=ahora(), sync_base=(await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none(), tipo="producto" if sku_set else "ubicacion", productos=(", ".join(skus)[:2000] if sku_set else ""))
+                  creado_por=u["email"], fecha=ahora(), sync_base=(await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none(), tipo="producto" if (sku_set and not mixto) else "ubicacion", productos=(", ".join(skus)[:2000] if (sku_set and not mixto) else ""))
     db.add(c)
     for r in ubics:
-        db.add(InvConteoUbic(id_conteo=id_, codigo=txt(r.codigo), bodega=txt(r.bodega), zona=txt(r.zona), estado="pendiente", grupo=grupo_de(r.codigo, r.bodega), ronda=1))
+        db.add(InvConteoUbic(id_conteo=id_, codigo=txt(r.codigo), bodega=txt(r.bodega), zona=txt(r.zona), estado="pendiente", grupo=grupo_de(r.codigo, r.bodega), ronda=1, asignado_a=asignar_a or None))
         for e in ex.get(txt(r.codigo), []):
             if en_lista(e):
                 db.add(InvConteoLinea(id_conteo=id_, codigo=txt(r.codigo), producto=e["clave"], producto_desc=e["descripcion"], esperado=e["cantidad"], contado=None, inesperado=False, veces=0))
-    await log(db, u["email"], "CONTEO_CREADO", f"{id_} {nombre} ({len(ubics)} ubicaciones)")
+    await log(db, u["email"], "CONTEO_CREADO", f"{id_} {nombre} ({len(ubics)} ubicaciones){' ' + txt(body.get('_traza')) if body.get('_traza') else ''}")
     await db.commit()
     return ser_conteo(c, await progreso(db, id_))
 

@@ -16,6 +16,7 @@ from services.auth import verificar_token
 ROLES_INFO = {
     "operador":    "Opera el modulo; sin reimpresion, reapertura ni cancelacion",
     "auditor":     "Inventario: cuenta las ubicaciones que se le asignan y reporta incidencias",
+    "auditor_lider": "Inventario: cuenta como auditor y ademas crea conteos ciclicos (aleatorios o de una ubicacion)",
     "gerente":     "Jefatura del modulo: autoriza, reabre, reimprime y registra operadores",
     "sap":         "Encargado SAP: carga OV y registra la entrega en SAP",
     "facturacion": "Facturacion: registra la factura",
@@ -39,7 +40,7 @@ MODULOS = {
     "inventario": {
         "nombre": "Inventario y Operaciones", "ruta": "/inventario", "disponible": True,
         "desc": "Mapa del almacen, existencias de Odoo y conteos de inventario",
-        "roles": ["operador", "auditor", "gerente"],
+        "roles": ["operador", "auditor", "auditor_lider", "gerente"],
     },
     "refacciones": {
         "nombre": "Refacciones", "ruta": "/ov", "disponible": True,
@@ -90,7 +91,7 @@ async def modulos_de(db: AsyncSession, u: Usuario) -> dict:
         return {k: "admin" for k in MODULOS}
     r = await db.execute(select(UsuarioModulo).where(UsuarioModulo.usuario == u.usuario))
     mods = {m.modulo: m.rol for m in r.scalars() if m.modulo in MODULOS}
-    if mods.get("inventario") == "auditor" and "rehab" not in mods:
+    if mods.get("inventario") in ("auditor", "auditor_lider") and "rehab" not in mods:
         mods["rehab"] = "auditor"      # los auditores de Inventario tambien son testigos de la recepcion de rehabilitados
     if mods.get("rehab") in ("comercial", "gerente_comercial"):
         mods.setdefault("comercial", mods.pop("rehab"))   # lo comercial de Rehabilitados vive ahora en Ventas y Seguimiento
