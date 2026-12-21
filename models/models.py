@@ -546,6 +546,7 @@ class InvConteo(Base):
     productos    = Column(Text)
     resumen      = Column(Text)    # foto de cifras al cierre (JSON)
     firmas       = Column(Text)    # JSON [{nombre, cargo}]
+    sync_base    = Column(DateTime)  # sincronizacion de Odoo de la que salio lo esperado
 
 
 class InvConteoUbic(Base):
