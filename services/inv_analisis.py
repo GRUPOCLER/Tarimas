@@ -136,8 +136,9 @@ async def analizar_movimientos(c, ubs, lineas, cat, syncs):
             contadas[txt(x.codigo)] = x
     lineas = [l for l in lineas if not es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)]
     inicio = c.fecha
-    ult = syncs[-1].fecha if syncs else None
-    desde = ult if ult and ult < inicio else inicio
+    # el esperado sale de la sync base (la guardada al crear el conteo; en conteos viejos, la ultima anterior a su creacion)
+    base = getattr(c, "sync_base", None) or max((x.fecha for x in syncs if x.fecha and x.fecha <= inicio), default=None)
+    desde = base if base and base <= inicio else inicio
     hasta = c.fecha_cierre or ahora()
     movs = []
     for m in await O.movimientos_odoo(list(codigos), desde, hasta):
@@ -201,7 +202,7 @@ async def analizar_movimientos(c, ubs, lineas, cat, syncs):
                  for m in movs if m["tipo"] == "traslado"]
     otros = [{"tipo": m["tipo"], "documento": m["ov"] or m["picking"], "fecha": m["fecha"], "producto": m["producto"], "cantidad": m["cantidad"], "origen": m["origen"], "destino": m["destino"]}
              for m in movs if m["tipo"] in ("entrada", "ajuste")]
-    return {"ventana": {"desde": O.fecha_odoo(desde), "hasta": O.fecha_odoo(hasta), "base_existencias": O.fecha_odoo(ult) if ult else None, "aviso_mal_surtido": aviso},
+    return {"ventana": {"desde": O.fecha_odoo(desde), "hasta": O.fecha_odoo(hasta), "base_existencias": O.fecha_odoo(base) if base else None, "aviso_mal_surtido": aviso},
             "resumen": {"diferencias": len(difs), **cuenta, "ovs": len(lista_ovs), "unidades_ov": sum(o["unidades"] for o in lista_ovs),
                         "traslados": len(traslados), "otros_movimientos": len(otros), "movimientos_total": len(movs)},
             "diferencias": difs[:2000], "ovs": lista_ovs[:500], "traslados": traslados[:1000], "otros": otros[:500],

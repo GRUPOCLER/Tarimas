@@ -84,9 +84,15 @@ def sugerencia_clave(clave, conocidas: dict) -> str:
     return mejor[1] if mejor else ""
 
 
-def motivo_cantidad(esp, con) -> str:
-    """Motivo si lo contado es sospechoso frente al sistema, o ''."""
+def motivo_cantidad(esp, con, ciego=False) -> str:
+    """Motivo si lo contado es sospechoso frente al sistema, o ''. En conteo ciego el texto no revela la cantidad del sistema."""
     if not (esp > 0) or not (con >= 0) or con == esp:
+        return ""
+    if ciego:
+        se = "".join(sorted(str(round(esp)))); sc = "".join(sorted(str(round(con))))
+        if (se == sc and str(round(esp)) != str(round(con)) and esp >= 10) or (con > 0 and any(abs(con / esp - r) < 1e-9 for r in (10, 0.1, 100)))\
+                or (con >= esp * 3 and con - esp >= 20):
+            return f"la cantidad ({_f(con)}) se ve atípica: revisa que no sean dígitos cambiados, un cero de más o de menos, o piezas por caja / total de otra ubicación."
         return ""
     se = "".join(sorted(str(round(esp)))); sc = "".join(sorted(str(round(con))))
     if se == sc and str(round(esp)) != str(round(con)) and esp >= 10:

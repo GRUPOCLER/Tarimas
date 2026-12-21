@@ -41,6 +41,19 @@ def es_gestor(u) -> bool:
     return u["nivel"] >= 3
 
 
+async def existencias_ocultas(db, u) -> bool:
+    """Un auditor no puede ver las cantidades del sistema mientras haya un conteo ciego abierto (o en pausa): contaria 'contra' el sistema."""
+    if u["nivel"] >= 3:
+        return False
+    r = (await db.execute(select(InvConteo.id).where(InvConteo.ciego == True, InvConteo.estatus.in_(["abierto", "pausado"])).limit(1))).first()   # noqa: E712
+    return r is not None
+
+
+async def exige_existencias(db, u):
+    if await existencias_ocultas(db, u):
+        raise HTTPException(403, "Hay un conteo ciego en curso: las existencias del sistema no se muestran a los auditores hasta que cierre.")
+
+
 async def log(db, usuario, accion, detalle=""):
     db.add(InvLog(fecha=ahora(), usuario=usuario, accion=accion, detalle=txt(detalle)[:500]))
 
@@ -137,6 +150,7 @@ async def api_mapa(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_use
     from routers.acomodo import cargar_cfg, resolver_nivel, TARIMAS_POR_DEFECTO
     cfg = await cargar_cfg(db)
     ex = await exist_por_codigo(db)
+    ocultar = await existencias_ocultas(db, u)
     from services.rehab_core import ocupacion_rehab
     reh = await ocupacion_rehab(db)
     items = []
@@ -146,7 +160,7 @@ async def api_mapa(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_use
         v = resolver_nivel(cfg, txt(r.bodega), txt(r.rack), txt(r.nivel))
         cap = (v.tarimas_max if v and v.tarimas_max else None) or (int(r.capacidad) if r.capacidad else TARIMAS_POR_DEFECTO)
         items.append({"c": txt(r.codigo), "b": txt(r.bodega), "r": txt(r.rack), "v": txt(r.nivel), "m": txt(r.tramo), "l": txt(r.lado), "z": txt(r.zona), "x": pos(r.x), "y": pos(r.y), "w": pos(r.ancho), "h": pos(r.alto),
-                      "t": txt(r.tipo), "s": sum(p["cantidad"] for p in prods), "n": len(prods) + (rh["esp"] if rh else 0), "k": cap,
+                      "t": txt(r.tipo), "s": None if ocultar else sum(p["cantidad"] for p in prods), "n": len(prods) + (rh["esp"] if rh else 0), "k": cap,
                       **({"rh": rh["n"], "g": sorted(rh["grados"])} if rh else {})})
     return {"items": items, "sync": await estado_sync(db)}
 
@@ -174,6 +188,7 @@ async def _listar(db, bodega="", zona="", codigo="", producto="", estado="todas"
 @router.get("/listar")
 async def api_listar(bodega: str = "", zona: str = "", codigo: str = "", producto: str = "", estado: str = "todas", pagina: int = 1, limite: int = 100,
                      db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    await exige_existencias(db, u)
     rows = await _listar(db, bodega, zona, codigo, producto, estado)
     pagina, lim = max(1, pagina), min(max(limite, 1), 5000)
     return {"total": len(rows), "pagina": pagina, "limite": lim, "filas": rows[(pagina - 1) * lim: pagina * lim]}
@@ -182,6 +197,7 @@ async def api_listar(bodega: str = "", zona: str = "", codigo: str = "", product
 @router.get("/listar/csv")
 async def api_listar_csv(bodega: str = "", zona: str = "", codigo: str = "", producto: str = "", estado: str = "todas",
                          db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    await exige_existencias(db, u)
     out = [["Ubicacion", "Bodega", "Zona", "Clave", "Descripcion", "Cantidad", "Reservado"]]
     for f in await _listar(db, bodega, zona, codigo, producto, estado):
         if not f["productos"]:
@@ -199,6 +215,7 @@ async def api_filtros(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_
 
 @router.get("/ubicacion/{codigo}")
 async def api_ubicacion(codigo: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    await exige_existencias(db, u)
     ub = await db.get(InvUbicacion, txt(codigo))
     if not ub:
         raise HTTPException(404, f"No existe la ubicacion {codigo}")
@@ -217,6 +234,7 @@ async def ocupacion_fuera_odoo(db, codigo):
 @router.get("/producto")
 async def api_buscar_producto(q: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """Donde esta un producto y como esta distribuido."""
+    await exige_existencias(db, u)
     qq = norm(q)
     if len(qq) < 2:
         return []
@@ -275,6 +293,26 @@ async def sincronizar(db, usuario, registrar=True):
         medicion.tarea("sync_odoo_lectura", (_t1 - _t0) * 1000, len(quants))
         medicion.tarea("sync_odoo_guardado", (time.perf_counter() - _t1) * 1000, len(filas))
     return await estado_sync(db)
+
+
+SYNC_MAX_MIN = int(os.getenv("INV_SYNC_MAX_MIN", "30"))
+
+
+async def sync_previa(db, u, forzar=False):
+    """Antes de congelar lo esperado de un conteo, trae las existencias frescas de Odoo. Si no se puede y la ultima sync es vieja, avisa (el gestor puede forzar)."""
+    if not O.configurado():
+        return
+    err = ""
+    try:
+        await sincronizar(db, u["email"], registrar=False)
+    except Exception as e:
+        err = f"Odoo no respondio ({type(e).__name__}: {str(e)[:100]})"
+        _auto["error"] = err; _auto["error_fecha"] = ahora()
+    ult = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
+    edad = (ahora() - ult).total_seconds() / 60 if ult else None
+    if err and (edad is None or edad > SYNC_MAX_MIN) and not forzar:
+        cuando = "nunca se ha sincronizado" if edad is None else f"la ultima sincronizacion fue hace {int(edad)} min ({iso(ult)})"
+        raise HTTPException(409, f"SYNC:{err}. Lo esperado saldria de existencias viejas: {cuando}. Revisa Odoo y reintenta, o crea el conteo de todos modos.")
 
 
 async def sincronizar_auto():
@@ -450,6 +488,7 @@ async def api_crear_conteo(body: dict, db: AsyncSession = Depends(get_db), u: di
         raise HTTPException(422, "Escribe un nombre para el conteo")
     pref, bodega, zona = txt(body.get("prefijo")).upper(), txt(body.get("bodega")), txt(body.get("zona"))
     solo_ex = bool(body.get("solo_con_existencia"))
+    await sync_previa(db, u, bool(body.get("forzar")))
     ex = await exist_por_codigo(db)
     skus, sku_set = [], None
     crudo = body.get("productos")
@@ -492,7 +531,7 @@ async def api_crear_conteo(body: dict, db: AsyncSession = Depends(get_db), u: di
         raise HTTPException(422, f"El filtro trae {len(ubics)} ubicaciones; el maximo por conteo es {MAX_UBICACIONES_CONTEO}. Afina el filtro.")
     id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
     c = InvConteo(id=id_, nombre=nombre, alcance=(", ".join(partes) or "Todo el almacen")[:250], ciego=body.get("ciego") is not False, estatus="abierto",
-                  creado_por=u["email"], fecha=ahora(), tipo="producto" if sku_set else "ubicacion", productos=(", ".join(skus)[:2000] if sku_set else ""))
+                  creado_por=u["email"], fecha=ahora(), sync_base=(await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none(), tipo="producto" if sku_set else "ubicacion", productos=(", ".join(skus)[:2000] if sku_set else ""))
     db.add(c)
     for r in ubics:
         db.add(InvConteoUbic(id_conteo=id_, codigo=txt(r.codigo), bodega=txt(r.bodega), zona=txt(r.zona), estado="pendiente", grupo=grupo_de(r.codigo, r.bodega), ronda=1))
@@ -600,7 +639,7 @@ async def claves_conocidas(db):
     return k
 
 
-def valida_captura_previa(body, env, existentes, conocidas_fn):
+def valida_captura_previa(body, env, existentes, conocidas_fn, ciego=False):
     """Si algo luce raro lanza 409 'CONFIRMAR:...' para que el auditor confirme o corrija."""
     if body.get("confirmar") or body.get("vacia"):
         return
@@ -614,7 +653,7 @@ def valida_captura_previa(body, env, existentes, conocidas_fn):
             s = sugerencia_clave(k, conocidas)
             avisos.append(f"«{k}» no existe; ¿quisiste decir «{s}»?" if s else f"«{k}» no existe en el catálogo del sistema (¿está bien escrita o es de otra unidad de negocio?)")
         elif not l.inesperado:
-            m = motivo_cantidad(num(l.esperado), con)
+            m = motivo_cantidad(num(l.esperado), con, ciego)
             if m: avisos.append(f"«{k}»: {m}")
     if avisos:
         raise HTTPException(409, "CONFIRMAR:" + "\n".join(avisos) + "\n\n¿Guardar tal cual? (Aceptar = sí, es correcto · Cancelar = corregir)")
@@ -641,6 +680,8 @@ async def api_capturar(id_: str, body: dict, db: AsyncSession = Depends(get_db),
     rec_todo = ub.estado == "reconteo"; rec = rec_todo and txt(ub.modo_reco) != "previo"
     if rec_todo and not es_gestor(u) and asig != u["email"] and u["email"] in await contadores_previos(db, id_, codigo, ub):
         raise HTTPException(409, f"El reconteo de {codigo} debe hacerlo otra persona (tu ya la contaste). Pide a un supervisor que la reasigne.")
+    if ub.estado == "contada" and not es_gestor(u):
+        raise HTTPException(409, f"La ubicacion {codigo} ya fue contada. Para corregirla pide a un supervisor que la mande a reconteo.")
     existentes = {txt(l.producto): l for l in await lineas_de(db, id_) if l.codigo == codigo}
     env = {txt(l["producto"]): l for l in enviadas}
     if txt(c.tipo) == "producto":
@@ -653,8 +694,11 @@ async def api_capturar(id_: str, body: dict, db: AsyncSession = Depends(get_db),
         return await claves_conocidas(db)
     if not (body.get("confirmar") or body.get("vacia")) and any(k not in existentes for k in env if not env[k].get("otra_un")):
         conocidas_cache = await _cc()
-    valida_captura_previa(body, env, existentes, lambda: conocidas_cache)
+    valida_captura_previa(body, env, existentes, lambda: conocidas_cache, ciego=(rec or bool(c.ciego)))
     t = ahora()
+    if ub.estado == "contada":   # recaptura por un gestor: deja huella del valor que se sobrescribe
+        previo = "; ".join(f"{k}={num(l.contado):g}" for k, l in existentes.items() if l.contado is not None)[:400]
+        await log(db, u["email"], "RECAPTURA", f"{id_} {codigo} (antes: {previo}; contada por {txt(ub.contada_por)})")
     if body.get("vacia"):
         for l in existentes.values():
             l.contado = 0; l.veces = (l.veces or 0) + 1; l.contado_por = u["email"]; l.fecha_conteo = t
