@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, progreso, ser_conteo, pausas_de
 from routers.inventario_rec import rondas_de
+from routers.inventario_fin import api_final
+from services import inv_resumen as RS
+from fastapi import HTTPException
 from services import inv_analisis as A
 from services.inv_core import EPS, es_otra_un, num, r1, r2, txt
 
@@ -121,3 +124,28 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{id_}_resultados.xlsx"'})
+
+
+async def _analisis(db, id_, u, mov):
+    r = await api_final(id_, movimientos_=mov, ajustado=True, db=db, u=u)
+    return r, RS.analizar(r)
+
+
+@router.get("/conteos/{id_}/analisis")
+async def api_analisis(id_: str, movimientos_: bool = True, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u); r, a = await _analisis(db, id_, u, movimientos_)
+    return {**a, "claude_disponible": RS.hay_llave()}
+
+
+@router.post("/conteos/{id_}/analisis/claude")
+async def api_analisis_claude(id_: str, body: dict = None, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    if not RS.hay_llave(): raise HTTPException(503, "Claude no esta configurado: falta la variable ANTHROPIC_API_KEY en el servidor")
+    r, a = await _analisis(db, id_, u, bool((body or {}).get("movimientos", True)))
+    real = r.get("real") or {}
+    cifras = {"valor_sistema": real.get("valor_sistema", r["valor"]["valor_sistema"]), "valor_contado": real.get("valor_contado", r["valor"]["valor_contado"]),
+              "diferencia_real": real.get("diferencia", r["valor"]["diferencia"]), "puente": real.get("puente"), "top": (real.get("top") or [])[:8],
+              "causas": [{"causa": c["nombre"], "valor": c["valor"]} for c in ((r.get("movimientos") or {}).get("causas") or {}).get("categorias", [])]}
+    try: texto, modelo = await RS.pulir_con_claude(r["conteo"]["nombre"], a, cifras)
+    except Exception as e: raise HTTPException(502, f"No se pudo obtener el analisis de Claude: {str(e)[:120]}")
+    return {"texto": texto, "modelo": modelo}
