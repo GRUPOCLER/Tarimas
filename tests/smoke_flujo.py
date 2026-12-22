@@ -111,6 +111,9 @@ async def main(etq):
         from openpyxl import load_workbook
         assert r.content[:2] == b"PK", (r.status_code, r.content[:200]); wbx = load_workbook(io.BytesIO(r.content)); assert {"Resumen", "Diferencias", "Por ubicacion", "Por SKU", "Reconteos", "Sin contar"} <= set(wbx.sheetnames), wbx.sheetnames
         assert wbx["Por ubicacion"].max_row == len(lista) + 1, wbx["Por ubicacion"].max_row
+        r = ok(await call("GET", P + "/analisis", "analisis"), "analisis"); an = r.json()
+        assert an["titular"] and isinstance(an["hallazgos"], list) and isinstance(an["recomendaciones"], list), an
+        r = await call("POST", P + "/analisis/claude", "analisis claude sin llave", json={}); assert r.status_code == 503, r.text
         ok(await call("POST", P + "/cerrar", json={}), "cerrar conteo")
         await call("GET", P, label="GET conteo cerrado")
         # ----- Acomodo / recepcion
