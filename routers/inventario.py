@@ -607,6 +607,8 @@ async def api_ubicaciones_conteo(id_: str, estado: str = "", buscar: str = "", m
                                  db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     await conteo_o_404(db, id_)
     b, lim = norm(buscar), min(max(limite, 1), 5000)
+    if u["nivel"] < 3 and u.get("rol") != "auditor_lider":
+        mias = True  # el auditor solo ve las ubicaciones que tiene asignadas
     out = []
     for x in await ubs_de(db, id_):
         if estado and not (x.estado == estado or (estado == "pendiente" and x.estado == "reconteo")): continue
