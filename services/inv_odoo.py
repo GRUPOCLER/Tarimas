@@ -40,7 +40,7 @@ def filtro_producto(prefijo: str = "") -> list:
     if m == "etiqueta":
         e = etiquetas_filtro()
         return [[prefijo + "product_tag_ids.name", "in", e]] if e else []
-    return [[prefijo + "sale_ok", "=", True], [prefijo + "purchase_ok", "=", True]]
+    return [[prefijo + "sale_ok", "=", True]]
 
 
 async def rpc(model, method, args, kwargs=None):
@@ -84,15 +84,15 @@ async def _leer_paginado(model, dom, fields, lote=2000, order="id"):
 
 
 async def existencias_odoo():
-    """stock.quant internos con codigo de barras de ubicacion. [{barcode, clave, nombre, cantidad, reservado}]"""
-    dom = [["location_id.usage", "=", "internal"], ["quantity", ">", 0], ["location_id.barcode", "!=", False]] + filtro_producto("product_id.")
+    """stock.quant internos (ubicacion sin codigo de barras: se usa su nombre completo como codigo). [{barcode, clave, nombre, cantidad, reservado}]"""
+    dom = [["location_id.usage", "=", "internal"], ["quantity", ">", 0]] + filtro_producto("product_id.")
     quants = await _leer_paginado("stock.quant", dom, ["product_id", "location_id", "quantity", "reserved_quantity"])
     loc_ids = sorted({q["location_id"][0] for q in quants if q.get("location_id")})
     prod_ids = sorted({q["product_id"][0] for q in quants if q.get("product_id")})
     barcodes, prods = {}, {}
     for t in _trozos(loc_ids, 500):
-        for l in await rpc("stock.location", "search_read", [[["id", "in", t]]], {"fields": ["barcode"]}):
-            barcodes[l["id"]] = l.get("barcode")
+        for l in await rpc("stock.location", "search_read", [[["id", "in", t]]], {"fields": ["barcode", "complete_name"]}):
+            barcodes[l["id"]] = (l.get("barcode") or "").strip() or (l.get("complete_name") or "").strip() or None  # sin codigo de barras: se usa el nombre completo
     for t in _trozos(prod_ids, 500):
         for p in await rpc("product.product", "search_read", [[["id", "in", t]]], {"fields": ["default_code", "name"]}):
             prods[p["id"]] = (p.get("default_code") or "", p.get("name") or "")
