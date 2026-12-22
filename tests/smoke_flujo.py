@@ -95,6 +95,8 @@ async def main(etq):
             await call("GET", P + u, label=f"GET conteo{u}")
         ok(await call("POST", P + "/asignar", json={"email": "aud@x.com", "grupos": ["ADIS3R1 · ADIS"]}), "asignar")
         ub = (await c.get(P + "/ubicaciones?limite=500")).json()
+        _t = (await c.get(P + "/ubicaciones?limite=5000")).json(); _p = (await c.get(P + "/ubicaciones?limite=5000&estado=pendiente")).json()
+        assert len(_t) == len(ub) and all(x["estado"] in ("pendiente", "reconteo") for x in _p) and len(_p) == len(ub), (len(_t), len(_p), len(ub))
         lista = ub if isinstance(ub, list) else ub.get("ubicaciones", ub.get("items", []))
         for x in lista:
             cod = x["codigo"]; det = (await c.get(P + f"/ubicacion/{cod}")).json()

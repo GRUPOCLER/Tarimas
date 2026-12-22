@@ -606,7 +606,7 @@ async def api_asignar(id_: str, body: dict, db: AsyncSession = Depends(get_db), 
 async def api_ubicaciones_conteo(id_: str, estado: str = "", buscar: str = "", mias: bool = False, grupo: str = "", limite: int = 100,
                                  db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     await conteo_o_404(db, id_)
-    b, lim = norm(buscar), min(max(limite, 1), 500)
+    b, lim = norm(buscar), min(max(limite, 1), 5000)
     out = []
     for x in await ubs_de(db, id_):
         if estado and not (x.estado == estado or (estado == "pendiente" and x.estado == "reconteo")): continue
