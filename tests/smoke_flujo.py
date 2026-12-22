@@ -117,6 +117,8 @@ async def main(etq):
         assert {g["nombre"] for g in cl["por_grupo"]} >= {"MOTOSIERRAS"}, cl["por_grupo"]
         sf = sum(g["faltante"] for g in cl["por_division"]); assert abs(sf - sum(g["faltante"] for g in cl["por_grupo"])) < 0.01
         ok(await call("GET", P + "/final/csv?seccion=division", "csv division"), "csv div"); ok(await call("GET", P + "/final/csv?seccion=grupo", "csv grupo"), "csv grupo")
+        r = ok(await call("GET", P + "/dictamen.docx?unidad=Prueba&ciudad=Tlajomulco", "dictamen"), "dictamen"); assert r.content[:2] == b"PK", r.content[:100]
+        from docx import Document as _D; _t = "\n".join(x.text for x in _D(io.BytesIO(r.content)).paragraphs); assert "Faltante F-AUD-010" in _t and "compensación de productos por familia" in _t, _t[:300]
         r = ok(await call("GET", P + "/analisis", "analisis"), "analisis"); an = r.json()
         assert an["titular"] and isinstance(an["hallazgos"], list) and isinstance(an["recomendaciones"], list), an
         r = await call("POST", P + "/analisis/claude", "analisis claude sin llave", json={}); assert r.status_code == 503, r.text
