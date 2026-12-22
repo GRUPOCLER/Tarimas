@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, progreso, ser_conteo, pausas_de
 from routers.inventario_rec import rondas_de
-from routers.inventario_fin import api_final
+from routers.inventario_fin import api_final, calcular_final
 from services import inv_resumen as RS
 from fastapi import HTTPException
 from services import inv_analisis as A
@@ -116,6 +116,15 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
     _hoja(wb, "Reconteos", ["Ubicacion", "Clave", "Descripcion", "Sistema", "Ronda 1", "Ronda 2", "Ronda 3", "Conteo vigente", "Decision final"], filas)
 
     filas = [[k, txt(x.bodega), txt(x.zona), txt(x.grupo), txt(x.asignado_a), "En reconteo" if x.estado == "reconteo" else "Pendiente"] for k, x in sorted(ubd.items()) if x.estado != "contada"]
+    try:
+        cl = (await calcular_final(db, c, False, False))["clasificacion"]
+        for nom, k, grupo in (("Por division", "por_division", False), ("Por grupo", "por_grupo", True)):
+            _hoja(wb, nom, [nom[4:].capitalize(), "Division" if grupo else "", "Productos", "Con diferencia", "Valor sistema", "Valor contado", "Diferencia", "Faltante $", "Sobrante $",
+                            "Compensado en la familia $", "Faltante neto $", "Sobrante neto $", "Faltante uds", "Sobrante uds"],
+                  [[g["nombre"], g["division"], g["productos"], g["con_diferencia"], g["sistema"], g["contado"], g["diferencia"], g["faltante"], g["sobrante"], g["compensado"],
+                    g["faltante_neto"], g["sobrante_neto"], g["faltante_u"], g["sobrante_u"]] for g in cl[k]], {c_: MON for c_ in range(5, 13)})
+    except Exception:
+        pass   # sin costos/Odoo el reporte sigue saliendo sin estas hojas
     _hoja(wb, "Sin contar", ["Ubicacion", "Bodega", "Zona", "Grupo", "Asignada a", "Estado"], filas)
     filas = [[txt(l.codigo), txt(l.producto), txt(l.producto_desc), num(l.contado), txt(l.contado_por), txt(l.origen)] for l in lineas
              if l.inesperado and l.contado is not None and txt(l.codigo) in contadas]

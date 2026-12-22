@@ -70,6 +70,7 @@ async def main(etq):
             s.add(M.CatalogoItem(sku=sku, descripcion=f"Producto {sku}", peso_unit=pe, lr_unit=50, an_unit=40, al_unit=al, m3_unit=0.1, cm_cant=0))
         s.add(M.ProdClase(sku="EQ1", clase="ORO", piezas_tarima=10)); s.add(M.ProdClase(sku="EQ2", clase="BRONCE"))
         s.add(M.InvNivelRack(bodega="ADIS", rack="*", nivel="*", alto_libre_cm=150, carga_max_kg=800, tarimas_max=2))
+        s.add(M.CatalogoRefacciones(codigo_norm="EQ1", codigo="EQ1", division="FORESTAL", grupo="MOTOSIERRAS")); s.add(M.CatalogoRefacciones(codigo_norm="EQ2", codigo="EQ2", division="BOMBEO", grupo="MOTOBOMBAS"))
         await s.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=60) as c:
         async def call(m, url, label=None, **kw):
@@ -111,6 +112,11 @@ async def main(etq):
         from openpyxl import load_workbook
         assert r.content[:2] == b"PK", (r.status_code, r.content[:200]); wbx = load_workbook(io.BytesIO(r.content)); assert {"Resumen", "Diferencias", "Por ubicacion", "Por SKU", "Reconteos", "Sin contar"} <= set(wbx.sheetnames), wbx.sheetnames
         assert wbx["Por ubicacion"].max_row == len(lista) + 1, wbx["Por ubicacion"].max_row
+        r = ok(await call("GET", P + "/final", "final con clasificacion"), "final"); cl = r.json()["clasificacion"]
+        assert cl["disponible"] and {g["nombre"] for g in cl["por_division"]} >= {"FORESTAL", "BOMBEO"}, cl
+        assert {g["nombre"] for g in cl["por_grupo"]} >= {"MOTOSIERRAS"}, cl["por_grupo"]
+        sf = sum(g["faltante"] for g in cl["por_division"]); assert abs(sf - sum(g["faltante"] for g in cl["por_grupo"])) < 0.01
+        ok(await call("GET", P + "/final/csv?seccion=division", "csv division"), "csv div"); ok(await call("GET", P + "/final/csv?seccion=grupo", "csv grupo"), "csv grupo")
         r = ok(await call("GET", P + "/analisis", "analisis"), "analisis"); an = r.json()
         assert an["titular"] and isinstance(an["hallazgos"], list) and isinstance(an["recomendaciones"], list), an
         r = await call("POST", P + "/analisis/claude", "analisis claude sin llave", json={}); assert r.status_code == 503, r.text
