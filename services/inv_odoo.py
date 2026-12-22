@@ -11,13 +11,36 @@ def configurado() -> bool:
     return bool(os.getenv("ODOO_URL"))
 
 
-def etiqueta_filtro() -> str:
-    """Etiqueta de producto para limitar las existencias. Vacia / TODOS = sin filtro."""
+def modo_filtro() -> str:
+    """Que productos entran al inventario. Por defecto: los vendibles Y comprados en Odoo (sale_ok y purchase_ok).
+    INVENTARIO_FILTRO=etiqueta usa INVENTARIO_ETIQUETA (una o varias, separadas por coma); INVENTARIO_FILTRO=todos no filtra."""
+    v = re.sub(r"\s", "", os.getenv("INVENTARIO_FILTRO", "")).lower()
+    return v if v in ("etiqueta", "todos") else "vendible_comprado"
+
+
+def etiquetas_filtro() -> list:
+    """Etiquetas de INVENTARIO_ETIQUETA (solo con INVENTARIO_FILTRO=etiqueta). Vacia / TODOS = sin etiquetas."""
     v = os.getenv("INVENTARIO_ETIQUETA", "Maquinaria")
     limpio = re.sub(r"[\"'“”\s]", "", v or "")
     if re.fullmatch(r"(todos|todas|ninguna|no|-)?", limpio, re.I):
-        return ""
-    return v.strip().strip("\"'“” ")
+        return []
+    out = []
+    for x in re.split(r"[;,|]", v):
+        x = x.strip().strip("\"'“” ")
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def filtro_producto(prefijo: str = "") -> list:
+    """Terminos de dominio Odoo para limitar productos. prefijo: 'product_id.' en stock.quant, '' en product.product."""
+    m = modo_filtro()
+    if m == "todos":
+        return []
+    if m == "etiqueta":
+        e = etiquetas_filtro()
+        return [[prefijo + "product_tag_ids.name", "in", e]] if e else []
+    return [[prefijo + "sale_ok", "=", True], [prefijo + "purchase_ok", "=", True]]
 
 
 async def rpc(model, method, args, kwargs=None):
@@ -62,10 +85,7 @@ async def _leer_paginado(model, dom, fields, lote=2000, order="id"):
 
 async def existencias_odoo():
     """stock.quant internos con codigo de barras de ubicacion. [{barcode, clave, nombre, cantidad, reservado}]"""
-    etiqueta = etiqueta_filtro()
-    dom = [["location_id.usage", "=", "internal"], ["quantity", ">", 0], ["location_id.barcode", "!=", False]]
-    if etiqueta:
-        dom.append(["product_id.product_tag_ids.name", "=", etiqueta])
+    dom = [["location_id.usage", "=", "internal"], ["quantity", ">", 0], ["location_id.barcode", "!=", False]] + filtro_producto("product_id.")
     quants = await _leer_paginado("stock.quant", dom, ["product_id", "location_id", "quantity", "reserved_quantity"])
     loc_ids = sorted({q["location_id"][0] for q in quants if q.get("location_id")})
     prod_ids = sorted({q["product_id"][0] for q in quants if q.get("product_id")})
@@ -308,13 +328,13 @@ async def recibos_recientes(dias=14):
         for m in movs:
             m["quantity"] = m.pop("qty_done", 0)
     gen = _sin_acentos(os.getenv("ACOMODO_GENERICA", ""))
-    etiqueta = etiqueta_filtro()
+    filtro = filtro_producto()
     permitidos = None
-    if etiqueta:
+    if filtro:
         ids = sorted({m["product_id"][0] for m in movs if m.get("product_id")})
         permitidos = set()
         for t in _trozos(ids, 500):
-            for p in await rpc("product.product", "search_read", [[["id", "in", t], ["product_tag_ids.name", "=", etiqueta]]], {"fields": ["id"]}):
+            for p in await rpc("product.product", "search_read", [[["id", "in", t]] + filtro], {"fields": ["id"]}):
                 permitidos.add(p["id"])
     out = {}
     for m in movs:
