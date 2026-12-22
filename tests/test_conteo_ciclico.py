@@ -32,6 +32,10 @@ async def main():
             s.add(M.InvUbicacion(codigo=cod, bodega="ADIS", rack=str(i // 10 + 1), zona="ORO", capacidad=2, tipo="rack"))
             if i < 30:
                 for k in range(2): s.add(M.InvExistencia(codigo=cod, producto=f"SKU{i % 15}{k}", producto_desc="p", cantidad=10, reservado=0))
+        for i in range(15):   # familias: SKU0x..SKU4x forestal/motosierras, SKU5x..SKU9x bombeo, SKU10x..14x sin clasificar
+            for k in range(2):
+                if i < 5: s.add(M.CatalogoRefacciones(codigo_norm=f"SKU{i}{k}", codigo=f"SKU{i}{k}", division="FORESTAL", grupo="MOTOSIERRAS"))
+                elif i < 10: s.add(M.CatalogoRefacciones(codigo_norm=f"SKU{i}{k}", codigo=f"SKU{i}{k}", division="BOMBEO", grupo="MOTOBOMBAS"))
         await s.commit()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=60) as c:
         B = "/api/inventario"
@@ -56,6 +60,17 @@ async def main():
         # productos al azar: cubre todas las ubicaciones de esos SKUs
         r = await c.post(B + "/conteos/aleatorio", json={"n_productos": 3, "semilla": 5, "dias_excluir": 0}); j4 = r.json(); chk(r.status_code == 200, f"aleatorio sku {r.status_code} {r.text[:150]}")
         chk(len(j4["sorteo"]["productos"]) == 3, "no sorteo 3 productos")
+        # por division / grupo: solo sortea productos de esa familia, y ubicaciones que los tienen
+        r = await c.get(B + "/familias"); chk(r.status_code == 200 and set(r.json()["divisiones"]) == {"FORESTAL", "BOMBEO"} and {g["grupo"] for g in r.json()["grupos"]} == {"MOTOSIERRAS", "MOTOBOMBAS"}, f"familias {r.text[:150]}")
+        r = await c.post(B + "/conteos/aleatorio", json={"n_productos": 4, "division": "forestal", "semilla": 3, "dias_excluir": 0}); jf = r.json(); chk(r.status_code == 200, f"aleatorio division {r.status_code} {r.text[:150]}")
+        chk(jf["sorteo"]["productos"] and all(int(x[3:-1]) < 5 for x in jf["sorteo"]["productos"]), f"sorteo fuera de la division: {jf['sorteo']['productos']}")
+        chk("division" in jf.get("alcance", "") or "division" in str(jf), "el alcance no dice la division")
+        r = await c.post(B + "/conteos/aleatorio", json={"n_ubicaciones": 5, "grupo": ["MOTOBOMBAS"], "semilla": 3, "dias_excluir": 0}); jg = r.json(); chk(r.status_code == 200, f"aleatorio grupo {r.status_code} {r.text[:150]}")
+        ex_ = {}
+        async with AsyncSessionLocal() as s_:
+            for e in (await s_.execute(select(M.InvExistencia))).scalars(): ex_.setdefault(e.codigo, []).append(e.producto)
+        chk(jg["sorteo"]["ubicaciones"] and all(any(5 <= int(p[3:-1]) < 10 for p in ex_.get(c_, [])) for c_ in jg["sorteo"]["ubicaciones"]), "ubicaciones sin producto del grupo")
+        r = await c.post(B + "/conteos/aleatorio", json={"n_productos": 2, "division": "NOEXISTE", "dias_excluir": 0}); chk(r.status_code == 422, f"division inexistente deberia ser 422: {r.status_code}")
         # mixto
         r = await c.post(B + "/conteos/aleatorio", json={"n_ubicaciones": 2, "n_productos": 2, "semilla": 9, "dias_excluir": 0}); j5 = r.json(); chk(r.status_code == 200, f"mixto {r.status_code} {r.text[:150]}")
         chk(j5["progreso"]["ubicaciones"] >= 2, "mixto sin ubicaciones")

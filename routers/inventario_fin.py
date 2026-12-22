@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from models.models import (InvConteo, InvCosto, InvOtraUN, InvRecontoSKU, InvComprometido, InvExistencia, InvIncidencia)
+from models.models import (CatalogoRefacciones, InvConteo, InvCosto, InvOtraUN, InvRecontoSKU, InvComprometido, InvExistencia, InvIncidencia)
 from routers.inventario import (inv_user, exige_gestor, log, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, archivo_csv, incidencias_de, ser_inc, movimientos, TIPOS_INC)
 from services.inv_core import EPS, ahora, es_otra_un, iso, num, r1, r2, resumen_otras_un, txt
 from services import inv_odoo as O
@@ -131,6 +131,47 @@ CAUSAS = [("ov", "Salidas por OV (ventas / surtido)"), ("traslado", "Traslados i
 DEF_TIPOS = ("danado", "defectuoso", "empaque")
 
 
+
+SIN_CLASIF = "Sin clasificar"
+
+
+async def clasificar_skus(db, skus):
+    """Division y grupo de cada producto segun el maestro de categorias (CATEGORIAS de SAP). Agrupa valores y compensacion por division y por grupo."""
+    from parsers.sap_ov_refacciones import norm_codigo
+    cand = {}
+    for s in skus:
+        for n in {norm_codigo(s["producto"]), O.norm_sku(s["producto"])}:
+            if n: cand.setdefault(n, []).append(s)
+    mapa = {}
+    for i in range(0, len(cand), 2000):
+        for x in (await db.execute(select(CatalogoRefacciones).where(CatalogoRefacciones.codigo_norm.in_(list(cand)[i:i + 2000])))).scalars():
+            mapa[x.codigo_norm] = x
+    n_ok = 0
+    for s in skus:
+        x = next((mapa[n] for n in (norm_codigo(s["producto"]), O.norm_sku(s["producto"])) if n in mapa), None)
+        s["division"] = txt(x.division) if x and txt(x.division) else SIN_CLASIF
+        s["grupo"] = txt(x.grupo) if x and txt(x.grupo) else SIN_CLASIF
+        if x and (txt(x.division) or txt(x.grupo)): n_ok += 1
+
+    def agrupa(campo):
+        g = {}
+        for s in skus:
+            cs = s["costo"] or 0; k = s[campo]
+            a = g.setdefault(k, {"nombre": k, "divisiones": set(), "productos": 0, "con_diferencia": 0, "sistema": 0.0, "contado": 0.0, "falt_u": 0.0, "sobr_u": 0.0, "falt_v": 0.0, "sobr_v": 0.0, "sin_costo": 0})
+            a["divisiones"].add(s["division"]); a["productos"] += 1; a["sistema"] += s["sistema"] * cs; a["contado"] += s["contado"] * cs
+            a["falt_u"] += s["falt"]; a["sobr_u"] += s["sobr"]; a["falt_v"] += s["falt"] * cs; a["sobr_v"] += s["sobr"] * cs
+            if s["falt"] > EPS or s["sobr"] > EPS: a["con_diferencia"] += 1
+            if not cs: a["sin_costo"] += 1
+        out = []
+        for a in g.values():
+            comp = min(a["falt_v"], a["sobr_v"])    # lo que un faltante de la familia compensa con un sobrante de la misma familia
+            out.append({"nombre": a["nombre"], "division": " / ".join(sorted(a["divisiones"])) if campo == "grupo" else "", "productos": a["productos"], "con_diferencia": a["con_diferencia"],
+                        "sistema": r2(a["sistema"]), "contado": r2(a["contado"]), "diferencia": r2(a["contado"] - a["sistema"]), "faltante": r2(a["falt_v"]), "sobrante": r2(a["sobr_v"]),
+                        "compensado": r2(comp), "faltante_neto": r2(a["falt_v"] - comp), "sobrante_neto": r2(a["sobr_v"] - comp), "faltante_u": a["falt_u"], "sobrante_u": a["sobr_u"], "sin_costo": a["sin_costo"]})
+        return sorted(out, key=lambda a: (a["nombre"] == SIN_CLASIF, -(a["faltante"] + a["sobrante"])))
+    return {"disponible": n_ok > 0, "cobertura": {"clasificados": n_ok, "total": len(skus)}, "por_division": agrupa("division"), "por_grupo": agrupa("grupo")}
+
+
 async def calcular_final(db, c, actualizar=False, con_mov=False):
     id_ = c.id; aviso = []
     ubs = await ubs_de(db, id_); contadas = {txt(x.codigo): x for x in ubs if x.estado == "contada"}
@@ -176,6 +217,7 @@ async def calcular_final(db, c, actualizar=False, con_mov=False):
         s["compensado"] = min(s["falt"], s["sobr"]); s["falt_neto"] = s["falt"] - s["compensado"]; s["sobr_neto"] = s["sobr"] - s["compensado"]
         s["valor_compensado"] = r2(s["compensado"] * cs); s["valor_falt_neto"] = r2(s["falt_neto"] * cs); s["valor_sobr_neto"] = r2(s["sobr_neto"] * cs)
         skus.append(s)
+    clasif = await clasificar_skus(db, skus)
     comp = sorted([s for s in skus if s["compensado"] > EPS], key=lambda s: -s["valor_compensado"])
     neto = {"falt": sum(s["valor_falt_neto"] for s in skus), "sobr": sum(s["valor_sobr_neto"] for s in skus), "comp": sum(s["valor_compensado"] for s in skus)}
     inc = [ser_inc(r) for r in incs]
@@ -224,7 +266,7 @@ async def calcular_final(db, c, actualizar=False, con_mov=False):
                       "unidades_sistema": tot["us"], "unidades_contado": tot["uc"], "por_bodega": lista(gb["bodega"]), "por_zona": lista(gb["zona"])},
             "faltantes_sobrantes": {"faltante_valor": r2(tot["falt"]), "sobrante_valor": r2(tot["sobr"]), "neto_valor": r2(tot["sobr"] - tot["falt"]), "lineas": len(dif), "detalle": dif[:3000]},
             "compensados": {"valor_compensado": r2(neto["comp"]), "faltante_neto_valor": r2(neto["falt"]), "sobrante_neto_valor": r2(neto["sobr"]), "productos": len(comp), "detalle": comp},
-            "inventario": skus,
+            "inventario": skus, "clasificacion": clasif,
             "defectuosos": {"piezas": sum(r["cantidad"] for r in deff), "valor": r2(sum(r["valor"] for r in deff)), "detalle": deff},
             "incidencias": {"total": len(inc), "abiertas": sum(1 for r in inc if r["estado"] != "resuelta"), "por_tipo": list(por_tipo.values()), "detalle": inc},
             "movimientos": mov,
@@ -488,6 +530,11 @@ async def api_final_csv(id_: str, seccion: str = "faltantes", db: AsyncSession =
              ["Sobrantes (valor)", v["sobrante"]], ["Faltantes compensados (valor)", r["compensados"]["valor_compensado"]], ["Faltante neto (valor)", r["compensados"]["faltante_neto_valor"]],
              ["Sobrante neto (valor)", r["compensados"]["sobrante_neto_valor"]], ["Inventario defectuoso (valor)", r["defectuosos"]["valor"]], [], ["Bodega", "Sistema", "Contado", "Diferencia"]]
         f += [[g["nombre"], g["sistema"], g["contado"], g["diferencia"]] for g in v["por_bodega"]] + [[], ["Zona", "Sistema", "Contado", "Diferencia"]] + [[g["nombre"], g["sistema"], g["contado"], g["diferencia"]] for g in v["por_zona"]]
+    elif sec in ("division", "grupo"):
+        k = "por_" + sec; cl = r["clasificacion"][k]
+        f = [[sec.capitalize(), "Division" if sec == "grupo" else "", "Productos", "Con diferencia", "Valor sistema", "Valor contado", "Diferencia", "Faltante (valor)", "Sobrante (valor)", "Compensado dentro de la familia",
+              "Faltante neto", "Sobrante neto", "Faltante (uds)", "Sobrante (uds)"]] + [[g["nombre"], g["division"], g["productos"], g["con_diferencia"], g["sistema"], g["contado"], g["diferencia"], g["faltante"], g["sobrante"],
+              g["compensado"], g["faltante_neto"], g["sobrante_neto"], g["faltante_u"], g["sobrante_u"]] for g in cl]
     elif sec == "otras_un":
         f = [["Clave", "Descripcion", "Unidad de negocio", "Unidades", "Ubicaciones (hasta 6)"]] + [[d["producto"], d["descripcion"], d["unidad"], d["unidades"], " | ".join(d["ubicaciones"])] for d in r["otras_un"]["detalle"]]
     elif sec == "inventario":
