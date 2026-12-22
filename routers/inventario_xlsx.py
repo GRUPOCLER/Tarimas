@@ -12,6 +12,7 @@ from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lin
 from routers.inventario_rec import rondas_de
 from routers.inventario_fin import api_final, calcular_final
 from services import inv_resumen as RS
+from services import inv_dictamen as DIC
 from fastapi import HTTPException
 from services import inv_analisis as A
 from services.inv_core import EPS, es_otra_un, num, r1, r2, txt
@@ -158,3 +159,13 @@ async def api_analisis_claude(id_: str, body: dict = None, db: AsyncSession = De
     try: texto, modelo = await RS.pulir_con_claude(r["conteo"]["nombre"], a, cifras)
     except Exception as e: raise HTTPException(502, f"No se pudo obtener el analisis de Claude: {str(e)[:120]}")
     return {"texto": texto, "modelo": modelo}
+
+
+@router.get("/conteos/{id_}/dictamen.docx")
+async def api_dictamen(id_: str, unidad: str = "", ubicacion: str = "", ciudad: str = "", auditado: str = "", movimientos_: bool = True, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Dictamen F-CLE-AUD-12 en Word, prellenado con las cifras del conteo. Solo lectura."""
+    exige_gestor(u)
+    r = await api_final(id_, movimientos_=movimientos_, ajustado=True, db=db, u=u)
+    datos = {"unidad": unidad, "ubicacion": ubicacion, "ciudad": ciudad, "auditado": auditado}
+    return Response(DIC.generar(r, datos), media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="{id_}_dictamen.docx"'})
