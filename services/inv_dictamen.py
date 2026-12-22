@@ -3,10 +3,6 @@ Llena con cifras del reporte final los apartados que dependen del conteo; lo dem
 import io
 from datetime import datetime
 
-from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Pt
-
 from services import inv_resumen as RS
 
 RIESGOS = (("estratégico", "derivados de la toma de decisiones incorrectas"),
@@ -15,7 +11,7 @@ RIESGOS = (("estratégico", "derivados de la toma de decisiones incorrectas"),
 LINEA = "_" * 70
 
 
-def _m(x): return f"${x:,.2f}"
+def _m(x): return f"-${abs(x):,.2f}" if x < -0.004 else f"${abs(x):,.2f}"
 
 
 def _fecha(f): return f.strftime("%d/%m/%Y %H:%M") + " horas." if f else "________"
@@ -33,6 +29,9 @@ def aplicado_por_traslados(mv):
 
 def generar(r, datos):
     """r: respuesta de /final (ajustado y con movimientos, si se pudo). datos: unidad, ubicacion, ciudad, auditores, notas."""
+    from docx import Document   # import diferido: si la libreria no esta instalada, el resto de la API sigue funcionando
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt
     a = RS.analizar(r); c = r["conteo"]; v = r["valor"]; cl = r.get("clasificacion") or {}
     doc = Document(); st = doc.styles["Normal"]; st.font.name = "Arial"; st.font.size = Pt(9.5)
     p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER; rr = p.add_run("GRUPO CLER"); rr.bold = True; rr.font.size = Pt(14)
