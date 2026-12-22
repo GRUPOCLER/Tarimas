@@ -35,16 +35,16 @@ def _fila_cand(cod, x, g, lineas_dif):
 
 
 @router.get("/conteos/{id_}/reconteo/candidatos")
-async def api_candidatos(id_: str, producto: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def api_candidatos(id_: str, producto: str = "", todas: bool = False, ubicacion: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
     c = await conteo_o_404(db, id_)
     ubs = {txt(x.codigo): x for x in await ubs_de(db, id_)}
     cat = await cat_otras_un(db); lineas = [l for l in await lineas_de(db, id_) if not es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)]
-    q = norm(producto)
+    q, qu = norm(producto), norm(ubicacion)
     por = {}
     for l in lineas:
         cod = txt(l.codigo); x = ubs.get(cod)
-        if not x: continue
+        if not x or (qu and qu not in norm(cod)): continue
         if q:
             if x.estado not in ("contada", "reconteo") or (l.contado is None and x.estado == "contada"): continue
             if q not in norm(l.producto) and q not in norm(l.producto_desc): continue
@@ -52,20 +52,20 @@ async def api_candidatos(id_: str, producto: str = "", db: AsyncSession = Depend
             continue
         g = _g(por, cod); esp = num(l.esperado); con = None if l.contado is None else num(l.contado); d = 0 if con is None else con - esp
         g["esperado"] += esp
-        if q or abs(d) > EPS:
+        if q or todas or abs(d) > EPS:
             g["abs"] += abs(d); g["maxl"] = max(g["maxl"], abs(d))
             g["lineas"].append({"producto": txt(l.producto), "descripcion": txt(l.producto_desc), "esperado": esp, "contado": con, "diferencia": d})
     out = []
     for cod, g in por.items():
         x = ubs[cod]; n_dif = sum(1 for l in g["lineas"] if abs(l["diferencia"]) > EPS)
-        if not q and not n_dif: continue
+        if not q and not todas and not n_dif: continue
         out.append(_fila_cand(cod, x, g, n_dif))
-    if not q:   # las que ya estan en reconteo siempre se muestran
+    if not q:   # las que ya estan en reconteo siempre se muestran; con "todas" tambien las contadas sin lineas (ubicacion vacia contada en cero)
         for cod, x in ubs.items():
-            if x.estado == "reconteo" and cod not in por:
+            if cod not in por and (not qu or qu in norm(cod)) and (x.estado == "reconteo" or (todas and x.estado == "contada")):
                 out.append(_fila_cand(cod, x, {"esperado": 0, "abs": 0, "maxl": 0, "lineas": []}, 0))
     out.sort(key=lambda o: (-o["unidades_dif"], o["codigo"]))
-    return {"conteo": ser_conteo(c, await progreso(db, id_)), "ubicaciones": out, "por_producto": bool(q)}
+    return {"conteo": ser_conteo(c, await progreso(db, id_)), "ubicaciones": out, "por_producto": bool(q), "todas": bool(todas)}
 
 
 @router.post("/conteos/{id_}/reconteo")

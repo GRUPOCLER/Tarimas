@@ -17,12 +17,12 @@ if len(sys.argv) >= 4 and sys.argv[1] == "--diff":
 
 from database import engine, Base, AsyncSessionLocal
 import models.models as M
-from routers import inventario, inventario_rec, inventario_fin, acomodo, recepcion, rehab
+from routers import inventario, inventario_rec, inventario_fin, inventario_xlsx, acomodo, recepcion, rehab
 from services.permisos import usuario_actual
 from services import inv_odoo
 
 app = FastAPI()
-for r, p in ((inventario.router, "inventario"), (inventario_rec.router, "inventario"), (inventario_fin.router, "inventario"),
+for r, p in ((inventario.router, "inventario"), (inventario_rec.router, "inventario"), (inventario_fin.router, "inventario"), (inventario_xlsx.router, "inventario"),
              (acomodo.router, "acomodo"), (recepcion.router, "recepcion"), (rehab.router, "rehab")):
     app.include_router(r, prefix=f"/api/{p}")
 ACTOR = {"rol": "admin"}
@@ -101,6 +101,16 @@ async def main(etq):
             ok(await call("POST", P + "/capturar", f"capturar {cod}", json={"codigo": cod, "lineas": [{"producto": l["producto"], "contado": l.get("esperado") or 0} for l in lineas], "confirmar": True}), f"capturar {cod}")
         for u in ("/reporte", "/final", "/ubicaciones?estado=contada", "/reconteo/candidatos"):
             await call("GET", P + u, label=f"GET conteo despues{u}")
+        # ----- Reconteo de TODAS las areas (aunque cuadren) y reporte completo en Excel
+        r = ok(await call("GET", P + "/reconteo/candidatos", "candidatos con dif"), "cand"); n_dif = len(r.json()["ubicaciones"])
+        r = ok(await call("GET", P + "/reconteo/candidatos?todas=true", "candidatos todas"), "cand todas"); todas_ub = r.json()["ubicaciones"]
+        assert len(todas_ub) >= max(n_dif, 1) and len(todas_ub) == len(lista), (n_dif, len(todas_ub), len(lista))
+        r = ok(await call("POST", P + "/reconteo", "reconteo de una que cuadra", json={"codigos": [todas_ub[0]["codigo"]], "modo": "ciego"}), "reconteo todas"); assert r.json()["ubicaciones"] == 1
+        r = ok(await call("POST", P + "/reconteo/cancelar", "cancelar reconteo", json={"todos": True, "motivo": "prueba de humo"}), "cancelar reco")
+        r = ok(await call("GET", P + "/resultados.xlsx", "resultados xlsx"), "xlsx")
+        from openpyxl import load_workbook
+        assert r.content[:2] == b"PK", (r.status_code, r.content[:200]); wbx = load_workbook(io.BytesIO(r.content)); assert {"Resumen", "Diferencias", "Por ubicacion", "Por SKU", "Reconteos", "Sin contar"} <= set(wbx.sheetnames), wbx.sheetnames
+        assert wbx["Por ubicacion"].max_row == len(lista) + 1, wbx["Por ubicacion"].max_row
         ok(await call("POST", P + "/cerrar", json={}), "cerrar conteo")
         await call("GET", P, label="GET conteo cerrado")
         # ----- Acomodo / recepcion
