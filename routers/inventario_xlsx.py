@@ -118,7 +118,9 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
 
     filas = [[k, txt(x.bodega), txt(x.zona), txt(x.grupo), txt(x.asignado_a), "En reconteo" if x.estado == "reconteo" else "Pendiente"] for k, x in sorted(ubd.items()) if x.estado != "contada"]
     try:
-        cl = (await calcular_final(db, c, False, False))["clasificacion"]
+        fin = await calcular_final(db, c, False, False); cl = fin["clasificacion"]; pa = fin["por_acomodar"]
+        _hoja(wb, "Por acomodar (Exis)", ["Producto", "Descripcion", "En Exis (Odoo)", "Sobrante fisico", "Por acomodar", "Sobrante real", "Costo", "Valor por acomodar"],
+              [[x["producto"], x["descripcion"], x["exis"], x["sobrante_fisico"], x["por_acomodar"], x["sobrante_real"], x["costo"], x["valor"]] for x in pa["detalle"]], {7: MON, 8: MON})
         for nom, k, grupo in (("Por division", "por_division", False), ("Por grupo", "por_grupo", True)):
             _hoja(wb, nom, [nom[4:].capitalize(), "Division" if grupo else "", "Productos", "Con diferencia", "Valor sistema", "Valor contado", "Diferencia", "Faltante $", "Sobrante $",
                             "Compensado en la familia $", "Faltante neto $", "Sobrante neto $", "Faltante uds", "Sobrante uds"],

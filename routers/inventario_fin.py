@@ -1,6 +1,7 @@
 """Inventario: costos, otras unidades de negocio, reconteo externo por SKU, comprometido, comparar conteos, reporte final y firmas.
 Port de Final.gs, Comprometido.gs, RecoSKU.gs, Comparar.gs y Firmas.gs. Odoo NUNCA se modifica (solo lectura)."""
-import csv, io, json
+import csv, io, json, os, re
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models.models import (CatalogoRefacciones, InvConteo, InvCosto, InvOtraUN, InvRecontoSKU, InvComprometido, InvExistencia, InvIncidencia)
 from routers.inventario import (inv_user, exige_gestor, log, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, archivo_csv, incidencias_de, ser_inc, movimientos, TIPOS_INC)
-from services.inv_core import EPS, ahora, es_otra_un, iso, num, r1, r2, resumen_otras_un, txt
+from types import SimpleNamespace
+from services.inv_core import EPS, ahora, es_otra_un, iso, norm_clave, num, r1, r2, resumen_otras_un, txt
 from services import inv_odoo as O
 from services import inv_analisis as A
 
@@ -172,13 +174,65 @@ async def clasificar_skus(db, skus):
     return {"disponible": n_ok > 0, "cobertura": {"clasificados": n_ok, "total": len(skus)}, "por_division": agrupa("division"), "por_grupo": agrupa("grupo")}
 
 
-async def calcular_final(db, c, actualizar=False, con_mov=False):
-    id_ = c.id; aviso = []
-    ubs = await ubs_de(db, id_); contadas = {txt(x.codigo): x for x in ubs if x.estado == "contada"}
+def _patrones_exis() -> list:
+    """Ubicaciones 'Exis' de Odoo (stock recibido sin ubicacion asignada). Se reconocen por texto del codigo normalizado (INVENTARIO_EXIS, separado por comas)."""
+    v = os.getenv("INVENTARIO_EXIS", "EXIS,ALMACNPTSTOCK")
+    return [norm_clave(x) for x in re.split(r"[;,|]", v) if norm_clave(x)]
+
+
+async def existencias_exis(db, excluir=()) -> dict:
+    """{clave normalizada: {cantidad, producto, descripcion}} con lo que Odoo tiene en Exis (ultima sincronizacion)."""
+    pats, out, ex = _patrones_exis(), {}, set(excluir)
+    for e in (await db.execute(select(InvExistencia))).scalars():
+        cod = txt(e.codigo)
+        if cod in ex or not any(p in norm_clave(cod) for p in pats): continue
+        q = num(e.cantidad)
+        if q <= 0: continue
+        o = out.setdefault(norm_clave(e.producto), {"cantidad": 0.0, "producto": txt(e.producto), "descripcion": txt(e.producto_desc)}); o["cantidad"] += q
+    return out
+
+
+async def _union_conteos(db, ids, aviso):
+    """Varios conteos como uno solo. Si una ubicacion esta en dos conteos vale la del conteo mas reciente (se avisa)."""
+    cs = []
+    for i in ids:
+        cs.append(await conteo_o_404(db, i))
+    cs.sort(key=lambda x: (x.fecha or datetime.min, x.id))
+    dueno, ubs = {}, {}
+    for c in cs:
+        for x in await ubs_de(db, c.id):
+            cod = txt(x.codigo)
+            if cod in dueno: aviso.append(f"La ubicacion {cod} esta en {dueno[cod]} y en {c.id}: se usa la de {c.id} (la mas reciente).")
+            dueno[cod] = c.id; ubs[cod] = x
+    lins = []
+    for c in cs:
+        lins += [l for l in await lineas_de(db, c.id) if dueno.get(txt(l.codigo)) == c.id]
+    incs = []; vistos = set()
+    for c in cs:
+        for r in await incidencias_de(db, c.id):
+            if r.id not in vistos: vistos.add(r.id); incs.append(r)
+    pseudo = SimpleNamespace(id="CONSOLIDADO", nombre="Consolidado: " + " + ".join(txt(c.nombre) or c.id for c in cs), alcance=" | ".join(f"{c.id}: {txt(c.alcance)}" for c in cs),
+                             estatus="cerrado" if all(c.estatus == "cerrado" for c in cs) else "abierto", tipo="consolidado",
+                             fecha=min((c.fecha for c in cs if c.fecha), default=None), fecha_cierre=max((c.fecha_cierre for c in cs if c.fecha_cierre), default=None))
+    for c in cs:
+        if c.estatus != "cerrado": aviso.append(f"El conteo {c.id} ({txt(c.nombre)}) no esta cerrado: el consolidado es parcial.")
+    return pseudo, cs, list(ubs.values()), lins, incs
+
+
+async def calcular_final(db, c, actualizar=False, con_mov=False, ids=None):
+    """ids: lista de conteos para consolidarlos en un solo reporte (se calculan juntos, sin tocar los originales)."""
+    aviso = []; conj = None
+    async def cargar():
+        nonlocal conj
+        if ids:
+            pseudo, cs, u_, l_, i_ = await _union_conteos(db, ids, aviso); conj = cs
+            return pseudo, u_, l_, i_
+        return c, await ubs_de(db, c.id), await lineas_de(db, c.id), await incidencias_de(db, c.id)
+    c, ubs, lins, incs = await cargar(); id_ = c.id
+    contadas = {txt(x.codigo): x for x in ubs if x.estado == "contada"}
     cat = await cat_otras_un(db)
-    todas = [l for l in await lineas_de(db, id_) if txt(l.codigo) in contadas and l.contado is not None]
+    todas = [l for l in lins if txt(l.codigo) in contadas and l.contado is not None]
     lineas = [l for l in todas if not es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)]
-    incs = await incidencias_de(db, id_)
     claves = {txt(l.producto) for l in lineas} | {txt(r.producto) for r in incs if txt(r.producto) and len(txt(r.producto)) <= 40}
     cm = await costos_mapa(db); faltan = [k for k in claves if k not in cm]
     if (actualizar or faltan) and claves:
@@ -186,19 +240,27 @@ async def calcular_final(db, c, actualizar=False, con_mov=False):
             await actualizar_costos(db, claves if actualizar else faltan); cm = await costos_mapa(db)
         except Exception as e:
             await db.rollback(); aviso.append(f"No se pudieron leer costos de Odoo ({str(e)[:120]}). Se usan los costos guardados.")
-            await db.refresh(c)
+            if not ids: await db.refresh(c)
             # el rollback expira los objetos ORM ya cargados: se recargan
-            ubs = await ubs_de(db, id_); contadas = {txt(x.codigo): x for x in ubs if x.estado == "contada"}
-            todas = [l for l in await lineas_de(db, id_) if txt(l.codigo) in contadas and l.contado is not None]
+            _a = list(aviso); c, ubs, lins, incs = await cargar(); aviso[:] = _a
+            contadas = {txt(x.codigo): x for x in ubs if x.estado == "contada"}
+            todas = [l for l in lins if txt(l.codigo) in contadas and l.contado is not None]
             lineas = [l for l in todas if not es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)]
-            incs = await incidencias_de(db, id_); cm = await costos_mapa(db)
+            cm = await costos_mapa(db)
+    if ids and con_mov:
+        aviso.append("Los movimientos de Odoo se revisan por conteo; en el consolidado no se calculan."); con_mov = False
     costo = lambda k: cm.get(k, 0)
     sin_costo = sorted({txt(l.producto) for l in lineas if not (cm.get(txt(l.producto), 0) > 0)})
+    por_conteo = {}
     sku, dif, tot, gb = {}, [], {"sistema": 0.0, "contado": 0.0, "falt": 0.0, "sobr": 0.0, "us": 0.0, "uc": 0.0}, {"bodega": {}, "zona": {}}
     for l in lineas:
         k, cod = txt(l.producto), txt(l.codigo); x = contadas[cod]; esp, con = num(l.esperado), num(l.contado); d = con - esp; cs = costo(k)
         s = sku.setdefault(k, {"producto": k, "descripcion": txt(l.producto_desc), "costo": cs, "sistema": 0.0, "contado": 0.0, "falt": 0.0, "sobr": 0.0, "ubicaciones": 0, "falta_en": [], "sobra_en": []})
         s["sistema"] += esp; s["contado"] += con; s["ubicaciones"] += 1
+        if ids:
+            nv = s.setdefault("naves", {}).setdefault(txt(l.id_conteo), {"sistema": 0.0, "contado": 0.0}); nv["sistema"] += esp; nv["contado"] += con
+            pc = por_conteo.setdefault(txt(l.id_conteo), {"valor_sistema": 0.0, "valor_contado": 0.0, "faltante": 0.0, "sobrante": 0.0, "lineas_dif": 0})
+            pc["valor_sistema"] += esp * cs; pc["valor_contado"] += con * cs; pc["faltante"] += max(-d, 0) * cs; pc["sobrante"] += max(d, 0) * cs; pc["lineas_dif"] += 1 if abs(d) > EPS else 0
         if d < 0: s["falt"] += -d; s["falta_en"].append(f"{cod}: {-d:g}")
         elif d > 0: s["sobr"] += d; s["sobra_en"].append(f"{cod}: {d:g}")
         tot["us"] += esp; tot["uc"] += con; tot["sistema"] += esp * cs; tot["contado"] += con * cs
@@ -217,6 +279,22 @@ async def calcular_final(db, c, actualizar=False, con_mov=False):
         s["compensado"] = min(s["falt"], s["sobr"]); s["falt_neto"] = s["falt"] - s["compensado"]; s["sobr_neto"] = s["sobr"] - s["compensado"]
         s["valor_compensado"] = r2(s["compensado"] * cs); s["valor_falt_neto"] = r2(s["falt_neto"] * cs); s["valor_sobr_neto"] = r2(s["sobr_neto"] * cs)
         skus.append(s)
+    exis = {}
+    try: exis = await existencias_exis(db, contadas.keys())
+    except Exception as e: aviso.append(f"No se pudo revisar lo que Odoo tiene en Exis ({str(e)[:100]}).")
+    por_acomodar, cubierto = [], set()
+    for sk_ in skus:
+        kx = norm_clave(sk_["producto"]); e_ = exis.get(kx); sk_["exis"] = e_["cantidad"] if e_ else 0.0
+        pa = min(sk_["sobr_neto"], sk_["exis"]) if e_ else 0.0
+        sk_["por_acomodar"] = pa; sk_["sobr_real"] = sk_["sobr_neto"] - pa; sk_["valor_por_acomodar"] = r2(pa * sk_["costo"]); sk_["valor_sobr_real"] = r2(sk_["sobr_real"] * sk_["costo"])
+        if e_: cubierto.add(kx)
+        if pa > EPS: por_acomodar.append({"producto": sk_["producto"], "descripcion": sk_["descripcion"], "exis": sk_["exis"], "sobrante_fisico": sk_["sobr_neto"], "por_acomodar": pa,
+                                          "sobrante_real": sk_["sobr_real"], "costo": sk_["costo"], "valor": sk_["valor_por_acomodar"]})
+    por_acomodar.sort(key=lambda x: -x["valor"])
+    cub = {}
+    for sk_ in skus: cub[norm_clave(sk_["producto"])] = cub.get(norm_clave(sk_["producto"]), 0) + sk_["por_acomodar"]
+    sin_par = sorted([{"producto": v["producto"], "descripcion": v["descripcion"], "exis": v["cantidad"] - cub.get(k, 0), "costo": cm.get(v["producto"], 0),
+                       "valor": r2((v["cantidad"] - cub.get(k, 0)) * cm.get(v["producto"], 0))} for k, v in exis.items() if v["cantidad"] - cub.get(k, 0) > EPS], key=lambda x: -x["valor"])
     clasif = await clasificar_skus(db, skus)
     comp = sorted([s for s in skus if s["compensado"] > EPS], key=lambda s: -s["valor_compensado"])
     neto = {"falt": sum(s["valor_falt_neto"] for s in skus), "sobr": sum(s["valor_sobr_neto"] for s in skus), "comp": sum(s["valor_compensado"] for s in skus)}
@@ -267,6 +345,10 @@ async def calcular_final(db, c, actualizar=False, con_mov=False):
             "faltantes_sobrantes": {"faltante_valor": r2(tot["falt"]), "sobrante_valor": r2(tot["sobr"]), "neto_valor": r2(tot["sobr"] - tot["falt"]), "lineas": len(dif), "detalle": dif[:3000]},
             "compensados": {"valor_compensado": r2(neto["comp"]), "faltante_neto_valor": r2(neto["falt"]), "sobrante_neto_valor": r2(neto["sobr"]), "productos": len(comp), "detalle": comp},
             "inventario": skus, "clasificacion": clasif,
+            "por_acomodar": {"disponible": bool(exis), "productos": len(por_acomodar), "valor": r2(sum(x["valor"] for x in por_acomodar)), "sobrante_real_valor": r2(sum(x["valor_sobr_real"] for x in skus)),
+                             "detalle": por_acomodar, "exis_sin_cubrir": sin_par[:500], "exis_sin_cubrir_total": len(sin_par), "exis_sin_cubrir_valor": r2(sum(x["valor"] for x in sin_par))},
+            "por_conteo": [{"id": i, "nombre": txt(next((x.nombre for x in (conj or []) if x.id == i), i)), "estatus": txt(next((x.estatus for x in (conj or []) if x.id == i), "")),
+                            "valor_sistema": r2(v["valor_sistema"]), "valor_contado": r2(v["valor_contado"]), "faltante": r2(v["faltante"]), "sobrante": r2(v["sobrante"]), "lineas_dif": v["lineas_dif"]} for i, v in sorted(por_conteo.items())] if ids else [],
             "defectuosos": {"piezas": sum(r["cantidad"] for r in deff), "valor": r2(sum(r["valor"] for r in deff)), "detalle": deff},
             "incidencias": {"total": len(inc), "abiertas": sum(1 for r in inc if r["estado"] != "resuelta"), "por_tipo": list(por_tipo.values()), "detalle": inc},
             "movimientos": mov,
