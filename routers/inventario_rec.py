@@ -35,12 +35,15 @@ def _fila_cand(cod, x, g, lineas_dif):
 
 
 @router.get("/conteos/{id_}/reconteo/candidatos")
-async def api_candidatos(id_: str, producto: str = "", todas: bool = False, ubicacion: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+async def api_candidatos(id_: str, producto: str = "", todas: bool = False, ubicacion: str = "", recontadas: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
     c = await conteo_o_404(db, id_)
     ubs = {txt(x.codigo): x for x in await ubs_de(db, id_)}
     cat = await cat_otras_un(db); lineas = [l for l in await lineas_de(db, id_) if not es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)]
     q, qu = norm(producto), norm(ubicacion)
+    prev = {}   # cuenta de la ronda anterior por (ubicacion, producto), para saber si el reconteo confirmo la cuenta
+    for r in await rondas_de(db, id_):
+        if txt(r.ronda).isdigit(): prev.setdefault((txt(r.codigo), txt(r.producto)), {})[int(txt(r.ronda))] = num(r.contado)
     por = {}
     for l in lineas:
         cod = txt(l.codigo); x = ubs.get(cod)
@@ -52,6 +55,10 @@ async def api_candidatos(id_: str, producto: str = "", todas: bool = False, ubic
             continue
         g = _g(por, cod); esp = num(l.esperado); con = None if l.contado is None else num(l.contado); d = 0 if con is None else con - esp
         g["esperado"] += esp
+        rn = x.ronda or 1
+        if x.estado == "contada" and rn >= 2 and con is not None and abs(d) > EPS:
+            p_ = prev.get((cod, txt(l.producto)), {}).get(rn - 1)
+            if p_ is None or abs(con - p_) >= EPS: g["difiere"] = True   # el reconteo no coincide con la cuenta anterior: queda duda
         if q or todas or abs(d) > EPS:
             g["abs"] += abs(d); g["maxl"] = max(g["maxl"], abs(d))
             g["lineas"].append({"producto": txt(l.producto), "descripcion": txt(l.producto_desc), "esperado": esp, "contado": con, "diferencia": d})
@@ -59,13 +66,18 @@ async def api_candidatos(id_: str, producto: str = "", todas: bool = False, ubic
     for cod, g in por.items():
         x = ubs[cod]; n_dif = sum(1 for l in g["lineas"] if abs(l["diferencia"]) > EPS)
         if not q and not todas and not n_dif: continue
-        out.append(_fila_cand(cod, x, g, n_dif))
+        f = _fila_cand(cod, x, g, n_dif); rn = x.ronda or 1
+        f["recontada"] = x.estado == "contada" and rn >= 2
+        f["pide_reconteo"] = x.estado == "contada" and (rn == 1 or (rn < MAX_RONDAS and bool(g.get("difiere"))))
+        f["motivo"] = "" if rn == 1 or x.estado != "contada" else ("recontada: la cuenta se repitio (confirmada)" if not g.get("difiere") else (f"ya tiene {rn} conteos: decidir cantidad final" if rn >= MAX_RONDAS else "recontada: difiere de la cuenta anterior"))
+        if not q and not todas and not recontadas and f["recontada"] and not f["pide_reconteo"]: continue   # ya recontadas y confirmadas: no se vuelven a ofrecer
+        out.append(f)
     if not q:   # las que ya estan en reconteo siempre se muestran; con "todas" tambien las contadas sin lineas (ubicacion vacia contada en cero)
         for cod, x in ubs.items():
             if cod not in por and (not qu or qu in norm(cod)) and (x.estado == "reconteo" or (todas and x.estado == "contada")):
                 out.append(_fila_cand(cod, x, {"esperado": 0, "abs": 0, "maxl": 0, "lineas": []}, 0))
     out.sort(key=lambda o: (-o["unidades_dif"], o["codigo"]))
-    return {"conteo": ser_conteo(c, await progreso(db, id_)), "ubicaciones": out, "por_producto": bool(q), "todas": bool(todas)}
+    return {"conteo": ser_conteo(c, await progreso(db, id_)), "ubicaciones": out, "por_producto": bool(q), "todas": bool(todas), "recontadas": bool(recontadas), "max_rondas": MAX_RONDAS}
 
 
 @router.post("/conteos/{id_}/reconteo")
@@ -81,6 +93,9 @@ async def api_crear_reconteo(id_: str, body: dict, db: AsyncSession = Depends(ge
     if len(ubs) != len(sel): raise HTTPException(422, "Alguna ubicacion no pertenece a este conteo")
     mal = [x for x in ubs if x.estado != "contada"]
     if mal: raise HTTPException(409, "Solo se recuentan ubicaciones ya contadas (y no en reconteo): " + ", ".join(txt(x.codigo) for x in mal[:5]))
+    tope = [x for x in ubs if (x.ronda or 1) >= MAX_RONDAS]
+    if tope and not body.get("forzar"):
+        raise HTTPException(409, f"REPETIDO: " + ", ".join(txt(x.codigo) for x in tope[:5]) + (f" y {len(tope) - 5} mas" if len(tope) > 5 else "") + f" ya tiene {MAX_RONDAS} conteos (el maximo). Lo normal es decidir la cantidad final en el seguimiento, no recontar otra vez.")
     if email and not body.get("forzar"):
         rep = [x for x in ubs if email in await contadores_previos(db, id_, txt(x.codigo), x)]
         if rep:
