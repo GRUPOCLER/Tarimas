@@ -689,6 +689,21 @@ class InvRespaldo(Base):
     datos     = Column(LargeBinary)  # JSON comprimido (gzip)
 
 
+class InvCorte(Base):
+    """Foto del reporte final ya calculado (comparacion con Odoo, compensaciones, comprometido, por acomodar...) en un momento dado."""
+    __tablename__ = "inv_cortes"
+    id        = Column(String(20), primary_key=True)
+    id_conteo = Column(String(20), index=True)
+    fecha     = Column(DateTime)
+    usuario   = Column(String(80))
+    nota      = Column(Text)
+    parametros = Column(Text)   # JSON {actualizar_costos, movimientos}
+    resumen   = Column(Text)    # JSON con las cifras principales
+    sha256    = Column(String(64))
+    bytes     = Column(Integer)
+    datos     = Column(LargeBinary)  # reporte completo, JSON comprimido
+
+
 class InvLog(Base):
     __tablename__ = "inv_log"
     id      = Column(Integer, primary_key=True, autoincrement=True)
