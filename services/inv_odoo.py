@@ -32,6 +32,14 @@ def etiquetas_filtro() -> list:
     return out
 
 
+def nombre_sin_codigo() -> str:
+    """Ubicaciones internas SIN codigo de barras que tambien se leen (por su nombre completo). Por defecto solo ALM-PT/Exis (donde Odoo tiene el stock sin ubicacion). INVENTARIO_SIN_CODIGO: texto del nombre, o * para todas."""
+    return (os.getenv("INVENTARIO_SIN_CODIGO", "ALM-PT/Exis") or "").strip()
+
+
+LARGO_CODIGO = 40   # inv_existencias.codigo / inv_conteo_ubic.codigo son VARCHAR(40)
+
+
 def filtro_producto(prefijo: str = "") -> list:
     """Terminos de dominio Odoo para limitar productos. prefijo: 'product_id.' en stock.quant, '' en product.product."""
     m = modo_filtro()
@@ -85,14 +93,20 @@ async def _leer_paginado(model, dom, fields, lote=2000, order="id"):
 
 async def existencias_odoo():
     """stock.quant internos (ubicacion sin codigo de barras: se usa su nombre completo como codigo). [{barcode, clave, nombre, cantidad, reservado}]"""
+    ns = nombre_sin_codigo()
     dom = [["location_id.usage", "=", "internal"], ["quantity", ">", 0]] + filtro_producto("product_id.")
+    if ns != "*":
+        dom += ["|", ["location_id.barcode", "!=", False]] + ([["location_id.complete_name", "ilike", ns]] if ns else [["location_id.barcode", "!=", False]])
     quants = await _leer_paginado("stock.quant", dom, ["product_id", "location_id", "quantity", "reserved_quantity"])
     loc_ids = sorted({q["location_id"][0] for q in quants if q.get("location_id")})
     prod_ids = sorted({q["product_id"][0] for q in quants if q.get("product_id")})
     barcodes, prods = {}, {}
     for t in _trozos(loc_ids, 500):
         for l in await rpc("stock.location", "search_read", [[["id", "in", t]]], {"fields": ["barcode", "complete_name"]}):
-            barcodes[l["id"]] = (l.get("barcode") or "").strip() or (l.get("complete_name") or "").strip() or None  # sin codigo de barras: se usa el nombre completo
+            bc_ = (l.get("barcode") or "").strip()
+            if not bc_ and ns and (ns == "*" or ns.lower() in (l.get("complete_name") or "").lower()):
+                bc_ = (l.get("complete_name") or "").strip()   # sin codigo de barras: se usa el nombre completo
+            barcodes[l["id"]] = bc_[:LARGO_CODIGO] or None
     for t in _trozos(prod_ids, 500):
         for p in await rpc("product.product", "search_read", [[["id", "in", t]]], {"fields": ["default_code", "name"]}):
             prods[p["id"]] = (p.get("default_code") or "", p.get("name") or "")
