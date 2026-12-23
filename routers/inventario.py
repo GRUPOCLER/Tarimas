@@ -781,6 +781,11 @@ async def api_cerrar(id_: str, db: AsyncSession = Depends(get_db), u: dict = Dep
         c.resumen = A.foto_cierre(await ubs_de(db, id_), await lineas_de(db, id_), await costos_mapa(db), await cat_otras_un(db), inc)
     except Exception:
         pass  # la foto es un extra: si falla, el conteo se cierra igual
+    try:
+        from routers.inventario_resp import guardar_respaldo
+        await guardar_respaldo(db, id_, u["email"], "cierre", "Automatico al cerrar el conteo")
+    except Exception:
+        pass  # el respaldo automatico es un extra: no impide cerrar
     c.estatus = "cerrado"; c.cerrado_por = u["email"]; c.fecha_cierre = ahora()
     if estaba_pausado: await cierra_pausa_abierta(db, id_, u["email"] + " (cierre)")
     await log(db, u["email"], "CONTEO_CERRADO", id_)

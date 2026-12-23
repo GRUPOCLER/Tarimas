@@ -674,6 +674,21 @@ class InvComprometido(Base):
     fecha     = Column(DateTime)
 
 
+class InvRespaldo(Base):
+    """Foto completa de un conteo (ubicaciones, lineas, rondas, incidencias...) y de las existencias de Odoo, guardada dentro de la herramienta."""
+    __tablename__ = "inv_respaldos"
+    id        = Column(String(20), primary_key=True)
+    id_conteo = Column(String(20), index=True)
+    fecha     = Column(DateTime)
+    usuario   = Column(String(80))
+    tipo      = Column(String(12), default="manual")   # manual | cierre | previo (antes de restaurar)
+    nota      = Column(Text)
+    sha256    = Column(String(64))
+    bytes     = Column(Integer)
+    filas     = Column(Text)        # JSON {tabla: n}
+    datos     = Column(LargeBinary)  # JSON comprimido (gzip)
+
+
 class InvLog(Base):
     __tablename__ = "inv_log"
     id      = Column(Integer, primary_key=True, autoincrement=True)
