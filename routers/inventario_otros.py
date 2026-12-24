@@ -35,6 +35,11 @@ async def api_otros_almacenes(refrescar: bool = False, u: dict = Depends(inv_use
     return {"almacenes": lista, "excluidos": sorted(nombres_pt()), "aviso": "" if a["lista"] else "No se pudo leer el catalogo de almacenes de Odoo" + (f" ({a['error']})" if a["error"] else "") + "."}
 
 
+def lotes_de(body):
+    try: return max(1, min(20, int(body.get("lotes") or 1)))
+    except (TypeError, ValueError): return 1
+
+
 def _codigo_unico(cod, usados):
     c = cod[-40:] if len(cod) > 40 else cod
     base, n = c, 1
@@ -44,7 +49,7 @@ def _codigo_unico(cod, usados):
     return c
 
 
-async def _armar(almacen, incluir_vacias, prefijo, generica=False, nombre_gen=""):
+async def _armar(almacen, incluir_vacias, prefijo, generica=False, nombre_gen="", lotes=1):
     """Lee Odoo y arma {codigo: {ubicacion, lineas:[...]}} ya con codigos de a lo mucho 40 caracteres y sin repetir."""
     lista = (await almacenes_cache())["lista"]
     if lista and almacen.upper() not in {x["nombre"].upper() for x in lista} | {x["codigo"].upper() for x in lista if x["codigo"]}:
@@ -70,6 +75,13 @@ async def _armar(almacen, incluir_vacias, prefijo, generica=False, nombre_gen=""
         for f in filas:
             ln = ubs[gen]["lineas"].setdefault(f["clave"][:60], {"producto": f["clave"][:60], "descripcion": f["nombre"][:250], "cantidad": 0.0})
             ln["cantidad"] += f["cantidad"]
+        if lotes > 1:   # varios auditores en la misma ubicacion generica: se reparte por producto (orden de clave) en lotes parejos, cada lote es una "ubicacion" asignable
+            claves = sorted(ubs[gen]["lineas"]); lotes = min(lotes, len(claves)); base, extra = divmod(len(claves), lotes); ini, nuevo = 0, {}
+            for n in range(lotes):
+                fin = ini + base + (1 if n < extra else 0); trozo = claves[ini:fin]; ini = fin
+                cod = f"{gen[:32]} · L{n + 1}"
+                nuevo[cod] = {"ubicacion": gen, "lineas": {k: ubs[gen]["lineas"][k] for k in trozo}, "rango": f"{trozo[0]} a {trozo[-1]}"}
+            return nuevo, cand["nombre"]
         return ubs, cand["nombre"]
     ubs, usados, por_ubic = {}, set(), {}
     for f in d["filas"]:
@@ -91,7 +103,7 @@ async def api_resumen_otro(body: dict, u: dict = Depends(inv_user)):
     exige_gestor(u)
     alm = txt(body.get("almacen"))
     if not alm: raise HTTPException(422, "Elige el almacen")
-    ubs, nombre = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")))
+    ubs, nombre = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")), lotes_de(body))
     prods = {k for v in ubs.values() for k in v["lineas"]}
     return {"almacen": nombre, "ubicaciones": len(ubs), "con_existencia": sum(1 for v in ubs.values() if v["lineas"]), "productos": len(prods),
             "piezas": round(sum(l["cantidad"] for v in ubs.values() for l in v["lineas"].values()), 2), "maximo": MAX_UBICACIONES_CONTEO,
@@ -104,20 +116,21 @@ async def api_conteo_otro(body: dict, db: AsyncSession = Depends(get_db), u: dic
     exige_gestor(u)
     alm = txt(body.get("almacen"))
     if not alm: raise HTTPException(422, "Elige el almacen")
-    ubs, nombre_alm = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")))
+    ubs, nombre_alm = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")), lotes_de(body))
     if not ubs: raise HTTPException(422, "Ese almacen no tiene ubicaciones con existencia" + (" para ese filtro" if body.get("prefijo") else "") + ". Prueba con «incluir ubicaciones vacias».")
     if len(ubs) > MAX_UBICACIONES_CONTEO:
         raise HTTPException(422, f"{nombre_alm} trae {len(ubs)} ubicaciones; el maximo por conteo es {MAX_UBICACIONES_CONTEO}. Afina con un prefijo de ubicacion.")
     nombre = txt(body.get("nombre")) or f"Conteo {nombre_alm} {ahora().strftime('%d/%m/%Y')}"
     bodega = nombre_alm[:40]
     id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
-    alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "") + (", ubicacion generica" if body.get("generica") else "")
+    alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "") + (", ubicacion generica" if body.get("generica") else "") + (f" en {lotes_de(body)} lotes" if body.get("generica") and lotes_de(body) > 1 else "")
     sync = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
     db.add(InvConteo(id=id_, nombre=nombre[:120], alcance=alcance[:250], ciego=body.get("ciego") is not False, estatus="abierto", creado_por=u["email"], fecha=ahora(), sync_base=sync, tipo="ubicacion"))
     for cod, v in sorted(ubs.items()):
         g = grupo_de(cod, bodega)
         if not re.match(r"^[A-Z]+\d?R\d+", cod.upper()) and "/" in v["ubicacion"]:   # sin rack en el codigo: se agrupa por la ruta de la ubicacion en Odoo
             g = (v["ubicacion"].rsplit("/", 1)[0][:60] + " · " + bodega)[:80]
+        if v.get("rango"): g = f"{v['ubicacion'][:40]} · Lote {cod[-1] if cod[-2:-1] == 'L' else cod.rsplit('L', 1)[-1]} ({v['rango'][:30]})"
         db.add(InvConteoUbic(id_conteo=id_, codigo=cod, bodega=bodega, zona="", estado="pendiente", grupo=g[:80], ronda=1))
         for l in v["lineas"].values():
             db.add(InvConteoLinea(id_conteo=id_, codigo=cod, producto=l["producto"], producto_desc=l["descripcion"], esperado=l["cantidad"], contado=None, inesperado=False, veces=0))

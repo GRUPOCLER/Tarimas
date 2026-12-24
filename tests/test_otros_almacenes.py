@@ -76,12 +76,20 @@ async def main():
         chk(m["cuenta"]["ok"] == 1 and m["cuenta"]["pendiente"] == 4, f"cuenta mapa {m['cuenta']}")
         chk(all(i["w"] > 0 and i["h"] > 0 for i in m["items"]), "cuadricula con tamano")
         r = (await c.post(P + "/resumen", json={"almacen": "ALM-MER", "generica": True})).json(); chk(r["ubicaciones"] == 1 and r["piezas"] == 24 and r["productos"] == 5, f"generica {r}")
-        r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis"}); chk(r.status_code == 200, f"conteo generico {r.text[:150]}")
+        r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis"}); chk(r.status_code == 200, f"conteo generico {r.text[:150]}"); gid = r.json()["id"]
         async with AsyncSessionLocal() as s:
             g = (await s.execute(select(M.InvConteoUbic).where(M.InvConteoUbic.id_conteo == r.json()["id"]))).scalars().all(); chk([x.codigo for x in g] == ["ALM-MER/Exis"], f"ubic generica {[x.codigo for x in g]}")
+        r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis", "lotes": 3}); chk(r.status_code == 200, f"lotes {r.text[:150]}")
+        async with AsyncSessionLocal() as s:
+            lid = r.json()["id"]; us = (await s.execute(select(M.InvConteoUbic).where(M.InvConteoUbic.id_conteo == lid))).scalars().all()
+            ls = (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.id_conteo == lid))).scalars().all()
+            chk(len(us) == 3 and len({x.grupo for x in us}) == 3, f"3 lotes {[(x.codigo, x.grupo) for x in us]}")
+            chk(len(ls) == 5 and len({l.producto for l in ls}) == 5 and sum(l.esperado for l in ls) == 24, "productos repartidos sin repetir")
+            chk(sorted(len([l for l in ls if l.codigo == x.codigo]) for x in us) == [1, 2, 2], "reparto parejo")
+        quien.update(rol="admin", sub="adm@x.com")
         # codigos con "/" (ej. MAT-EMP/Existencias) deben abrirse: antes daban "Not Found"
         import urllib.parse as up
-        cid = r.json()["id"]   # conteo generico: su ubicacion es ALM-MER/Exis
+        cid = gid   # conteo generico: su ubicacion es ALM-MER/Exis
         rr = await c.get(f"/api/inventario/conteos/{cid}/ubicacion/" + up.quote("ALM-MER/Exis", safe="")); chk(rr.status_code == 200, f"ubicacion con slash {rr.status_code} {rr.text[:100]}")
         # permisos y Odoo caido
         quien["rol"] = "auditor"; chk((await c.get(P)).status_code == 403 and (await c.post(P + "/conteo", json={"almacen": "ALM-MER"})).status_code == 403, "solo gestor"); quien["rol"] = "admin"
