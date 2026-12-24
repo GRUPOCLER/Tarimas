@@ -44,7 +44,7 @@ def _codigo_unico(cod, usados):
     return c
 
 
-async def _armar(almacen, incluir_vacias, prefijo):
+async def _armar(almacen, incluir_vacias, prefijo, generica=False, nombre_gen=""):
     """Lee Odoo y arma {codigo: {ubicacion, lineas:[...]}} ya con codigos de a lo mucho 40 caracteres y sin repetir."""
     lista = (await almacenes_cache())["lista"]
     if lista and almacen.upper() not in {x["nombre"].upper() for x in lista} | {x["codigo"].upper() for x in lista if x["codigo"]}:
@@ -57,6 +57,20 @@ async def _armar(almacen, incluir_vacias, prefijo):
         raise HTTPException(422, str(e))
     except Exception as e:
         raise HTTPException(502, f"Odoo no respondio ({e.__class__.__name__}: {str(e)[:120]})")
+    if generica:   # almacen sin ubicaciones propias: toda la existencia se cuenta en UNA ubicacion generica (Exis / Stock o su variante)
+        filas = [f for f in d["filas"] if f["codigo"]]
+        if not filas: return {}, cand["nombre"]
+        gen = nombre_gen
+        if not gen:
+            veces = {}
+            for f in filas: veces[f["ubicacion"] or f["codigo"]] = veces.get(f["ubicacion"] or f["codigo"], 0) + 1
+            gen = max(veces, key=veces.get)   # la ubicacion con mas renglones (normalmente la Exis/Stock del almacen)
+        gen = gen[-40:]
+        ubs = {gen: {"ubicacion": gen, "lineas": {}}}
+        for f in filas:
+            ln = ubs[gen]["lineas"].setdefault(f["clave"][:60], {"producto": f["clave"][:60], "descripcion": f["nombre"][:250], "cantidad": 0.0})
+            ln["cantidad"] += f["cantidad"]
+        return ubs, cand["nombre"]
     ubs, usados, por_ubic = {}, set(), {}
     for f in d["filas"]:
         if not f["codigo"] or (prefijo and not f["codigo"].upper().startswith(prefijo)): continue
@@ -77,7 +91,7 @@ async def api_resumen_otro(body: dict, u: dict = Depends(inv_user)):
     exige_gestor(u)
     alm = txt(body.get("almacen"))
     if not alm: raise HTTPException(422, "Elige el almacen")
-    ubs, nombre = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper())
+    ubs, nombre = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")))
     prods = {k for v in ubs.values() for k in v["lineas"]}
     return {"almacen": nombre, "ubicaciones": len(ubs), "con_existencia": sum(1 for v in ubs.values() if v["lineas"]), "productos": len(prods),
             "piezas": round(sum(l["cantidad"] for v in ubs.values() for l in v["lineas"].values()), 2), "maximo": MAX_UBICACIONES_CONTEO,
@@ -90,14 +104,14 @@ async def api_conteo_otro(body: dict, db: AsyncSession = Depends(get_db), u: dic
     exige_gestor(u)
     alm = txt(body.get("almacen"))
     if not alm: raise HTTPException(422, "Elige el almacen")
-    ubs, nombre_alm = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper())
+    ubs, nombre_alm = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper(), bool(body.get("generica")), txt(body.get("ubicacion_generica")))
     if not ubs: raise HTTPException(422, "Ese almacen no tiene ubicaciones con existencia" + (" para ese filtro" if body.get("prefijo") else "") + ". Prueba con «incluir ubicaciones vacias».")
     if len(ubs) > MAX_UBICACIONES_CONTEO:
         raise HTTPException(422, f"{nombre_alm} trae {len(ubs)} ubicaciones; el maximo por conteo es {MAX_UBICACIONES_CONTEO}. Afina con un prefijo de ubicacion.")
     nombre = txt(body.get("nombre")) or f"Conteo {nombre_alm} {ahora().strftime('%d/%m/%Y')}"
     bodega = nombre_alm[:40]
     id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
-    alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "")
+    alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "") + (", ubicacion generica" if body.get("generica") else "")
     sync = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
     db.add(InvConteo(id=id_, nombre=nombre[:120], alcance=alcance[:250], ciego=body.get("ciego") is not False, estatus="abierto", creado_por=u["email"], fecha=ahora(), sync_base=sync, tipo="ubicacion"))
     for cod, v in sorted(ubs.items()):

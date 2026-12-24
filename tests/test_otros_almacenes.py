@@ -75,6 +75,10 @@ async def main():
         chk(len(m["items"]) == 5 and not any(i["c"] == "ADISR1AC01N01" for i in m["items"]), f"mapa {len(m['items'])}")
         chk(m["cuenta"]["ok"] == 1 and m["cuenta"]["pendiente"] == 4, f"cuenta mapa {m['cuenta']}")
         chk(all(i["w"] > 0 and i["h"] > 0 for i in m["items"]), "cuadricula con tamano")
+        r = (await c.post(P + "/resumen", json={"almacen": "ALM-MER", "generica": True})).json(); chk(r["ubicaciones"] == 1 and r["piezas"] == 24 and r["productos"] == 5, f"generica {r}")
+        r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis"}); chk(r.status_code == 200, f"conteo generico {r.text[:150]}")
+        async with AsyncSessionLocal() as s:
+            g = (await s.execute(select(M.InvConteoUbic).where(M.InvConteoUbic.id_conteo == r.json()["id"]))).scalars().all(); chk([x.codigo for x in g] == ["ALM-MER/Exis"], f"ubic generica {[x.codigo for x in g]}")
         # permisos y Odoo caido
         quien["rol"] = "auditor"; chk((await c.get(P)).status_code == 403 and (await c.post(P + "/conteo", json={"almacen": "ALM-MER"})).status_code == 403, "solo gestor"); quien["rol"] = "admin"
         Q["on"] = False; chk((await c.post(P + "/resumen", json={"almacen": "ALM-MER"})).status_code == 502, "Odoo caido"); Q["on"] = True
