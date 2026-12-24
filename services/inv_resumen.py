@@ -97,6 +97,9 @@ async def pulir_con_claude(nombre, analisis, cifras):
     cuerpo = {"conteo": nombre, "analisis": analisis, "cifras": cifras}
     async with httpx.AsyncClient(timeout=90) as c:
         r = await c.post("https://api.anthropic.com/v1/messages", headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                         json={"model": modelo, "max_tokens": 1400, "temperature": 0.2, "system": sistema, "messages": [{"role": "user", "content": json.dumps(cuerpo, ensure_ascii=False)}]})
-    if r.status_code >= 300: raise RuntimeError(f"Claude respondio {r.status_code}")
+                         json={"model": modelo, "max_tokens": 1400, "system": sistema, "messages": [{"role": "user", "content": json.dumps(cuerpo, ensure_ascii=False)}]})
+    if r.status_code >= 300:
+        try: det = (r.json().get("error") or {}).get("message", "")
+        except Exception: det = ""
+        raise RuntimeError(f"Claude respondio {r.status_code}" + (f": {det[:220]}" if det else ""))
     return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text").strip(), modelo
