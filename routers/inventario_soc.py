@@ -2,7 +2,7 @@
 estan marcados cuentan como la sociedad base). Por sociedad: resumen (inventario, faltantes, sobrantes, absoluto, variacion, confiabilidad), compensacion
 (F-CLE-AUD-012), traspasos entre sociedades que explican sobrantes/faltantes (hoja Importes TT) y productos no encontrados en el sistema."""
 import os
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,11 +39,13 @@ async def sociedades_de(db, id_, ids=None):
     else:
         c = await conteo_o_404(db, ids[0]); cs = [c]; ubl = await ubs_de(db, c.id); lins = await lineas_de(db, c.id); nombre = txt(c.nombre)
     ubs = {txt(x.codigo): x for x in ubl}; soc_c = {c.id: txt(c.sociedad) for c in cs}
+    for o in {txt(l.id_origen) for l in lins if txt(l.id_origen)} - set(soc_c):   # conteo consolidado: la sociedad la da el conteo de origen
+        co = await db.get(InvConteo, o); soc_c[o] = txt(co.sociedad) if co else ""
     cat = await cat_otras_un(db); cm = await costos_mapa(db); base = sociedad_base()
     trs = (await db.execute(select(InvTraspasoSoc).where(InvTraspasoSoc.id_conteo.in_([c.id for c in cs])).order_by(InvTraspasoSoc.id))).scalars().all()
     def soc_linea(l):
         u = cat.get(txt(l.producto).upper())
-        return u if u and u != "Sin asignar" else (soc_c.get(txt(l.id_conteo)) or base)
+        return u if u and u != "Sin asignar" else (soc_c.get(txt(l.id_origen) or txt(l.id_conteo)) or base)
     por = {}   # sociedad -> {sku -> acumulados}
     for l in lins:
         cod = txt(l.codigo)
@@ -243,7 +245,7 @@ def hojas_sociedades(wb, hoja, d):
 
 # ───────────────────── CONTEO EXTERNO (contado fuera del sistema: Excel de otra sociedad, etc.) ─────────────────────
 def _h(x):
-    return "".join(c for c in unicodedata.normalize("NFD", txt(x).lower()) if unicodedata.category(c) != "Mn").strip()
+    return " ".join("".join(c for c in unicodedata.normalize("NFD", txt(x).lower()) if unicodedata.category(c) != "Mn").split())
 
 
 COLS = {"clave": ("numero de articulo", "codigo", "clave", "producto", "sku", "articulo"), "desc": ("descripcion", "descripcion del articulo"),
@@ -251,8 +253,8 @@ COLS = {"clave": ("numero de articulo", "codigo", "clave", "producto", "sku", "a
         "ubic": ("ubicacion", "ubicaciones", "primera ubicacion")}
 
 
-def parsea_externo(texto):
-    filas = _tabla(texto)
+def parsea_externo(texto, filas=None):
+    filas = filas if filas is not None else _tabla(texto)
     if not filas: raise HTTPException(422, "Pega la tabla (con encabezados o en orden: clave, sistema, contado, ubicacion)")
     cab = [_h(x) for x in filas[0]]; idx = {}
     for k, nombres in COLS.items():
@@ -261,7 +263,15 @@ def parsea_externo(texto):
         else:
             for i, c in enumerate(cab):
                 if any(n in c for n in nombres) and i not in idx.values(): idx[k] = i; break
-    if "clave" in idx and "contado" in idx: datos = filas[1:]
+    if "clave" in idx and "contado" in idx:
+        datos = filas[1:]
+        # el sistema puede venir en varias columnas (p. ej. «Stock actualizado» y «stock fisico»): se usa la primera de la lista que traiga existencia
+        cands = [cab.index(n) for n in ("stock actualizado", "sistema", "stock sistema", "existencia", "en stock", "stock fisico", "stock", "esperado") if n in cab]
+        def _v(x):
+            try: return float(txt(x).replace(",", "").replace("$", "")) if txt(x) not in ("", "-") else 0.0
+            except ValueError: return 0.0
+        for ci in cands:
+            if any(_v(f[ci]) > 0 for f in datos if ci < len(f)): idx["sistema"] = ci; break
     else:   # sin encabezados: clave, sistema, contado, ubicacion
         idx = {"clave": 0, "sistema": 1, "contado": 2, "ubic": 3}; datos = filas
     def num_(v):
@@ -274,6 +284,7 @@ def parsea_externo(texto):
         if not k: continue
         con, sis = num_(g("contado")), (num_(g("sistema")) if "sistema" in idx else 0.0)
         if con is None or sis is None: malas.append(f"fila {n}: «{k}» tiene una cantidad que no es numero"); continue
+        if con == 0 and sis == 0: continue   # renglones del catalogo sin existencia ni conteo: no aportan nada
         ub = g("ubic")[:40] or "SIN UBICACION"
         o = out.setdefault((ub, k), {"producto": k, "desc": g("desc")[:250], "ubic": ub, "sistema": 0.0, "contado": 0.0}); o["sistema"] += sis; o["contado"] += con
     if malas: raise HTTPException(422, "Revisa estas filas: " + "; ".join(malas[:5]))
@@ -281,16 +292,72 @@ def parsea_externo(texto):
     return list(out.values()), sorted(idx, key=idx.get)
 
 
+def _es_encabezado(f):
+    c = [_h(x) for x in f]
+    return any(x in COLS["clave"] or x == "id. lento mov." for x in c) and any(x in COLS["contado"] for x in c)
+
+
+def filas_de_hoja(ws, max_filas=70000):
+    """Filas de una hoja de Excel desde el encabezado (se busca en las primeras 40 filas: tu Excel trae un bloque de resumen arriba). Devuelve None si no es una hoja de conteo."""
+    buf, ini = [], None
+    for i, r in enumerate(ws.iter_rows(values_only=True)):
+        if ini is None:
+            buf.append(r)
+            if _es_encabezado(r): ini = len(buf) - 1; buf = buf[ini:]
+            elif i >= 40: return None
+            continue
+        buf.append(r)
+        if len(buf) > max_filas: raise HTTPException(422, f"La hoja trae mas de {max_filas:,} renglones")
+    if ini is None: return None
+    return [["" if v is None else v for v in r] for r in buf if any(v is not None for v in r)]
+
+
+async def _libro(archivo):
+    from openpyxl import load_workbook
+    import io
+    datos = await archivo.read()
+    if len(datos) > 40_000_000: raise HTTPException(413, "El archivo pesa mas de 40 MB")
+    try: return load_workbook(io.BytesIO(datos), read_only=True, data_only=True)
+    except Exception: raise HTTPException(422, "No pude abrir el archivo: debe ser un Excel (.xlsx)")
+
+
+@router.post("/conteos-externos/hojas")
+async def api_hojas_externo(archivo: UploadFile = File(...), u: dict = Depends(inv_user)):
+    """Hojas del Excel que parecen una lista de conteo (con clave y contado), con su numero de renglones."""
+    exige_gestor(u); wb = await _libro(archivo); out = []
+    for ws in wb.worksheets:
+        try: f = filas_de_hoja(ws)
+        except HTTPException: f = None
+        if f and len(f) > 1:
+            try: filas, cols = parsea_externo("", f); out.append({"hoja": ws.title, "renglones": len(filas), "columnas": cols})
+            except HTTPException: pass
+    return {"hojas": out}
+
+
+@router.post("/conteos-externos/archivo")
+async def api_externo_archivo(archivo: UploadFile = File(...), hoja: str = Form(...), nombre: str = Form(...), sociedad: str = Form(""), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u); wb = await _libro(archivo)
+    if hoja not in wb.sheetnames: raise HTTPException(422, f"El archivo no tiene la hoja «{hoja}»")
+    f = filas_de_hoja(wb[hoja])
+    if not f: raise HTTPException(422, f"La hoja «{hoja}» no tiene encabezados de conteo (numero de articulo / clave y total fisico / contado)")
+    filas, cols = parsea_externo("", f)
+    return await _crea_externo(db, u, nombre, sociedad, filas, cols)
+
+
 @router.post("/conteos-externos")
 async def api_conteo_externo(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     """body: {nombre, sociedad?, texto: tabla pegada de Excel (clave, descripcion, sistema, contado, ubicacion)}. Crea un conteo CERRADO e independiente con lo ya contado
     fuera del sistema; se consolida con los demas conteos y entra al calculo por sociedad."""
     exige_gestor(u)
-    nombre = txt(body.get("nombre"))[:120]
-    if not nombre: raise HTTPException(422, "Ponle nombre al conteo externo")
     filas, cols = parsea_externo(body.get("texto"))
-    if len(filas) > 60000: raise HTTPException(422, "Maximo 60,000 renglones por conteo externo")
-    soc = txt(body.get("sociedad"))[:60] or None
+    return await _crea_externo(db, u, body.get("nombre"), body.get("sociedad"), filas, cols)
+
+
+async def _crea_externo(db, u, nombre, sociedad, filas, cols):
+    nombre = txt(nombre)[:120]
+    if not nombre: raise HTTPException(422, "Ponle nombre al conteo externo")
+    if len(filas) > 70000: raise HTTPException(422, "Maximo 70,000 renglones por conteo externo")
+    soc = txt(sociedad)[:60] or None
     id_ = "EXT-" + uuid.uuid4().hex[:8].upper(); t = ahora()
     db.add(InvConteo(id=id_, nombre=nombre, alcance=f"Conteo externo ({soc or sociedad_base()})"[:250], ciego=False, estatus="cerrado", creado_por=u["email"], fecha=t, cerrado_por=u["email"], fecha_cierre=t, tipo="externo", sociedad=soc))
     codigos = {}

@@ -411,7 +411,7 @@ async def progreso(db, id_):
 def ser_conteo(c, prog):
     return {"id": c.id, "nombre": txt(c.nombre), "alcance": txt(c.alcance), "ciego": bool(c.ciego), "estatus": txt(c.estatus), "creado_por": txt(c.creado_por),
             "fecha": iso(c.fecha), "cerrado_por": txt(c.cerrado_por), "fecha_cierre": iso(c.fecha_cierre), "tipo": txt(c.tipo) or "ubicacion",
-            "productos": txt(c.productos), "progreso": prog, "sociedad": txt(c.sociedad), "oculto": bool(c.oculto), "oculto_por": txt(c.oculto_por), "oculto_fecha": iso(c.oculto_fecha), "oculto_motivo": txt(c.oculto_motivo)}
+            "productos": txt(c.productos), "progreso": prog, "sociedad": txt(c.sociedad), "origenes": txt(c.origenes), "oculto": bool(c.oculto), "oculto_por": txt(c.oculto_por), "oculto_fecha": iso(c.oculto_fecha), "oculto_motivo": txt(c.oculto_motivo)}
 
 
 async def pausas_de(db, id_):
@@ -489,7 +489,7 @@ async def api_listar_conteos(ocultos: bool = False, db: AsyncSession = Depends(g
             pausa_ab[p.id_conteo] = {"inicio": iso(p.inicio), "pausado_por": txt(p.pausado_por), "motivo": txt(p.motivo)}
     out = []
     for c in todos:
-        if not (es_gestor(u) or c.estatus in ("abierto", "pausado")):
+        if not (es_gestor(u) or (c.estatus in ("abierto", "pausado") and not txt(c.origenes))):
             continue
         t, h = tot.get(c.id, 0), ok.get(c.id, 0)
         o = ser_conteo(c, {"ubicaciones": t, "contadas": h, "pendientes": t - h, "pct": r1(h * 100 / t) if t else 0})

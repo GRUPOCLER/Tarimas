@@ -12,7 +12,7 @@ from routers.inventario_fin import calcular_final
 from routers.inventario_xlsx import _hoja
 from services import inv_resumen as RS
 from services import inv_dictamen as DIC
-from services.inv_core import txt
+from services.inv_core import ahora, txt
 
 router = APIRouter()
 MON = '#,##0.00'
@@ -97,3 +97,47 @@ async def api_cons_dictamen(ids: str, unidad: str = "", ubicacion: str = "", ciu
     r = await _final(db, ids)
     return Response(DIC.generar(r, {"unidad": unidad, "ubicacion": ubicacion, "ciudad": ciudad, "auditado": auditado}),
                     media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document", headers={"Content-Disposition": 'attachment; filename="consolidado_dictamen.docx"'})
+
+
+@router.post("/consolidado/crear")
+async def api_crear_consolidado(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Junta varios conteos en UN conteo consolidado real (copia de lo contado). En el se puede hacer todo lo de un conteo normal: revisar capturas, reconteos,
+    comprometido, reconteo externo, movimientos de Odoo, reporte final, informes y sociedades. Los conteos originales no se tocan."""
+    import uuid
+    from sqlalchemy import select
+    from models.models import InvConteo, InvConteoLinea, InvConteoRonda, InvConteoUbic, InvIncidencia
+    from routers.inventario_fin import _union_conteos
+    from routers.inventario import log, ser_conteo, progreso
+    exige_gestor(u)
+    ids = _ids(",".join(body.get("ids") or [])); aviso = []
+    pseudo, cs, ubl, lins, incs = await _union_conteos(db, ids, aviso)
+    if any(txt(c.origenes) for c in cs): raise HTTPException(422, "Un conteo consolidado no se puede volver a consolidar: elige los conteos originales")
+    nuevo = "CON-" + uuid.uuid4().hex[:8].upper()
+    nombre = txt(body.get("nombre"))[:120] or ("Consolidado " + " + ".join(txt(c.nombre) or c.id for c in cs))[:120]
+    sb = [c.sync_base for c in cs if c.sync_base]
+    db.add(InvConteo(id=nuevo, nombre=nombre, alcance=("Consolidado de " + ", ".join(c.id for c in cs))[:250], ciego=False, estatus="abierto", creado_por=u["email"], fecha=min((c.fecha for c in cs if c.fecha), default=ahora()),
+                     tipo="ubicacion", sync_base=min(sb) if sb else None, origenes=",".join(c.id for c in cs)))
+    dueno = {}
+    for x in ubl:
+        db.add(InvConteoUbic(id_conteo=nuevo, codigo=x.codigo, bodega=x.bodega, zona=x.zona, estado=x.estado, contada_por=x.contada_por, fecha_conteo=x.fecha_conteo, nota=x.nota, grupo=x.grupo,
+                             asignado_a=None, ronda=x.ronda, modo_reco=x.modo_reco)); dueno[txt(x.codigo)] = txt(x.id_conteo)
+    for l in lins:
+        db.add(InvConteoLinea(id_conteo=nuevo, codigo=l.codigo, producto=l.producto, producto_desc=l.producto_desc, esperado=l.esperado, contado=l.contado, inesperado=l.inesperado, veces=l.veces,
+                              contado_por=l.contado_por, fecha_conteo=l.fecha_conteo, origen=l.origen, id_origen=l.id_conteo))
+    nr = 0
+    for c in cs:   # las rondas de reconteo viajan con su ubicacion
+        for r in (await db.execute(select(InvConteoRonda).where(InvConteoRonda.id_conteo == c.id))).scalars():
+            if dueno.get(txt(r.codigo)) != c.id: continue
+            db.add(InvConteoRonda(id_conteo=nuevo, ronda=r.ronda, codigo=r.codigo, producto=r.producto, contado=r.contado, contado_por=r.contado_por, fecha_conteo=r.fecha_conteo, nota=r.nota,
+                                  anulada=r.anulada, anulada_por=r.anulada_por, fecha_anulacion=r.fecha_anulacion, motivo_anulacion=r.motivo_anulacion)); nr += 1
+    ni = 0
+    for r in incs:
+        if not txt(r.id_conteo): continue
+        db.add(InvIncidencia(id="INC-" + uuid.uuid4().hex[:8].upper(), id_conteo=nuevo, fecha=r.fecha, reportado_por=r.reportado_por, codigo=r.codigo, producto=r.producto, producto_desc=r.producto_desc, tipo=r.tipo,
+                             cantidad=r.cantidad, detalle=r.detalle, evidencia=r.evidencia, estado=r.estado, resuelta_por=r.resuelta_por, fecha_resolucion=r.fecha_resolucion, nota_resolucion=r.nota_resolucion,
+                             auditor=r.auditor, impacto=r.impacto, accion=r.accion, almacen_virtual=r.almacen_virtual, validacion_odoo=r.validacion_odoo, odoo_cantidad=r.odoo_cantidad,
+                             odoo_reservado=r.odoo_reservado, odoo_fecha=r.odoo_fecha)); ni += 1
+    await log(db, u["email"], "CONTEO_CONSOLIDADO", f"{nuevo} {nombre}: {', '.join(c.id for c in cs)} ({len(ubl)} ubicaciones, {len(lins)} renglones, {nr} rondas, {ni} incidencias)")
+    await db.commit()
+    c = await db.get(InvConteo, nuevo)
+    return {**ser_conteo(c, await progreso(db, nuevo)), "avisos": aviso}

@@ -547,6 +547,7 @@ class InvConteo(Base):
     resumen      = Column(Text)    # foto de cifras al cierre (JSON)
     firmas       = Column(Text)    # JSON [{nombre, cargo}]
     sync_base    = Column(DateTime)  # sincronizacion de Odoo de la que salio lo esperado
+    origenes     = Column(Text)         # conteo consolidado: ids de los conteos que se juntaron (separados por coma)
     sociedad     = Column(String(60))   # sociedad dueña de la mercancia de este conteo (si el producto no tiene otra marcada)
     oculto       = Column(Boolean, default=False)   # conteo no valido: no se muestra en las listas, pero NO se borra
     oculto_por   = Column(String(120))
@@ -585,6 +586,7 @@ class InvConteoLinea(Base):
     contado_por   = Column(String(50))
     fecha_conteo  = Column(DateTime)
     origen        = Column(String(80))
+    id_origen     = Column(String(20))   # en un conteo consolidado: el conteo del que salio este renglon
 
 
 class InvConteoRonda(Base):

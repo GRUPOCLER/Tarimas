@@ -24,7 +24,8 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS odoo_fecha TIMESTAMP"))
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS pasada_fecha TIMESTAMP"))
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS pasada_por VARCHAR(120)"))
-        for ddl in ("sociedad VARCHAR(60)", "oculto BOOLEAN DEFAULT FALSE", "oculto_por VARCHAR(120)", "oculto_fecha TIMESTAMP", "oculto_motivo VARCHAR(300)"):
+        await conn.execute(text("ALTER TABLE inv_conteo_lineas ADD COLUMN IF NOT EXISTS id_origen VARCHAR(20)"))
+        for ddl in ("origenes TEXT", "sociedad VARCHAR(60)", "oculto BOOLEAN DEFAULT FALSE", "oculto_por VARCHAR(120)", "oculto_fecha TIMESTAMP", "oculto_motivo VARCHAR(300)"):
             await conn.execute(text("ALTER TABLE inv_conteos ADD COLUMN IF NOT EXISTS " + ddl))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS valores_hoja TEXT"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS linea VARCHAR(12)"))
