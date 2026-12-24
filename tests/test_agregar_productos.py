@@ -1,0 +1,68 @@
+"""Agregar productos no contados al inicio (incidencia). Uso: DATABASE_URL=postgresql://postgres@127.0.0.1:5544/tar_t python tests/test_agregar_productos.py"""
+import os, sys, asyncio, datetime as dt
+os.environ.setdefault("DATABASE_URL", "postgresql://postgres@127.0.0.1:5544/tar_t")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import httpx
+from fastapi import FastAPI
+from sqlalchemy import select
+from database import engine, Base, AsyncSessionLocal
+import models.models as M
+from routers import inventario, inventario_fin, inventario_agr, inventario_hist
+from services.permisos import usuario_actual
+
+app = FastAPI()
+for r in (inventario.router, inventario_fin.router, inventario_agr.router, inventario_hist.router): app.include_router(r, prefix="/api/inventario")
+quien = {"rol": "auditor", "sub": "aud1@x.com"}
+async def fake(): return {"sub": quien["sub"], "rol": "usuario", "modulos": {"inventario": quien["rol"]}}
+app.dependency_overrides[usuario_actual] = fake
+FALLAS = []
+def chk(ok, msg):
+    if not ok: FALLAS.append(msg); print("FALLA:", msg)
+T = dt.datetime(2026, 12, 22, 10, 0)
+URL = "/api/inventario/conteos/C1/incidencias/agregar-productos"
+
+async def main():
+    async with engine.begin() as c:
+        await c.run_sync(Base.metadata.drop_all); await c.run_sync(Base.metadata.create_all)
+    async with AsyncSessionLocal() as s:
+        s.add(M.InvConteo(id="C1", nombre="N1", alcance="n", ciego=True, estatus="abierto", creado_por="admin", fecha=T, tipo="ubicacion"))
+        for cod, est in (("U1", "contada"), ("U2", "pendiente"), ("U3", "reconteo")): s.add(M.InvConteoUbic(id_conteo="C1", codigo=cod, bodega="B", zona="ORO", estado=est, contada_por="otro@x.com", fecha_conteo=T, ronda=2 if est == "reconteo" else 1))
+        s.add(M.InvConteoLinea(id_conteo="C1", codigo="U1", producto="HKEM3", producto_desc="HK", esperado=10, contado=10, contado_por="otro@x.com", fecha_conteo=T, veces=1))
+        s.add(M.InvExistencia(codigo="U1", producto="HKEM3", cantidad=10)); s.add(M.InvExistencia(codigo="U9", producto="NUEVO1", cantidad=1)); s.add(M.InvCosto(producto="OTRO2", costo=5))
+        await s.commit()
+    tr = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=tr, base_url="http://t") as c:
+        r = await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "NUEVO1", "cantidad": 4}, {"producto": "otro2", "cantidad": 2}, {"producto": "nuevo1", "cantidad": 1}], "detalle": "estaban atras"})
+        chk(r.status_code == 200 and r.json()["agregados"] == 2 and len(r.json()["incidencias"]) == 2, f"agregar {r.status_code} {r.text[:200]}")
+        async with AsyncSessionLocal() as s:
+            ls = {l.producto: l for l in (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.codigo == "U1"))).scalars().all()}
+            chk(ls["NUEVO1"].contado == 5 and ls["NUEVO1"].inesperado and ls["NUEVO1"].contado_por == "aud1@x.com", f"linea NUEVO1 {ls.get('NUEVO1') and ls['NUEVO1'].contado}")
+            chk("OTRO2" in ls and ls["OTRO2"].contado == 2, f"linea OTRO2 con clave del catalogo {list(ls)}")
+            chk(ls["HKEM3"].contado == 10, "no toca lo ya contado")
+            inc = (await s.execute(select(M.InvIncidencia))).scalars().all()
+            chk(len(inc) == 2 and all(i.tipo == "productos_agregados" and i.codigo == "U1" for i in inc), "incidencias")
+        # producto que ya tiene cuenta: pide confirmar, luego suma
+        r = await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "hkem3", "cantidad": 3}]}); chk(r.status_code == 409 and r.text.find("CONFIRMAR:") >= 0, f"confirma suma {r.status_code}")
+        r = await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "hkem3", "cantidad": 3}], "confirmar": True}); chk(r.status_code == 200, f"suma {r.text[:150]}")
+        async with AsyncSessionLocal() as s:
+            l = (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.producto == "HKEM3"))).scalar_one(); chk(l.contado == 13, f"suma 13 {l.contado}")
+        # clave desconocida: pide confirmar
+        r = await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "XYZ999", "cantidad": 1}]}); chk(r.status_code == 409 and "CONFIRMAR" in r.text, f"clave desconocida {r.status_code}")
+        # validaciones
+        chk((await c.post(URL, json={"codigo": "U2", "productos": [{"producto": "A", "cantidad": 1}], "confirmar": True})).status_code == 409, "pendiente rechazada")
+        chk((await c.post(URL, json={"codigo": "U3", "productos": [{"producto": "A", "cantidad": 1}], "confirmar": True})).status_code == 409, "reconteo rechazada")
+        chk((await c.post(URL, json={"codigo": "NOEXISTE", "productos": [{"producto": "A", "cantidad": 1}]})).status_code == 404, "ubicacion ajena")
+        chk((await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "A", "cantidad": 0}]})).status_code == 422, "cantidad 0")
+        chk((await c.post(URL, json={"codigo": "U1", "productos": []})).status_code == 422, "lista vacia")
+        r = await c.post("/api/inventario/conteos/C1/incidencias", json={"tipo": "productos_agregados", "codigo": "U1", "producto": "A", "cantidad": 1}); chk(r.status_code == 422, "no por el alta normal")
+        quien["rol"] = "operador"; chk((await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "A", "cantidad": 1}], "confirmar": True})).status_code == 403, "operador sin permiso"); quien["rol"] = "auditor"
+        # historial y listado de incidencias del auditor
+        quien["rol"] = "admin"; quien["sub"] = "adm@x.com"
+        H = (await c.get("/api/inventario/conteos/C1/historial")).json(); chk(any(x["accion"] == "AGREGA_PRODUCTOS" for x in H["filas"]), "historial")
+        L = (await c.get("/api/inventario/conteos/C1/incidencias")).json(); chk(sum(1 for i in L if i["tipo"] == "productos_agregados") == 3, f"lista incidencias {len(L)}")
+        # conteo cerrado
+        async with AsyncSessionLocal() as s:
+            cc = await s.get(M.InvConteo, "C1"); cc.estatus = "cerrado"; await s.commit()
+        chk((await c.post(URL, json={"codigo": "U1", "productos": [{"producto": "A", "cantidad": 1}], "confirmar": True})).status_code == 409, "cerrado")
+    print("FALLAS:", FALLAS or "ninguna")
+asyncio.run(main())

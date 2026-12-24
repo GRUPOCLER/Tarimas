@@ -10,7 +10,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import syg_compras, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
+from routers import syg_compras, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -268,6 +268,7 @@ app.include_router(inventario_cons.router, prefix="/api/inventario", tags=["inve
 app.include_router(inventario_resp.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(inventario_hist.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(inventario_desemp.router, prefix="/api/inventario", tags=["inventario"])
+app.include_router(inventario_agr.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(mov_odoo.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(acomodo.router, prefix="/api/acomodo", tags=["acomodo"])
 app.include_router(recepcion.router, prefix="/api/recepcion", tags=["recepcion"])
