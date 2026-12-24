@@ -10,7 +10,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import syg_compras, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
+from routers import syg_compras, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -24,7 +24,7 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS odoo_fecha TIMESTAMP"))
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS pasada_fecha TIMESTAMP"))
         await conn.execute(text("ALTER TABLE inv_incidencias ADD COLUMN IF NOT EXISTS pasada_por VARCHAR(120)"))
-        for ddl in ("oculto BOOLEAN DEFAULT FALSE", "oculto_por VARCHAR(120)", "oculto_fecha TIMESTAMP", "oculto_motivo VARCHAR(300)"):
+        for ddl in ("sociedad VARCHAR(60)", "oculto BOOLEAN DEFAULT FALSE", "oculto_por VARCHAR(120)", "oculto_fecha TIMESTAMP", "oculto_motivo VARCHAR(300)"):
             await conn.execute(text("ALTER TABLE inv_conteos ADD COLUMN IF NOT EXISTS " + ddl))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS valores_hoja TEXT"))
         await conn.execute(text("ALTER TABLE catalogo ADD COLUMN IF NOT EXISTS linea VARCHAR(12)"))
@@ -279,6 +279,7 @@ app.include_router(inventario_hist.router, prefix="/api/inventario", tags=["inve
 app.include_router(inventario_desemp.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(inventario_agr.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(inventario_otros.router, prefix="/api/inventario", tags=["inventario"])
+app.include_router(inventario_soc.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(mov_odoo.router, prefix="/api/inventario", tags=["inventario"])
 app.include_router(acomodo.router, prefix="/api/acomodo", tags=["acomodo"])
 app.include_router(recepcion.router, prefix="/api/recepcion", tags=["recepcion"])

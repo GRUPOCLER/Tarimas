@@ -411,7 +411,7 @@ async def progreso(db, id_):
 def ser_conteo(c, prog):
     return {"id": c.id, "nombre": txt(c.nombre), "alcance": txt(c.alcance), "ciego": bool(c.ciego), "estatus": txt(c.estatus), "creado_por": txt(c.creado_por),
             "fecha": iso(c.fecha), "cerrado_por": txt(c.cerrado_por), "fecha_cierre": iso(c.fecha_cierre), "tipo": txt(c.tipo) or "ubicacion",
-            "productos": txt(c.productos), "progreso": prog, "oculto": bool(c.oculto), "oculto_por": txt(c.oculto_por), "oculto_fecha": iso(c.oculto_fecha), "oculto_motivo": txt(c.oculto_motivo)}
+            "productos": txt(c.productos), "progreso": prog, "sociedad": txt(c.sociedad), "oculto": bool(c.oculto), "oculto_por": txt(c.oculto_por), "oculto_fecha": iso(c.oculto_fecha), "oculto_motivo": txt(c.oculto_motivo)}
 
 
 async def pausas_de(db, id_):

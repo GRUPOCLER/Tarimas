@@ -82,6 +82,11 @@ async def api_cons_xlsx(ids: str, db: AsyncSession = Depends(get_db), u: dict = 
         _hoja(wb, tit, [tit.split()[1].capitalize(), "Productos", "Con diferencia", "Sistema", "Contado", "Diferencia", "Faltante", "Sobrante", "Compensado", "Faltante neto", "Sobrante neto"],
               [[x.get("nombre"), x.get("productos"), x.get("con_diferencia"), x.get("sistema"), x.get("contado"), x.get("diferencia"), x.get("faltante"), x.get("sobrante"), x.get("compensado"),
                 x.get("faltante_neto"), x.get("sobrante_neto")] for x in (cl.get(key) or [])])
+    try:
+        from routers.inventario_soc import sociedades_de, hojas_sociedades, ids_de
+        li = ids_de(ids); hojas_sociedades(wb, _hoja, await sociedades_de(db, li[0], li))
+    except Exception:
+        pass
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="consolidado_inventario.xlsx"'})
 

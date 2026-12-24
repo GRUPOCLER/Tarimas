@@ -152,6 +152,11 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
                   [[x["almacen_virtual"], x["codigo"], x["producto"], x["descripcion"], x["cantidad"], x["costo"] or None, x["valor"], x["detalle"], x["reportado_por"], x["fecha"], x["estado"], ETQ_VAL.get(x["validacion_odoo"], "Sin validar"), x["odoo_cantidad"], x["odoo_reservado"], x["odoo_fecha"]] for x in vf["filas"]], {6: MON, 7: MON})
     except Exception:
         pass
+    try:
+        from routers.inventario_soc import sociedades_de, hojas_sociedades
+        hojas_sociedades(wb, _hoja, await sociedades_de(db, id_))
+    except Exception:
+        pass
     _hoja(wb, "Pausas", ["Inicio", "Fin", "Minutos", "Motivo"], [[p.get("inicio"), p.get("fin"), p.get("minutos"), p.get("motivo")] for p in pausas])
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

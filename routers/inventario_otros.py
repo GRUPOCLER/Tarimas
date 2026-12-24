@@ -125,7 +125,7 @@ async def api_conteo_otro(body: dict, db: AsyncSession = Depends(get_db), u: dic
     id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
     alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "") + (", ubicacion generica" if body.get("generica") else "") + (f" en {lotes_de(body)} lotes" if body.get("generica") and lotes_de(body) > 1 else "")
     sync = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
-    db.add(InvConteo(id=id_, nombre=nombre[:120], alcance=alcance[:250], ciego=body.get("ciego") is not False, estatus="abierto", creado_por=u["email"], fecha=ahora(), sync_base=sync, tipo="ubicacion"))
+    db.add(InvConteo(id=id_, nombre=nombre[:120], alcance=alcance[:250], ciego=body.get("ciego") is not False, estatus="abierto", creado_por=u["email"], fecha=ahora(), sync_base=sync, tipo="ubicacion", sociedad=txt(body.get("sociedad"))[:60] or None))
     for cod, v in sorted(ubs.items()):
         g = grupo_de(cod, bodega)
         if not re.match(r"^[A-Z]+\d?R\d+", cod.upper()) and "/" in v["ubicacion"]:   # sin rack en el codigo: se agrupa por la ruta de la ubicacion en Odoo

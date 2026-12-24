@@ -547,6 +547,7 @@ class InvConteo(Base):
     resumen      = Column(Text)    # foto de cifras al cierre (JSON)
     firmas       = Column(Text)    # JSON [{nombre, cargo}]
     sync_base    = Column(DateTime)  # sincronizacion de Odoo de la que salio lo esperado
+    sociedad     = Column(String(60))   # sociedad dueña de la mercancia de este conteo (si el producto no tiene otra marcada)
     oculto       = Column(Boolean, default=False)   # conteo no valido: no se muestra en las listas, pero NO se borra
     oculto_por   = Column(String(120))
     oculto_fecha = Column(DateTime)
@@ -641,6 +642,21 @@ class InvIncidencia(Base):
     odoo_fecha       = Column(DateTime)
     pasada_fecha     = Column(DateTime)   # cuando un sobrante registrado como incidencia se paso al conteo
     pasada_por       = Column(String(120))
+
+
+class InvTraspasoSoc(Base):
+    """Traspasos entre sociedades que explican un sobrante (entrada) o un faltante (salida) de una sociedad en un conteo (hoja Importes TT)."""
+    __tablename__ = "inv_traspasos_soc"
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    id_conteo  = Column(String(20), index=True, nullable=False)
+    sociedad   = Column(String(60))      # la sociedad cuyo sobrante/faltante explica
+    tipo       = Column(String(8))       # entrada | salida
+    producto   = Column(String(60))
+    cantidad   = Column(Float, default=0)
+    folio      = Column(String(60))
+    nota       = Column(String(250))
+    creado_por = Column(String(120))
+    fecha      = Column(DateTime)
 
 
 class InvCosto(Base):
