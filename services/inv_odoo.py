@@ -299,14 +299,49 @@ async def catalogo_almacenes():
     return sorted(out, key=lambda a: (not a["activo"], a["nombre"].upper()))
 
 
-async def _dominio_almacen(almacen):
-    """Dominio de stock.quant para 'todo lo que hay en ese almacen': por stock.warehouse o, si es una ubicacion raiz, por sus hijas."""
+async def _resuelve_almacen(almacen):
+    """('almacen', id) si es un stock.warehouse (por nombre o codigo) o ('ubicacion', id) si es una ubicacion raiz."""
     alm = (almacen or "").strip()
     ws = await rpc("stock.warehouse", "search_read", [[["active", "in", [True, False]], "|", ["name", "=", alm], ["code", "=", alm]]], {"fields": ["name"], "limit": 1})
-    if ws: return [["location_id.usage", "=", "internal"], ["location_id.warehouse_id", "=", ws[0]["id"]]]
+    if ws: return "almacen", ws[0]["id"]
     ls = await rpc("stock.location", "search_read", [[["active", "in", [True, False]], "|", ["complete_name", "=", alm], ["name", "=", alm]]], {"fields": ["name"], "limit": 1})
-    if ls: return [["location_id.usage", "=", "internal"], ["location_id", "child_of", ls[0]["id"]]]
+    if ls: return "ubicacion", ls[0]["id"]
     raise ValueError(f"Odoo no tiene el almacen «{alm}»")
+
+
+async def _dominio_almacen(almacen, prefijo="location_id."):
+    """Dominio 'todo lo que hay en ese almacen' (ubicaciones internas). prefijo: 'location_id.' en stock.quant, '' en stock.location."""
+    tipo, wid = await _resuelve_almacen(almacen)
+    if tipo == "almacen": return [[prefijo + "usage", "=", "internal"], [prefijo + "warehouse_id", "=", wid]]
+    return [[prefijo + "usage", "=", "internal"], [prefijo[:-1] if prefijo else "id", "child_of", wid]]
+
+
+async def existencias_almacen(almacen, incluir_vacias=False):
+    """Solo lectura. Existencias de un almacen de Odoo para armar un conteo: [{codigo, ubicacion, clave, nombre, cantidad, reservado}] y, si se pide,
+    las ubicaciones internas sin existencia. El codigo de la ubicacion es su codigo de barras o, si no tiene, su nombre completo."""
+    dom = await _dominio_almacen(almacen) + [["quantity", ">", 0]] + filtro_producto("product_id.")
+    quants = await _leer_paginado("stock.quant", dom, ["product_id", "location_id", "quantity", "reserved_quantity"])
+    loc_ids = sorted({q["location_id"][0] for q in quants if q.get("location_id")})
+    prod_ids = sorted({q["product_id"][0] for q in quants if q.get("product_id")})
+    locs, prods = {}, {}
+    for t in _trozos(loc_ids, 500):
+        for l in await rpc("stock.location", "search_read", [[["id", "in", t]]], {"fields": ["barcode", "complete_name"]}):
+            locs[l["id"]] = ((l.get("barcode") or "").strip(), (l.get("complete_name") or "").strip())
+    for t in _trozos(prod_ids, 500):
+        for p in await rpc("product.product", "search_read", [[["id", "in", t]]], {"fields": ["default_code", "name"]}):
+            prods[p["id"]] = (p.get("default_code") or "", p.get("name") or "")
+    filas = []
+    for q in quants:
+        bc, nom = locs.get(q["location_id"][0], ("", ""))
+        p = prods.get(q["product_id"][0]) or clave_nombre(q["product_id"][1])
+        filas.append({"codigo": bc or nom, "ubicacion": nom, "clave": p[0] or p[1], "nombre": p[1], "cantidad": q.get("quantity") or 0, "reservado": q.get("reserved_quantity") or 0})
+    vacias = []
+    if incluir_vacias:
+        con = {f["codigo"] for f in filas}
+        for l in await _leer_paginado("stock.location", await _dominio_almacen(almacen, ""), ["barcode", "complete_name"]):
+            cod = ((l.get("barcode") or "").strip() or (l.get("complete_name") or "").strip())
+            if cod and cod not in con: vacias.append({"codigo": cod, "ubicacion": (l.get("complete_name") or "").strip()})
+    return {"filas": filas, "vacias": vacias}
 
 
 async def existencia_en_almacen(almacen, claves):

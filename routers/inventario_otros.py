@@ -1,0 +1,112 @@
+"""Inventario: conteo de los almacenes que NO son PT. Las existencias y las ubicaciones se leen directo de Odoo (solo lectura) para el almacen elegido;
+no dependen del plano de PT ni de la sincronizacion general. El conteo que resulta es un conteo normal (captura, reconteo, reportes, firmas)."""
+import os
+import re
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_db
+from models.models import InvConteo, InvConteoLinea, InvConteoUbic, InvSync
+from routers.inventario import inv_user, exige_gestor, log, ser_conteo, progreso
+from routers.inventario_agr import almacenes_cache
+from services import inv_odoo as O
+from services.inv_core import MAX_UBICACIONES_CONTEO, ahora, grupo_de, txt
+
+router = APIRouter()
+
+
+def nombres_pt():
+    """Nombres o codigos que identifican a PT (se excluye de este menu). INV_ALMACEN_PT=ALM-PT,ALMACEN PASO DEL TORO (separados por coma)."""
+    return {x.strip().upper() for x in re.split(r"[;,|]", os.getenv("INV_ALMACEN_PT", "ALM-PT")) if x.strip()}
+
+
+def es_pt(a):
+    n, c = txt(a.get("nombre")).upper(), txt(a.get("codigo")).upper()
+    return n in nombres_pt() or c in nombres_pt() or "PASO DEL TORO" in n
+
+
+@router.get("/otros-almacenes")
+async def api_otros_almacenes(refrescar: bool = False, u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    a = await almacenes_cache(refrescar)
+    lista = [x for x in a["lista"] if x["tipo"] == "almacen" and x.get("activo", True) and not es_pt(x)]
+    return {"almacenes": lista, "excluidos": sorted(nombres_pt()), "aviso": "" if a["lista"] else "No se pudo leer el catalogo de almacenes de Odoo" + (f" ({a['error']})" if a["error"] else "") + "."}
+
+
+def _codigo_unico(cod, usados):
+    c = cod[-40:] if len(cod) > 40 else cod
+    base, n = c, 1
+    while c in usados:
+        n += 1; suf = f"~{n}"; c = base[:40 - len(suf)] + suf
+    usados.add(c)
+    return c
+
+
+async def _armar(almacen, incluir_vacias, prefijo):
+    """Lee Odoo y arma {codigo: {ubicacion, lineas:[...]}} ya con codigos de a lo mucho 40 caracteres y sin repetir."""
+    lista = (await almacenes_cache())["lista"]
+    if lista and almacen.upper() not in {x["nombre"].upper() for x in lista} | {x["codigo"].upper() for x in lista if x["codigo"]}:
+        raise HTTPException(422, f"«{almacen}» no esta en el catalogo de almacenes de Odoo")
+    cand = next((x for x in lista if almacen.upper() in (x["nombre"].upper(), x["codigo"].upper())), {"nombre": almacen, "codigo": ""})
+    if es_pt(cand): raise HTTPException(422, "Ese es PT: los conteos de PT se crean desde «Nuevo conteo»")
+    try:
+        d = await O.existencias_almacen(almacen, incluir_vacias)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Odoo no respondio ({e.__class__.__name__}: {str(e)[:120]})")
+    ubs, usados, por_ubic = {}, set(), {}
+    for f in d["filas"]:
+        if not f["codigo"] or (prefijo and not f["codigo"].upper().startswith(prefijo)): continue
+        k = por_ubic.get(f["codigo"])
+        if k is None:
+            k = por_ubic[f["codigo"]] = _codigo_unico(f["codigo"], usados); ubs[k] = {"ubicacion": f["ubicacion"] or f["codigo"], "lineas": {}}
+        ln = ubs[k]["lineas"].setdefault(f["clave"][:60], {"producto": f["clave"][:60], "descripcion": f["nombre"][:250], "cantidad": 0.0})
+        ln["cantidad"] += f["cantidad"]
+    for v in d["vacias"]:
+        if not v["codigo"] or (prefijo and not v["codigo"].upper().startswith(prefijo)): continue
+        if v["codigo"] in por_ubic: continue
+        por_ubic[v["codigo"]] = _codigo_unico(v["codigo"], usados); ubs[por_ubic[v["codigo"]]] = {"ubicacion": v["ubicacion"] or v["codigo"], "lineas": {}}
+    return ubs, cand["nombre"]
+
+
+@router.post("/otros-almacenes/resumen")
+async def api_resumen_otro(body: dict, u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    alm = txt(body.get("almacen"))
+    if not alm: raise HTTPException(422, "Elige el almacen")
+    ubs, nombre = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper())
+    prods = {k for v in ubs.values() for k in v["lineas"]}
+    return {"almacen": nombre, "ubicaciones": len(ubs), "con_existencia": sum(1 for v in ubs.values() if v["lineas"]), "productos": len(prods),
+            "piezas": round(sum(l["cantidad"] for v in ubs.values() for l in v["lineas"].values()), 2), "maximo": MAX_UBICACIONES_CONTEO,
+            "ejemplos": [{"codigo": k, "ubicacion": v["ubicacion"], "productos": len(v["lineas"])} for k, v in list(ubs.items())[:8]]}
+
+
+@router.post("/otros-almacenes/conteo")
+async def api_conteo_otro(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """body: {almacen, nombre?, ciego?, incluir_vacias?, prefijo?}"""
+    exige_gestor(u)
+    alm = txt(body.get("almacen"))
+    if not alm: raise HTTPException(422, "Elige el almacen")
+    ubs, nombre_alm = await _armar(alm, bool(body.get("incluir_vacias")), txt(body.get("prefijo")).upper())
+    if not ubs: raise HTTPException(422, "Ese almacen no tiene ubicaciones con existencia" + (" para ese filtro" if body.get("prefijo") else "") + ". Prueba con «incluir ubicaciones vacias».")
+    if len(ubs) > MAX_UBICACIONES_CONTEO:
+        raise HTTPException(422, f"{nombre_alm} trae {len(ubs)} ubicaciones; el maximo por conteo es {MAX_UBICACIONES_CONTEO}. Afina con un prefijo de ubicacion.")
+    nombre = txt(body.get("nombre")) or f"Conteo {nombre_alm} {ahora().strftime('%d/%m/%Y')}"
+    bodega = nombre_alm[:40]
+    id_ = "CNT-" + uuid.uuid4().hex[:8].upper()
+    alcance = f"Almacen {nombre_alm} (otro almacen)" + (f", prefijo {txt(body.get('prefijo')).upper()}" if txt(body.get("prefijo")) else "") + (", incluye ubicaciones vacias" if body.get("incluir_vacias") else "")
+    sync = (await db.execute(select(InvSync.fecha).order_by(InvSync.id.desc()).limit(1))).scalar_one_or_none()
+    db.add(InvConteo(id=id_, nombre=nombre[:120], alcance=alcance[:250], ciego=body.get("ciego") is not False, estatus="abierto", creado_por=u["email"], fecha=ahora(), sync_base=sync, tipo="ubicacion"))
+    for cod, v in sorted(ubs.items()):
+        g = grupo_de(cod, bodega)
+        if not re.match(r"^[A-Z]+\d?R\d+", cod.upper()) and "/" in v["ubicacion"]:   # sin rack en el codigo: se agrupa por la ruta de la ubicacion en Odoo
+            g = (v["ubicacion"].rsplit("/", 1)[0][:60] + " · " + bodega)[:80]
+        db.add(InvConteoUbic(id_conteo=id_, codigo=cod, bodega=bodega, zona="", estado="pendiente", grupo=g[:80], ronda=1))
+        for l in v["lineas"].values():
+            db.add(InvConteoLinea(id_conteo=id_, codigo=cod, producto=l["producto"], producto_desc=l["descripcion"], esperado=l["cantidad"], contado=None, inesperado=False, veces=0))
+    await log(db, u["email"], "CONTEO_CREADO", f"{id_} {nombre} ({len(ubs)} ubicaciones) · almacen {nombre_alm} leido de Odoo")
+    await db.commit()
+    return ser_conteo((await db.get(InvConteo, id_)), await progreso(db, id_))

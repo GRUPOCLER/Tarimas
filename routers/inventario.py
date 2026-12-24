@@ -894,16 +894,27 @@ async def api_mapa_conteo(id_: str, movimientos_: bool = False, db: AsyncSession
                 est_mov[d["codigo"]] = e
     cuenta = {k: 0 for k in ("pendiente", "asignada", "reconteo", "contada", "ok", "dif", "explicada")}
     items = []
-    for r in (await db.execute(select(InvUbicacion))).scalars():
+    def estado(cod, x):
+        if x.estado == "reconteo": e = "reconteo"
+        elif x.estado != "contada": e = "asignada" if txt(x.asignado_a) else "pendiente"
+        elif not gestor: e = "contada"
+        else: e = ("explicada" if movimientos_ and est_mov.get(cod) == "explicada" else "dif") if cod in dif_cod else "ok"
+        cuenta[e] += 1
+        return e
+    mapa = list((await db.execute(select(InvUbicacion))).scalars())
+    en_mapa = {txt(r.codigo) for r in mapa}
+    ajenas = sorted(c_ for c_ in ubs if c_ not in en_mapa)   # ubicaciones de otros almacenes (no estan en el plano de PT): se dibujan en una cuadricula
+    solo_ajenas = bool(ajenas) and len(ajenas) == len(ubs)
+    for r in ([] if solo_ajenas else mapa):
         cod = txt(r.codigo); x = ubs.get(cod); e = "fuera"
-        if x:
-            if x.estado == "reconteo": e = "reconteo"
-            elif x.estado != "contada": e = "asignada" if txt(x.asignado_a) else "pendiente"
-            elif not gestor: e = "contada"
-            else: e = ("explicada" if movimientos_ and est_mov.get(cod) == "explicada" else "dif") if cod in dif_cod else "ok"
-            cuenta[e] += 1
+        if x: e = estado(cod, x)
         items.append({"c": cod, "b": txt(r.bodega), "x": pos(r.x), "y": pos(r.y), "w": pos(r.ancho), "h": pos(r.alto), "t": txt(r.tipo), "e": e,
                       "a": txt(x.asignado_a) if x else "", "g": txt(x.grupo) if x else "", "mia": bool(x and txt(x.asignado_a).lower() == u["email"])})
+    ancho = 24 if len(ajenas) > 400 else 14   # columnas de la cuadricula
+    for n, cod in enumerate(ajenas):
+        x = ubs[cod]
+        items.append({"c": cod, "b": txt(x.bodega), "x": (n % ancho) * 52, "y": (n // ancho) * 34, "w": 48, "h": 30, "t": "", "e": estado(cod, x),
+                      "a": txt(x.asignado_a), "g": txt(x.grupo), "mia": txt(x.asignado_a).lower() == u["email"]})
     ps = await pausas_de(db, id_)
     return {"items": items, "cuenta": cuenta, "estatus": txt(c.estatus), "progreso": await progreso(db, id_), "gestor": gestor,
             "pausa": next((p for p in ps if not p["fin"]), None), "actualizado": iso(ahora())}

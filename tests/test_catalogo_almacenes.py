@@ -23,12 +23,16 @@ async def rpc(model, method, args, kwargs=None):
         nom = [c for c in dom if isinstance(c, list) and c[0] == "name"]
         return [w for w in ws if not nom or w["name"] == nom[0][2] or w["code"] == nom[0][2]]
     if model == "stock.location":
+        if any(isinstance(c, list) and c[0] == "id" and c[1] == "in" for c in dom): return [{"id": 20, "barcode": "MER-A1", "complete_name": "ALM-MER/Stock/A1"}, {"id": 21, "barcode": False, "complete_name": "ALM-MER/Stock/SIN-CODIGO"}]
+        if any(isinstance(c, list) and c[0] == "usage" and c[2] == "internal" for c in dom): return [{"id": 20, "barcode": "MER-A1", "complete_name": "ALM-MER/Stock/A1"}, {"id": 22, "barcode": "MER-V", "complete_name": "ALM-MER/Stock/V"}]
         raiz = [{"id": 10, "name": "MELI", "complete_name": "MELI", "active": True}, {"id": 11, "name": "ALM-PT", "complete_name": "ALM-PT", "active": True}, {"id": 12, "name": "FULL", "complete_name": "FULL", "active": True}]
         if any(isinstance(c, list) and c[0] == "usage" and c[2] == "view" for c in dom): return raiz
         nom = [c for c in dom if isinstance(c, list) and c[0] in ("complete_name", "name")]
         return [r for r in raiz if nom and r["name"] == nom[0][2]]
     if model == "product.product": return [{"id": 5, "default_code": "HKEM3"}]
-    if model == "stock.quant": return [{"product_id": [5, "x"], "quantity": 7, "reserved_quantity": 2}]
+    if model == "stock.quant":
+        if any(isinstance(c, list) and c[0] == "quantity" for c in dom): return [{"product_id": [5, "HK"], "location_id": [20, "x"], "quantity": 4, "reserved_quantity": 1}, {"product_id": [5, "HK"], "location_id": [21, "y"], "quantity": 2, "reserved_quantity": 0}]
+        return [{"product_id": [5, "x"], "quantity": 7, "reserved_quantity": 2}]
 O.rpc = rpc
 
 async def main():
@@ -43,6 +47,10 @@ async def main():
     chk(["location_id", "child_of", 12] in q, f"por ubicacion raiz {q}")
     try: await O.existencia_en_almacen("NO EXISTE", ["X"]); chk(False, "debe fallar")
     except ValueError: pass
+    LLAM.clear(); e = await O.existencias_almacen("ALM-PT", incluir_vacias=True); q = [d for m, d in LLAM if m == "stock.quant"][0]
+    chk({f["codigo"] for f in e["filas"]} == {"MER-A1", "ALM-MER/Stock/SIN-CODIGO"}, f"codigo = barras o nombre completo {e['filas']}")
+    chk(["location_id.warehouse_id", "=", 1] in q and ["quantity", ">", 0] in q, f"dominio quants {q}")
+    chk([v["codigo"] for v in e["vacias"]] == ["MER-V"], f"vacias {e['vacias']}")
     # endpoint: Odoo caido -> respaldo con almacenes conocidos y el motivo
     app = FastAPI(); app.include_router(inventario.router, prefix="/api/inventario"); app.include_router(inventario_agr.router, prefix="/api/inventario")
     async def fake(): return {"sub": "a@x.com", "rol": "usuario", "modulos": {"inventario": "auditor"}}
