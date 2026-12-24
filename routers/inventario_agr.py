@@ -35,21 +35,33 @@ _alm = {"t": 0, "lista": [], "error": ""}
 
 
 async def almacenes_cache(forzar=False):
-    """Almacenes de Odoo (stock.warehouse), en cache 10 min. Si Odoo no responde devuelve lo ultimo que se supo y el error."""
-    if forzar or time.time() - _alm["t"] > 600:
+    """Catalogo de almacenes de Odoo, en cache 10 min (30 s si fallo). Si Odoo no responde devuelve lo ultimo que se supo y el error."""
+    espera = 30 if _alm["error"] else 600
+    if forzar or time.time() - _alm["t"] > espera:
         try:
-            _alm["lista"] = sorted(await O.almacenes_odoo(), key=lambda a: a["nombre"]); _alm["error"] = ""
+            _alm["lista"] = await O.catalogo_almacenes(); _alm["error"] = ""
         except Exception as e:
-            _alm["error"] = str(e)[:160] or "Odoo no respondio"
+            _alm["error"] = (str(e) or e.__class__.__name__)[:200]
         _alm["t"] = time.time()
     return _alm
 
 
+async def locales(db):
+    """Almacenes que ya conoce el sistema por las ubicaciones sincronizadas (respaldo si Odoo no responde)."""
+    from models.models import InvUbicacion
+    filas = (await db.execute(select(InvUbicacion.almacen).distinct())).all()
+    return [{"nombre": txt(a), "codigo": "", "tipo": "local", "id": None, "activo": True} for (a,) in filas if txt(a)]
+
+
 @router.get("/almacenes-odoo")
-async def api_almacenes(u: dict = Depends(inv_user)):
+async def api_almacenes(refrescar: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige(u, 2)
-    a = await almacenes_cache()
-    return {"almacenes": a["lista"], "fuente": "odoo" if a["lista"] else "sin_odoo", "aviso": "" if a["lista"] else "No se pudo leer la lista de almacenes de Odoo; escribe el nombre del almacen."}
+    a = await almacenes_cache(refrescar)
+    lista = a["lista"] or await locales(db)
+    fuente = "odoo" if a["lista"] else ("local" if lista else "sin_datos")
+    aviso = ""
+    if not a["lista"]: aviso = ("No se pudo leer el catalogo de almacenes de Odoo" + (f" ({a['error']})" if a["error"] else "") + ". " + ("Se muestran los almacenes conocidos por las ubicaciones sincronizadas." if lista else "Escribe el nombre del almacen."))
+    return {"almacenes": lista, "fuente": fuente, "aviso": aviso}
 
 
 @router.post("/conteos/{id_}/incidencias/agregar-productos")
@@ -66,7 +78,7 @@ async def api_agregar_productos(id_: str, body: dict, db: AsyncSession = Depends
         if not alm: raise HTTPException(422, "Elige el almacen de Odoo al que pertenece el producto")
         lista = (await almacenes_cache())["lista"]
         if lista and alm.upper() not in {x["nombre"].upper() for x in lista} | {x["codigo"].upper() for x in lista if x["codigo"]}:
-            raise HTTPException(422, f"«{alm}» no es un almacen de Odoo")
+            raise HTTPException(422, f"«{alm}» no esta en el catalogo de almacenes de Odoo")
     cod = txt(body.get("codigo")).upper()
     if not cod: raise HTTPException(422, "Indica la ubicacion")
     ub = await ubic_conteo(db, id_, cod)

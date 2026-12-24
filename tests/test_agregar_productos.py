@@ -17,8 +17,8 @@ for r in (inventario.router, inventario_fin.router, inventario_agr.router, inven
 quien = {"rol": "auditor", "sub": "aud1@x.com"}
 async def fake(): return {"sub": quien["sub"], "rol": "usuario", "modulos": {"inventario": quien["rol"]}}
 app.dependency_overrides[usuario_actual] = fake
-async def _alm(): return [{"codigo": "MELI", "nombre": "MERCADO LIBRE"}, {"codigo": "ALM-PT", "nombre": "ALMACEN PASO DEL TORO"}]
-inventario_agr.O.almacenes_odoo = _alm
+async def _alm(): return [{"codigo": "MELI", "nombre": "MERCADO LIBRE", "tipo": "almacen", "id": 1, "activo": True}, {"codigo": "ALM-PT", "nombre": "ALMACEN PASO DEL TORO", "tipo": "almacen", "id": 2, "activo": True}, {"codigo": "", "nombre": "FULL", "tipo": "ubicacion", "id": 9, "activo": True}]
+inventario_agr.O.catalogo_almacenes = _alm
 ODOO = {"on": True, "datos": {"OTRO2": {"existe": True, "cantidad": 2.0, "reservado": 1.0}, "HKEM3": {"existe": True, "cantidad": 20.0, "reservado": 0.0}}}
 async def _ex(alm, claves):
     if not ODOO["on"]: raise RuntimeError("Odoo no responde")
@@ -71,7 +71,7 @@ async def main():
         L = (await c.get("/api/inventario/conteos/C1/incidencias")).json(); chk(sum(1 for i in L if i["tipo"] == "productos_agregados") == 3, f"lista incidencias {len(L)}")
         # virtual en fisico: almacen de Odoo
         V = dict(codigo="U1", tipo="virtual_fisico")
-        r = await c.get("/api/inventario/almacenes-odoo"); chk(r.status_code == 200 and len(r.json()["almacenes"]) == 2 and r.json()["fuente"] == "odoo", f"almacenes {r.text[:150]}")
+        r = await c.get("/api/inventario/almacenes-odoo"); chk(r.status_code == 200 and len(r.json()["almacenes"]) == 3 and r.json()["fuente"] == "odoo", f"almacenes {r.text[:150]}")
         chk((await c.post(URL, json={**V, "productos": [{"producto": "OTRO2", "cantidad": 1}], "confirmar": True})).status_code == 422, "virtual sin almacen")
         chk((await c.post(URL, json={**V, "almacen_virtual": "NO EXISTE", "productos": [{"producto": "OTRO2", "cantidad": 1}], "confirmar": True})).status_code == 422, "almacen que no es de Odoo")
         r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "OTRO2", "cantidad": 4}], "detalle": "apartado para despacho", "confirmar": True}); chk(r.status_code == 200, f"virtual nuevo {r.text[:200]}")

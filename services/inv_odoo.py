@@ -281,13 +281,38 @@ async def almacenes_odoo():
             for w in await rpc("stock.warehouse", "search_read", [[]], {"fields": ["name", "code"]})]
 
 
-async def existencia_en_almacen(almacen, claves):
-    """Solo lectura. Existencia de cada clave (default_code) en el almacen de Odoo indicado (nombre o codigo), sumando sus ubicaciones internas.
-    Devuelve {CLAVE_MAYUS: {"existe": bool, "cantidad": float, "reservado": float}}; lanza error si el almacen no existe o Odoo no responde."""
+async def catalogo_almacenes():
+    """Catalogo de 'almacenes' de Odoo para elegir a cual pertenece un producto. Solo lectura. Une:
+      - stock.warehouse (tambien los archivados);
+      - ubicaciones raiz tipo vista (sin padre): asi aparecen los almacenes virtuales que en Odoo son una ubicacion y no un stock.warehouse.
+    [{"nombre","codigo","tipo": "almacen"|"ubicacion","id","activo"}]"""
+    out, vistos = [], set()
+    for w in await rpc("stock.warehouse", "search_read", [[["active", "in", [True, False]]]], {"fields": ["name", "code", "active"]}):
+        nom = (w.get("name") or "").strip()
+        if nom: out.append({"nombre": nom, "codigo": w.get("code") or "", "tipo": "almacen", "id": w["id"], "activo": bool(w.get("active", True))}); vistos.add(nom.upper()); vistos.add((w.get("code") or "").upper())
+    try:
+        for l in await rpc("stock.location", "search_read", [[["location_id", "=", False], ["usage", "=", "view"], ["active", "in", [True, False]]]], {"fields": ["name", "complete_name", "active"]}):
+            nom = (l.get("complete_name") or l.get("name") or "").strip()
+            if nom and nom.upper() not in vistos: out.append({"nombre": nom, "codigo": "", "tipo": "ubicacion", "id": l["id"], "activo": bool(l.get("active", True))}); vistos.add(nom.upper())
+    except Exception:
+        pass   # el catalogo de almacenes ya sirve aunque no se puedan leer las ubicaciones raiz
+    return sorted(out, key=lambda a: (not a["activo"], a["nombre"].upper()))
+
+
+async def _dominio_almacen(almacen):
+    """Dominio de stock.quant para 'todo lo que hay en ese almacen': por stock.warehouse o, si es una ubicacion raiz, por sus hijas."""
     alm = (almacen or "").strip()
-    ws = await rpc("stock.warehouse", "search_read", [["|", ["name", "=", alm], ["code", "=", alm]]], {"fields": ["name", "code"], "limit": 1})
-    if not ws: raise ValueError(f"Odoo no tiene el almacen «{alm}»")
-    wid = ws[0]["id"]
+    ws = await rpc("stock.warehouse", "search_read", [[["active", "in", [True, False]], "|", ["name", "=", alm], ["code", "=", alm]]], {"fields": ["name"], "limit": 1})
+    if ws: return [["location_id.usage", "=", "internal"], ["location_id.warehouse_id", "=", ws[0]["id"]]]
+    ls = await rpc("stock.location", "search_read", [[["active", "in", [True, False]], "|", ["complete_name", "=", alm], ["name", "=", alm]]], {"fields": ["name"], "limit": 1})
+    if ls: return [["location_id.usage", "=", "internal"], ["location_id", "child_of", ls[0]["id"]]]
+    raise ValueError(f"Odoo no tiene el almacen «{alm}»")
+
+
+async def existencia_en_almacen(almacen, claves):
+    """Solo lectura. Existencia de cada clave (default_code) en el almacen de Odoo indicado (nombre o codigo; puede ser un stock.warehouse o una ubicacion raiz),
+    sumando sus ubicaciones internas. {CLAVE_MAYUS: {"existe", "cantidad", "reservado"}}; lanza error si el almacen no existe o Odoo no responde."""
+    base = await _dominio_almacen(almacen)
     cl = sorted({(c or "").strip() for c in claves if (c or "").strip()})
     cand = sorted({v for c in cl for v in (c, c.upper())})
     ids = {}
@@ -296,8 +321,7 @@ async def existencia_en_almacen(almacen, claves):
             ids[p["id"]] = (p.get("default_code") or "").upper()
     out = {c.upper(): {"existe": c.upper() in set(ids.values()), "cantidad": 0.0, "reservado": 0.0} for c in cl}
     for t in _trozos(sorted(ids), 500):
-        dom = [["location_id.usage", "=", "internal"], ["location_id.warehouse_id", "=", wid], ["product_id", "in", t]]
-        for q in await rpc("stock.quant", "search_read", [dom], {"fields": ["product_id", "quantity", "reserved_quantity"]}):
+        for q in await rpc("stock.quant", "search_read", [base + [["product_id", "in", t]]], {"fields": ["product_id", "quantity", "reserved_quantity"]}):
             k = ids.get(q["product_id"][0])
             if k in out: out[k]["cantidad"] += q.get("quantity") or 0; out[k]["reservado"] += q.get("reserved_quantity") or 0
     return out
