@@ -547,6 +547,10 @@ class InvConteo(Base):
     resumen      = Column(Text)    # foto de cifras al cierre (JSON)
     firmas       = Column(Text)    # JSON [{nombre, cargo}]
     sync_base    = Column(DateTime)  # sincronizacion de Odoo de la que salio lo esperado
+    oculto       = Column(Boolean, default=False)   # conteo no valido: no se muestra en las listas, pero NO se borra
+    oculto_por   = Column(String(120))
+    oculto_fecha = Column(DateTime)
+    oculto_motivo= Column(String(300))
 
 
 class InvConteoUbic(Base):

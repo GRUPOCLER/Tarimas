@@ -857,7 +857,7 @@ async def api_comparar_csv(a: str, b: str, zona: str = "", bodega: str = "", sec
 async def api_anterior(id_: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
     c = await conteo_o_404(db, id_); ref = c.fecha_cierre or c.fecha or ahora()
-    cand = [x for x in (await db.execute(select(InvConteo))).scalars() if x.id != id_ and x.estatus == "cerrado" and x.fecha_cierre and x.fecha_cierre <= ref and A.foto_de(x)]
+    cand = [x for x in (await db.execute(select(InvConteo))).scalars() if x.id != id_ and not x.oculto and x.estatus == "cerrado" and x.fecha_cierre and x.fecha_cierre <= ref and A.foto_de(x)]
     mismo = [x for x in cand if txt(x.alcance) == txt(c.alcance)]
     cand = sorted(mismo or cand, key=lambda x: x.fecha_cierre, reverse=True)
     if not cand: return {"anterior": None}

@@ -32,6 +32,11 @@ def exige(u, minimo):
         raise HTTPException(403, "No tienes permiso para esta seccion")
 
 
+def exige_admin(u):
+    if u["rol"] != "admin":
+        raise HTTPException(403, "Solo un administrador puede ocultar o mostrar conteos")
+
+
 def exige_gestor(u):
     if u["nivel"] < 3:
         raise HTTPException(403, "Solo quien administra el modulo Conteo (gerente o administrador)")
@@ -55,7 +60,7 @@ async def existencias_ocultas(db, u) -> bool:
     """Un auditor no puede ver las cantidades del sistema mientras haya un conteo ciego abierto (o en pausa): contaria 'contra' el sistema."""
     if u["nivel"] >= 3:
         return False
-    r = (await db.execute(select(InvConteo.id).where(InvConteo.ciego == True, InvConteo.estatus.in_(["abierto", "pausado"])).limit(1))).first()   # noqa: E712
+    r = (await db.execute(select(InvConteo.id).where(InvConteo.ciego == True, InvConteo.oculto != True, InvConteo.estatus.in_(["abierto", "pausado"])).limit(1))).first()   # noqa: E712
     return r is not None
 
 
@@ -406,7 +411,7 @@ async def progreso(db, id_):
 def ser_conteo(c, prog):
     return {"id": c.id, "nombre": txt(c.nombre), "alcance": txt(c.alcance), "ciego": bool(c.ciego), "estatus": txt(c.estatus), "creado_por": txt(c.creado_por),
             "fecha": iso(c.fecha), "cerrado_por": txt(c.cerrado_por), "fecha_cierre": iso(c.fecha_cierre), "tipo": txt(c.tipo) or "ubicacion",
-            "productos": txt(c.productos), "progreso": prog}
+            "productos": txt(c.productos), "progreso": prog, "oculto": bool(c.oculto), "oculto_por": txt(c.oculto_por), "oculto_fecha": iso(c.oculto_fecha), "oculto_motivo": txt(c.oculto_motivo)}
 
 
 async def pausas_de(db, id_):
@@ -465,8 +470,11 @@ async def api_reanudar(id_: str, db: AsyncSession = Depends(get_db), u: dict = D
 
 
 @router.get("/conteos")
-async def api_listar_conteos(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
-    todos = (await db.execute(select(InvConteo).order_by(InvConteo.fecha.desc()).limit(100))).scalars().all()
+async def api_listar_conteos(ocultos: bool = False, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Los conteos ocultos (no validos) solo los ve un administrador con ?ocultos=true; los demas nunca."""
+    q = select(InvConteo).order_by(InvConteo.fecha.desc()).limit(100)
+    q = q.where(InvConteo.oculto == True) if (ocultos and u["rol"] == "admin") else q.where(InvConteo.oculto != True)   # noqa: E712
+    todos = (await db.execute(q)).scalars().all()
     tot, ok, mias = {}, {}, {}
     for x in (await db.execute(select(InvConteoUbic))).scalars():
         i = x.id_conteo; tot[i] = tot.get(i, 0) + 1
@@ -488,6 +496,29 @@ async def api_listar_conteos(db: AsyncSession = Depends(get_db), u: dict = Depen
         o["mias"] = mias.get(c.id, {"total": 0, "contadas": 0}); o["pausa"] = pausa_ab.get(c.id); o["n_pausas"] = n_pausas.get(c.id, 0)
         out.append(o)
     return out
+
+
+@router.post("/conteos/{id_}/ocultar")
+async def api_ocultar_conteo(id_: str, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Oculta un conteo no valido (no borra nada: capturas, incidencias y reportes siguen guardados). Solo administrador; pide el motivo."""
+    exige_admin(u)
+    c = await conteo_o_404(db, id_)
+    motivo = txt(body.get("motivo"))[:300]
+    if len(motivo) < 5: raise HTTPException(422, "Escribe el motivo por el que el conteo no es valido")
+    if c.oculto: raise HTTPException(409, "Ese conteo ya esta oculto")
+    c.oculto = True; c.oculto_por = u["email"]; c.oculto_fecha = ahora(); c.oculto_motivo = motivo
+    await log(db, u["email"], "CONTEO_OCULTO", f"{c.id} {txt(c.nombre)} ({txt(c.estatus)}) · {motivo}"); await db.commit()
+    return {"ok": True, "id": c.id}
+
+
+@router.post("/conteos/{id_}/mostrar")
+async def api_mostrar_conteo(id_: str, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_admin(u)
+    c = await conteo_o_404(db, id_)
+    if not c.oculto: raise HTTPException(409, "Ese conteo no esta oculto")
+    c.oculto = False; c.oculto_por = None; c.oculto_fecha = None; c.oculto_motivo = None
+    await log(db, u["email"], "CONTEO_MOSTRADO", f"{c.id} {txt(c.nombre)}"); await db.commit()
+    return {"ok": True, "id": c.id}
 
 
 @router.post("/conteos")
