@@ -631,6 +631,10 @@ class InvIncidencia(Base):
     impacto          = Column(String(40))
     accion           = Column(String(60))
     almacen_virtual  = Column(String(120))   # solo 'virtual_fisico': almacen de Odoo al que pertenece el producto
+    validacion_odoo  = Column(String(16))    # ok | parcial | sin_existencia | no_en_odoo | sin_validar
+    odoo_cantidad    = Column(Float)         # existencia que Odoo tiene de ese producto en ese almacen
+    odoo_reservado   = Column(Float)
+    odoo_fecha       = Column(DateTime)
 
 
 class InvCosto(Base):

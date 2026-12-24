@@ -19,6 +19,11 @@ async def fake(): return {"sub": quien["sub"], "rol": "usuario", "modulos": {"in
 app.dependency_overrides[usuario_actual] = fake
 async def _alm(): return [{"codigo": "MELI", "nombre": "MERCADO LIBRE"}, {"codigo": "ALM-PT", "nombre": "ALMACEN PASO DEL TORO"}]
 inventario_agr.O.almacenes_odoo = _alm
+ODOO = {"on": True, "datos": {"OTRO2": {"existe": True, "cantidad": 2.0, "reservado": 1.0}, "HKEM3": {"existe": True, "cantidad": 20.0, "reservado": 0.0}}}
+async def _ex(alm, claves):
+    if not ODOO["on"]: raise RuntimeError("Odoo no responde")
+    return {c.upper(): ODOO["datos"].get(c.upper(), {"existe": False, "cantidad": 0.0, "reservado": 0.0}) for c in claves}
+inventario_agr.O.existencia_en_almacen = _ex
 FALLAS = []
 def chk(ok, msg):
     if not ok: FALLAS.append(msg); print("FALLA:", msg)
@@ -83,6 +88,25 @@ async def main():
         chk(abs(VF["valor"] - 20.0) < 1e-6, f"valor {VF['valor']}")   # OTRO2 costo 5 x 4
         x = await c.get("/api/inventario/conteos/C1/resultados.xlsx"); chk(x.status_code == 200 and "Virtual en fisico" in load_workbook(BytesIO(x.content)).sheetnames, "hoja Excel")
         H = (await c.get("/api/inventario/conteos/C1/historial")).json(); chk(any(f["accion"] == "VIRTUAL_EN_FISICO" for f in H["filas"]), "historial virtual")
+        # validacion contra la existencia del almacen virtual en Odoo
+        ODOO["datos"]["HKEM3"]["cantidad"] = 0.0
+        r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "HKEM3", "cantidad": 2, "ya_contado": True}]}); chk(r.status_code == 409 and "no tiene existencia en MELI" in r.text, f"avisa sin existencia {r.status_code} {r.text[:160]}")
+        r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "HKEM3", "cantidad": 2, "ya_contado": True}], "confirmar": True}); chk(r.status_code == 200, "confirmado pese al aviso")
+        ODOO["datos"]["HKEM3"]["cantidad"] = 20.0
+        r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "HKEM3", "cantidad": 3, "ya_contado": True}]}); chk(r.status_code == 200, f"con existencia no pide confirmar {r.text[:120]}")
+        VF = (await c.get("/api/inventario/conteos/C1/virtual-fisico")).json(); est = {(f["producto"], f["cantidad"]): f["validacion_odoo"] for f in VF["filas"]}
+        chk(est.get(("HKEM3", 2.0)) == "sin_existencia" and est.get(("HKEM3", 3.0)) == "ok" and est.get(("OTRO2", 4.0)) == "parcial", f"estados {est}")
+        chk(all(f["odoo_fecha"] for f in VF["filas"] if f["validacion_odoo"] != "sin_validar"), "fecha de validacion")
+        ODOO["datos"]["HKEM3"]["cantidad"] = 4.0; ODOO["datos"]["OTRO2"]["cantidad"] = 10.0
+        r = await c.post("/api/inventario/conteos/C1/virtual-fisico/validar"); chk(r.status_code == 200 and r.json()["validados"] == len(VF["filas"]), f"revalidar {r.text[:200]}")
+        est = {(f["producto"], f["cantidad"]): f["validacion_odoo"] for f in r.json()["filas"]}
+        chk(est[("HKEM3", 2.0)] == "ok" and est[("HKEM3", 5.0)] == "parcial" and est[("OTRO2", 4.0)] == "ok", f"estados tras revalidar {est}")
+        ODOO["on"] = False
+        r = await c.post("/api/inventario/conteos/C1/virtual-fisico/validar"); chk(r.status_code == 200 and r.json()["sin_respuesta_odoo"] == len(VF["filas"]) and r.json()["validados"] == 0, "Odoo caido: no cambia nada")
+        r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "HKEM3", "cantidad": 1, "ya_contado": True}]}); chk(r.status_code == 200, "Odoo caido no bloquea el registro")
+        chk(any(f["validacion_odoo"] == "sin_validar" for f in (await c.get("/api/inventario/conteos/C1/virtual-fisico")).json()["filas"]), "queda sin validar")
+        ODOO["on"] = True
+        quien["rol"] = "auditor"; chk((await c.post("/api/inventario/conteos/C1/virtual-fisico/validar")).status_code == 403, "validar es del gestor"); quien["rol"] = "admin"
         # conteo cerrado
         async with AsyncSessionLocal() as s:
             cc = await s.get(M.InvConteo, "C1"); cc.estatus = "cerrado"; await s.commit()

@@ -764,7 +764,7 @@ async def incidencias_de(db, id_):
 def ser_inc(r):
     return {"id": txt(r.id), "id_conteo": txt(r.id_conteo), "fecha": iso(r.fecha), "reportado_por": txt(r.reportado_por), "auditor": txt(r.auditor) or txt(r.reportado_por),
             "codigo": txt(r.codigo), "producto": txt(r.producto), "descripcion": txt(r.producto_desc), "tipo": txt(r.tipo), "tipo_txt": TIPOS_INC.get(txt(r.tipo), txt(r.tipo)),
-            "cantidad": num(r.cantidad), "impacto": txt(r.impacto), "accion": txt(r.accion), "detalle": txt(r.detalle), "almacen_virtual": txt(r.almacen_virtual), "evidencia": txt(r.evidencia),
+            "cantidad": num(r.cantidad), "impacto": txt(r.impacto), "accion": txt(r.accion), "detalle": txt(r.detalle), "almacen_virtual": txt(r.almacen_virtual), "validacion_odoo": txt(r.validacion_odoo), "odoo_cantidad": num(r.odoo_cantidad) if r.odoo_cantidad is not None else None, "odoo_reservado": num(r.odoo_reservado) if r.odoo_reservado is not None else None, "odoo_fecha": iso(r.odoo_fecha), "evidencia": txt(r.evidencia),
             "estado": txt(r.estado) or "abierta", "resuelta_por": txt(r.resuelta_por), "fecha_resolucion": iso(r.fecha_resolucion), "nota_resolucion": txt(r.nota_resolucion)}
 
 

@@ -281,6 +281,28 @@ async def almacenes_odoo():
             for w in await rpc("stock.warehouse", "search_read", [[]], {"fields": ["name", "code"]})]
 
 
+async def existencia_en_almacen(almacen, claves):
+    """Solo lectura. Existencia de cada clave (default_code) en el almacen de Odoo indicado (nombre o codigo), sumando sus ubicaciones internas.
+    Devuelve {CLAVE_MAYUS: {"existe": bool, "cantidad": float, "reservado": float}}; lanza error si el almacen no existe o Odoo no responde."""
+    alm = (almacen or "").strip()
+    ws = await rpc("stock.warehouse", "search_read", [["|", ["name", "=", alm], ["code", "=", alm]]], {"fields": ["name", "code"], "limit": 1})
+    if not ws: raise ValueError(f"Odoo no tiene el almacen «{alm}»")
+    wid = ws[0]["id"]
+    cl = sorted({(c or "").strip() for c in claves if (c or "").strip()})
+    cand = sorted({v for c in cl for v in (c, c.upper())})
+    ids = {}
+    for t in _trozos(cand, 500):
+        for p in await rpc("product.product", "search_read", [[["default_code", "in", t]]], {"fields": ["default_code"]}):
+            ids[p["id"]] = (p.get("default_code") or "").upper()
+    out = {c.upper(): {"existe": c.upper() in set(ids.values()), "cantidad": 0.0, "reservado": 0.0} for c in cl}
+    for t in _trozos(sorted(ids), 500):
+        dom = [["location_id.usage", "=", "internal"], ["location_id.warehouse_id", "=", wid], ["product_id", "in", t]]
+        for q in await rpc("stock.quant", "search_read", [dom], {"fields": ["product_id", "quantity", "reserved_quantity"]}):
+            k = ids.get(q["product_id"][0])
+            if k in out: out[k]["cantidad"] += q.get("quantity") or 0; out[k]["reservado"] += q.get("reserved_quantity") or 0
+    return out
+
+
 async def costos_odoo(claves):
     """standard_price por clave (default_code; si no, codigo de barras). {clave: costo}"""
     encontrados = {}

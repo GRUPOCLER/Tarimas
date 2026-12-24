@@ -16,6 +16,21 @@ from services.inv_core import ahora, norm_clave, num, txt
 
 router = APIRouter()
 MAX_ITEMS = 60
+ETQ_VAL = {"ok": "Hay existencia en Odoo", "parcial": "Existencia parcial en Odoo", "sin_existencia": "Sin existencia en Odoo", "no_en_odoo": "Producto no existe en Odoo", "sin_validar": "Sin validar"}
+
+
+def estado_validacion(info, cant):
+    """info: {"existe", "cantidad", "reservado"} o None. Compara lo reportado contra la existencia del almacen virtual en Odoo."""
+    if info is None: return "sin_validar"
+    if not info["existe"]: return "no_en_odoo"
+    if info["cantidad"] <= 1e-9: return "sin_existencia"
+    return "ok" if info["cantidad"] + 1e-9 >= cant else "parcial"
+
+
+async def valida_en_odoo(alm, items):
+    """{CLAVE: info} o None si Odoo no responde (no bloquea el registro)."""
+    try: return await O.existencia_en_almacen(alm, [it["producto"] for it in items])
+    except Exception: return None
 _alm = {"t": 0, "lista": [], "error": ""}
 
 
@@ -87,6 +102,15 @@ async def api_agregar_productos(id_: str, body: dict, db: AsyncSession = Depends
         nuevos = {it["producto"]: {"contado": it["cantidad"]} for k, it in items.items() if k not in lineas and not it["ya_contado"]}
         if nuevos:
             valida_captura_previa(body, nuevos, {}, lambda: cache)
+    val = await valida_en_odoo(alm, items.values()) if virtual else None
+    if virtual and val is not None and not body.get("confirmar"):
+        mal = []
+        for k, it in items.items():
+            e = estado_validacion(val.get(k), it["cantidad"]); inf = val.get(k) or {}
+            if e == "no_en_odoo": mal.append(f"«{it['producto']}» no existe en Odoo (revisa la clave)")
+            elif e == "sin_existencia": mal.append(f"«{it['producto']}»: Odoo no tiene existencia en {alm}")
+            elif e == "parcial": mal.append(f"«{it['producto']}»: Odoo tiene {inf['cantidad']:g} en {alm} y estas registrando {it['cantidad']:g}")
+        if mal: raise HTTPException(409, "CONFIRMAR:" + "\n".join(mal) + "\n\n¿Registrar tal cual?")
     t = ahora(); inc_ids, resumen = [], []
     nota = txt(body.get("detalle"))[:600]
     for k, it in items.items():
@@ -103,7 +127,10 @@ async def api_agregar_productos(id_: str, body: dict, db: AsyncSession = Depends
             texto = f"Producto agregado al conteo: {it['cantidad']:g} pzs" + (f" (almacen {alm})" if virtual else "")
         iid = "INC-" + uuid.uuid4().hex[:8].upper(); inc_ids.append(iid)
         db.add(InvIncidencia(id=iid, id_conteo=id_, fecha=t, reportado_por=u["email"], auditor=u["email"], codigo=ub.codigo, producto=it["producto"], producto_desc=it["descripcion"],
-                             tipo=tipo, cantidad=it["cantidad"], impacto="No aplica", accion="Se dejó en sitio", almacen_virtual=alm if virtual else None, detalle=(texto + ("" if not nota else ". " + nota))[:1000], estado="abierta"))
+                             tipo=tipo, cantidad=it["cantidad"], impacto="No aplica", accion="Se dejó en sitio", almacen_virtual=alm if virtual else None,
+                             validacion_odoo=(estado_validacion((val or {}).get(k) if val is not None else None, it["cantidad"]) if virtual else None),
+                             odoo_cantidad=((val.get(k) or {}).get("cantidad") if virtual and val is not None else None), odoo_reservado=((val.get(k) or {}).get("reservado") if virtual and val is not None else None),
+                             odoo_fecha=t if virtual and val is not None else None, detalle=(texto + ("" if not nota else ". " + nota))[:1000], estado="abierta"))
         resumen.append(f"{it['producto']}={it['cantidad']:g}")
     await log(db, u["email"], "VIRTUAL_EN_FISICO" if virtual else "AGREGA_PRODUCTOS", f"{id_} {ub.codigo}: " + ", ".join(resumen) + (f" · almacen {alm}" if virtual else "") + f" ({', '.join(inc_ids)})")
     await db.commit()
@@ -130,3 +157,23 @@ async def virtual_fisico_de(db, id_):
 async def api_virtual_fisico(id_: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u); await conteo_o_404(db, id_)
     return await virtual_fisico_de(db, id_)
+
+
+@router.post("/conteos/{id_}/virtual-fisico/validar")
+async def api_validar_virtual(id_: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Vuelve a comparar cada registro 'virtual en fisico' contra la existencia del almacen virtual en Odoo (solo lectura)."""
+    exige_gestor(u); await conteo_o_404(db, id_)
+    rs = [r for r in await incidencias_de(db, id_) if txt(r.tipo) == "virtual_fisico" and txt(r.id_conteo) == id_]
+    por_alm = {}
+    for r in rs: por_alm.setdefault(txt(r.almacen_virtual), []).append(r)
+    t = ahora(); cuenta = {}; sin_odoo = 0
+    for alm, lista in por_alm.items():
+        val = await valida_en_odoo(alm, [{"producto": txt(r.producto)} for r in lista])
+        if val is None: sin_odoo += len(lista); continue
+        for r in lista:
+            info = val.get(txt(r.producto).upper())
+            r.validacion_odoo = estado_validacion(info, r.cantidad or 0); r.odoo_cantidad = (info or {}).get("cantidad"); r.odoo_reservado = (info or {}).get("reservado"); r.odoo_fecha = t
+            cuenta[r.validacion_odoo] = cuenta.get(r.validacion_odoo, 0) + 1
+    await log(db, u["email"], "VIRTUAL_VALIDADO", f"{id_} " + ", ".join(f"{k}={v}" for k, v in sorted(cuenta.items())) + (f" · sin respuesta de Odoo: {sin_odoo}" if sin_odoo else ""))
+    await db.commit()
+    return {"validados": sum(cuenta.values()), "sin_respuesta_odoo": sin_odoo, "resultado": cuenta, **(await virtual_fisico_de(db, id_))}
