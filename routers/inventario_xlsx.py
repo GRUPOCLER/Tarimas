@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, progreso, ser_conteo, pausas_de
 from routers.inventario_rec import rondas_de
+from routers.inventario_desemp import desempeno_de
 from routers.inventario_fin import api_final, calcular_final
 from services import inv_resumen as RS
 from services import inv_dictamen as DIC
@@ -132,6 +133,17 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
     filas = [[txt(l.codigo), txt(l.producto), txt(l.producto_desc), num(l.contado), txt(l.contado_por), txt(l.origen)] for l in lineas
              if l.inesperado and l.contado is not None and txt(l.codigo) in contadas]
     _hoja(wb, "No esperados", ["Ubicacion", "Clave", "Descripcion", "Contado", "Contado por", "Origen"], filas)
+    try:
+        dz = await desempeno_de(db, id_)
+        _hoja(wb, "Desempeno del equipo", ["Persona", "Ubicaciones", "Renglones", "Piezas", "Min. activos", "Sesiones", "Dias", "Ubic./hora", "Renglones/hora", "Capturas contrastadas", "Aciertos", "Errores",
+                                           "Exactitud % (vs valor final)", "Sin contraste", "Recuentos hechos", "1a captura sin dif. vs sistema %", "Primera captura", "Ultima captura"],
+              [[x["persona"], x["ubicaciones"], x["renglones"], x["piezas"], x["minutos_activos"], x["sesiones"], x["dias"], x["ubic_hora"], x["renglones_hora"], x["contrastadas"], x["aciertos"],
+                x["errores"], x["exactitud_pct"], x["sin_contraste"], x["recuentos_hechos"], x["primera_sin_dif_pct"], x["primero"], x["ultimo"]] for x in dz["personas"]])
+        _hoja(wb, "Errores por persona", ["Persona", "Ubicacion", "Producto", "Ronda", "Conto", "Valor final", "Origen del valor final"],
+              [[x["persona"], e["ubicacion"], e["producto"], e["ronda"], e["contado"], e["final"], "decision del supervisor" if e["origen"] == "decision" else "ultimo reconteo"] for x in dz["personas"] for e in x["detalle_errores"]])
+        _hoja(wb, "Avance por dia", ["Fecha", "Ubicaciones", "Contadores", "Renglones"], [[x["fecha"], x["ubicaciones"], x["contadores"], x["renglones"]] for x in dz["por_dia"]])
+    except Exception:
+        pass
     _hoja(wb, "Pausas", ["Inicio", "Fin", "Minutos", "Motivo"], [[p.get("inicio"), p.get("fin"), p.get("minutos"), p.get("motivo")] for p in pausas])
     buf = io.BytesIO(); wb.save(buf)
     return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
