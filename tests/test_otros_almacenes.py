@@ -79,6 +79,10 @@ async def main():
         r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis"}); chk(r.status_code == 200, f"conteo generico {r.text[:150]}")
         async with AsyncSessionLocal() as s:
             g = (await s.execute(select(M.InvConteoUbic).where(M.InvConteoUbic.id_conteo == r.json()["id"]))).scalars().all(); chk([x.codigo for x in g] == ["ALM-MER/Exis"], f"ubic generica {[x.codigo for x in g]}")
+        # codigos con "/" (ej. MAT-EMP/Existencias) deben abrirse: antes daban "Not Found"
+        import urllib.parse as up
+        cid = r.json()["id"]   # conteo generico: su ubicacion es ALM-MER/Exis
+        rr = await c.get(f"/api/inventario/conteos/{cid}/ubicacion/" + up.quote("ALM-MER/Exis", safe="")); chk(rr.status_code == 200, f"ubicacion con slash {rr.status_code} {rr.text[:100]}")
         # permisos y Odoo caido
         quien["rol"] = "auditor"; chk((await c.get(P)).status_code == 403 and (await c.post(P + "/conteo", json={"almacen": "ALM-MER"})).status_code == 403, "solo gestor"); quien["rol"] = "admin"
         Q["on"] = False; chk((await c.post(P + "/resumen", json={"almacen": "ALM-MER"})).status_code == 502, "Odoo caido"); Q["on"] = True

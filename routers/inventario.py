@@ -223,7 +223,7 @@ async def api_filtros(db: AsyncSession = Depends(get_db), u: dict = Depends(inv_
     return {"bodegas": sorted({txt(b) for b, _ in us if txt(b)}), "zonas": sorted({txt(z) for _, z in us if txt(z)})}
 
 
-@router.get("/ubicacion/{codigo}")
+@router.get("/ubicacion/{codigo:path}")
 async def api_ubicacion(codigo: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     await exige_existencias(db, u)
     ub = await db.get(InvUbicacion, txt(codigo))
@@ -628,7 +628,7 @@ async def ubic_conteo(db, id_, codigo) -> InvConteoUbic:
     return ub
 
 
-@router.get("/conteos/{id_}/ubicacion/{codigo}")
+@router.get("/conteos/{id_}/ubicacion/{codigo:path}")
 async def api_ver_ubicacion(id_: str, codigo: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige(u, 2)
     cat = await cat_otras_un(db)
@@ -920,7 +920,7 @@ async def api_mapa_conteo(id_: str, movimientos_: bool = False, db: AsyncSession
             "pausa": next((p for p in ps if not p["fin"]), None), "actualizado": iso(ahora())}
 
 
-@router.get("/conteos/{id_}/mapa/{codigo}")
+@router.get("/conteos/{id_}/mapa/{codigo:path}")
 async def api_detalle_ubic_mapa(id_: str, codigo: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     await conteo_o_404(db, id_); gestor = es_gestor(u); codigo = txt(codigo)
     ub = (await db.execute(select(InvConteoUbic).where(InvConteoUbic.id_conteo == id_, InvConteoUbic.codigo == codigo))).scalar_one_or_none()
