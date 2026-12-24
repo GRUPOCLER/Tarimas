@@ -11,6 +11,7 @@ from database import get_db
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, progreso, ser_conteo, pausas_de
 from routers.inventario_rec import rondas_de
 from routers.inventario_desemp import desempeno_de
+from routers.inventario_agr import virtual_fisico_de
 from routers.inventario_fin import api_final, calcular_final
 from services import inv_resumen as RS
 from services import inv_dictamen as DIC
@@ -142,6 +143,13 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
         _hoja(wb, "Errores por persona", ["Persona", "Ubicacion", "Producto", "Ronda", "Conto", "Valor final", "Origen del valor final"],
               [[x["persona"], e["ubicacion"], e["producto"], e["ronda"], e["contado"], e["final"], "decision del supervisor" if e["origen"] == "decision" else "ultimo reconteo"] for x in dz["personas"] for e in x["detalle_errores"]])
         _hoja(wb, "Avance por dia", ["Fecha", "Ubicaciones", "Contadores", "Renglones"], [[x["fecha"], x["ubicaciones"], x["contadores"], x["renglones"]] for x in dz["por_dia"]])
+    except Exception:
+        pass
+    try:
+        vf = await virtual_fisico_de(db, id_)
+        if vf["filas"]:
+            _hoja(wb, "Virtual en fisico", ["Almacen de Odoo (virtual)", "Ubicacion", "Producto", "Descripcion", "Piezas", "Costo unit.", "Valor", "Registro", "Reportado por", "Fecha", "Estado"],
+                  [[x["almacen_virtual"], x["codigo"], x["producto"], x["descripcion"], x["cantidad"], x["costo"] or None, x["valor"], x["detalle"], x["reportado_por"], x["fecha"], x["estado"]] for x in vf["filas"]], {6: MON, 7: MON})
     except Exception:
         pass
     _hoja(wb, "Pausas", ["Inicio", "Fin", "Minutos", "Motivo"], [[p.get("inicio"), p.get("fin"), p.get("minutos"), p.get("motivo")] for p in pausas])

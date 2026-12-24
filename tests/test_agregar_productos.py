@@ -7,14 +7,18 @@ from fastapi import FastAPI
 from sqlalchemy import select
 from database import engine, Base, AsyncSessionLocal
 import models.models as M
-from routers import inventario, inventario_fin, inventario_agr, inventario_hist
+from io import BytesIO
+from openpyxl import load_workbook
+from routers import inventario, inventario_fin, inventario_agr, inventario_hist, inventario_xlsx
 from services.permisos import usuario_actual
 
 app = FastAPI()
-for r in (inventario.router, inventario_fin.router, inventario_agr.router, inventario_hist.router): app.include_router(r, prefix="/api/inventario")
+for r in (inventario.router, inventario_fin.router, inventario_agr.router, inventario_hist.router, inventario_xlsx.router): app.include_router(r, prefix="/api/inventario")
 quien = {"rol": "auditor", "sub": "aud1@x.com"}
 async def fake(): return {"sub": quien["sub"], "rol": "usuario", "modulos": {"inventario": quien["rol"]}}
 app.dependency_overrides[usuario_actual] = fake
+async def _alm(): return [{"codigo": "MELI", "nombre": "MERCADO LIBRE"}, {"codigo": "ALM-PT", "nombre": "ALMACEN PASO DEL TORO"}]
+inventario_agr.O.almacenes_odoo = _alm
 FALLAS = []
 def chk(ok, msg):
     if not ok: FALLAS.append(msg); print("FALLA:", msg)
@@ -60,6 +64,25 @@ async def main():
         quien["rol"] = "admin"; quien["sub"] = "adm@x.com"
         H = (await c.get("/api/inventario/conteos/C1/historial")).json(); chk(any(x["accion"] == "AGREGA_PRODUCTOS" for x in H["filas"]), "historial")
         L = (await c.get("/api/inventario/conteos/C1/incidencias")).json(); chk(sum(1 for i in L if i["tipo"] == "productos_agregados") == 3, f"lista incidencias {len(L)}")
+        # virtual en fisico: almacen de Odoo
+        V = dict(codigo="U1", tipo="virtual_fisico")
+        r = await c.get("/api/inventario/almacenes-odoo"); chk(r.status_code == 200 and len(r.json()["almacenes"]) == 2 and r.json()["fuente"] == "odoo", f"almacenes {r.text[:150]}")
+        chk((await c.post(URL, json={**V, "productos": [{"producto": "OTRO2", "cantidad": 1}], "confirmar": True})).status_code == 422, "virtual sin almacen")
+        chk((await c.post(URL, json={**V, "almacen_virtual": "NO EXISTE", "productos": [{"producto": "OTRO2", "cantidad": 1}], "confirmar": True})).status_code == 422, "almacen que no es de Odoo")
+        r = await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "OTRO2", "cantidad": 4}], "detalle": "apartado para despacho", "confirmar": True}); chk(r.status_code == 200, f"virtual nuevo {r.text[:200]}")
+        async with AsyncSessionLocal() as s:
+            l = (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.codigo == "U1", M.InvConteoLinea.producto == "OTRO2"))).scalar_one(); chk(l.contado == 6, f"suma al conteo de PT {l.contado}")
+        # ya contado: solo marca, no suma
+        r = await c.post(URL, json={**V, "almacen_virtual": "MERCADO LIBRE", "productos": [{"producto": "HKEM3", "cantidad": 5, "ya_contado": True}]}); chk(r.status_code == 200, f"ya contado {r.text[:200]}")
+        async with AsyncSessionLocal() as s:
+            l = (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.producto == "HKEM3"))).scalar_one(); chk(l.contado == 13, f"ya contado no suma {l.contado}")
+        chk((await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "HKEM3", "cantidad": 99, "ya_contado": True}]})).status_code == 422, "marca mas de lo contado")
+        chk((await c.post(URL, json={**V, "almacen_virtual": "MELI", "productos": [{"producto": "SINCUENTA", "cantidad": 1, "ya_contado": True}]})).status_code == 422, "ya contado sin cuenta")
+        VF = (await c.get("/api/inventario/conteos/C1/virtual-fisico")).json()
+        chk(len(VF["filas"]) == 2 and VF["piezas"] == 9 and {g["almacen"] for g in VF["por_almacen"]} == {"MELI", "MERCADO LIBRE"}, f"virtual-fisico {VF['por_almacen']}")
+        chk(abs(VF["valor"] - 20.0) < 1e-6, f"valor {VF['valor']}")   # OTRO2 costo 5 x 4
+        x = await c.get("/api/inventario/conteos/C1/resultados.xlsx"); chk(x.status_code == 200 and "Virtual en fisico" in load_workbook(BytesIO(x.content)).sheetnames, "hoja Excel")
+        H = (await c.get("/api/inventario/conteos/C1/historial")).json(); chk(any(f["accion"] == "VIRTUAL_EN_FISICO" for f in H["filas"]), "historial virtual")
         # conteo cerrado
         async with AsyncSessionLocal() as s:
             cc = await s.get(M.InvConteo, "C1"); cc.estatus = "cerrado"; await s.commit()

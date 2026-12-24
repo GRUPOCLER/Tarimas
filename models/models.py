@@ -630,6 +630,7 @@ class InvIncidencia(Base):
     auditor          = Column(String(80))
     impacto          = Column(String(40))
     accion           = Column(String(60))
+    almacen_virtual  = Column(String(120))   # solo 'virtual_fisico': almacen de Odoo al que pertenece el producto
 
 
 class InvCosto(Base):

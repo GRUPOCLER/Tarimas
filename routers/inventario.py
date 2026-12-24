@@ -752,7 +752,7 @@ from services import inv_analisis as A
 
 TIPOS_INC = {"sin_registro": "Producto sin registro en sistema", "ubicacion_equivocada": "Producto en ubicación equivocada", "no_localizado": "Producto no localizado",
              "danado": "Producto dañado o golpeado", "defectuoso": "Producto defectuoso (falla)", "empaque": "Empaque abierto o kit incompleto",
-             "sobrante": "Sobrante en ubicación", "codigo_barras": "Código de barras no lee o no coincide", "diferencia": "Código con diferencia", "productos_agregados": "Productos agregados al conteo (no se contaron al inicio)", "otro": "Otro"}
+             "sobrante": "Sobrante en ubicación", "codigo_barras": "Código de barras no lee o no coincide", "diferencia": "Código con diferencia", "productos_agregados": "Productos agregados al conteo (no se contaron al inicio)", "virtual_fisico": "Producto de almacén virtual que está físicamente en PT", "otro": "Otro"}
 IMPACTOS_INC = ["Vendible — sin afectación", "No vendible", "Requiere revisión técnica", "No aplica"]
 ACCIONES_INC = ["Se dejó en sitio", "Se reportó a Operaciones para reubicar", "Pendiente de definir"]
 
@@ -764,7 +764,7 @@ async def incidencias_de(db, id_):
 def ser_inc(r):
     return {"id": txt(r.id), "id_conteo": txt(r.id_conteo), "fecha": iso(r.fecha), "reportado_por": txt(r.reportado_por), "auditor": txt(r.auditor) or txt(r.reportado_por),
             "codigo": txt(r.codigo), "producto": txt(r.producto), "descripcion": txt(r.producto_desc), "tipo": txt(r.tipo), "tipo_txt": TIPOS_INC.get(txt(r.tipo), txt(r.tipo)),
-            "cantidad": num(r.cantidad), "impacto": txt(r.impacto), "accion": txt(r.accion), "detalle": txt(r.detalle), "evidencia": txt(r.evidencia),
+            "cantidad": num(r.cantidad), "impacto": txt(r.impacto), "accion": txt(r.accion), "detalle": txt(r.detalle), "almacen_virtual": txt(r.almacen_virtual), "evidencia": txt(r.evidencia),
             "estado": txt(r.estado) or "abierta", "resuelta_por": txt(r.resuelta_por), "fecha_resolucion": iso(r.fecha_resolucion), "nota_resolucion": txt(r.nota_resolucion)}
 
 
@@ -945,7 +945,7 @@ async def api_crear_inc(id_: str, body: dict, db: AsyncSession = Depends(get_db)
     if c.estatus == "cerrado": raise HTTPException(409, "El conteo esta cerrado")
     tipo = txt(body.get("tipo"))
     if tipo not in TIPOS_INC: raise HTTPException(422, "Elige el tipo de incidencia")
-    if tipo == "productos_agregados": raise HTTPException(422, "Para agregar productos usa la opcion de agregar productos: ahi se indica la ubicacion y la lista, y se suman al conteo")
+    if tipo in ("productos_agregados", "virtual_fisico"): raise HTTPException(422, "Para agregar productos usa la opcion de agregar productos: ahi se indica la ubicacion y la lista, y se suman al conteo")
     prod, cod = txt(body.get("producto"))[:120], txt(body.get("codigo")).upper()
     if not cod: raise HTTPException(422, "Indica la ubicacion")
     if not prod: raise HTTPException(422, "Indica el numero de parte o descripcion")
