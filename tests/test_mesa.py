@@ -36,6 +36,7 @@ async def main():
         s.add(M.InvUbicacion(codigo="DEV-01", bodega="B", zona="BRONCE", almacen_id=1, almacen="Paso del Toro (PT)"))
         s.add(M.InvExistencia(codigo="PT-A1", producto="HYPER12", cantidad=5, reservado=4)); s.add(M.InvExistencia(codigo="ME-A1", producto="HYPER12", cantidad=9, reservado=0))
         s.add(M.InvExistencia(codigo="PT-A1", producto="HKEM3", cantidad=7, reservado=0)); s.add(M.InvExistencia(codigo="ME-A1", producto="HKEM3", cantidad=7, reservado=0))
+        s.add(M.MesaParametro(clave="prioridad_almacenes", valor="PT,Merida,Puebla,Monterrey"))
         s.add(M.GuiaEnvio(llave="V1|G1", orden="V1", orden_n="V1", guia="G1", paqueteria="Estafeta", bultos=1, estado="En ruta"))
         await s.commit()
     tr = httpx.ASGITransport(app=app)

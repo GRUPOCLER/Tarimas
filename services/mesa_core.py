@@ -8,7 +8,7 @@ def ahora_mx() -> datetime:
     """Hora de Mexico (sin zona), para fechas y dias naturales del modulo."""
     return datetime.now(ZoneInfo("America/Mexico_City")).replace(tzinfo=None, microsecond=0)
 
-PLATAFORMAS_DEF = "Mercado Libre,Amazon,Liverpool,Elektra,Coppel"
+PLATAFORMAS_DEF = "Mercado Libre,Full Meli,Amazon,Walmart,Coppel,Liverpool,Elektra,Sears,Pagina Oficial"   # las de la hoja FACTURAS 2026
 CAUSAS = {"cliente_cancelo": "El cliente cancelo", "paqueteria_no_recolecto": "La paqueteria no recolecto", "guia_sin_escaneo": "Guia sin escaneo",
           "producto_equivocado": "Producto equivocado", "equipo_dos_partes": "Equipo en dos partes", "otra": "Otra"}
 ESTADOS_EXC = ["REPORTADA", "RESGUARDADA", "REUTILIZADA", "DEVOLUCION", "CERRADA"]
@@ -25,7 +25,8 @@ PARAMETROS = {
     "min_timbrada": ("60", "Tiempo objetivo en TIMBRADA (min)"),
     "dias_aviso_exc": ("4", "Dia natural en espera en que se avisa de una partida resguardada (RN-12)"),
     "dias_vencida_exc": ("5", "Dia natural en que debe solicitarse la devolucion (RN-12)"),
-    "prioridad_almacenes": ("PT,Merida,Puebla,Monterrey", "Orden de prioridad de almacenes (CU-05)"),
+    "prioridad_almacenes": ("PT,Merida,Puebla,Monterrey,Elite GDL,Oaxaca", "Orden de prioridad de almacenes (CU-05). Elite GDL y Oaxaca salen en la hoja actual: confirmar su lugar"),
+    "almacen_virtual": ('{"Mercado Libre":"MELI","Full Meli":"FULL","Amazon":"AMAZON","Walmart":"AMAZON","Coppel":"AMAZON","Liverpool":"CLES","Elektra":"CLES","Sears":"CLES","Pagina Oficial":"ECOMMERC"}', "Almacen virtual de Raiker por plataforma (JSON), tal como se usa hoy en la hoja. Sirve para leer la entrada de Odoo"),
     "mapa_almacenes": ("{}", "Mapa nombre -> id de almacen en Odoo, en JSON. Ej. {\"PT\": 1}"),
     "company_ecor_id": ("", "ID de la compania ECOR en Odoo"), "company_raiker_id": ("", "ID de la compania Raiker en Odoo"),
     "campo_uuid": ("l10n_mx_edi_cfdi_uuid", "Campo del UUID en account.move (confirmar con Sistemas)"),

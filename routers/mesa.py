@@ -258,7 +258,7 @@ async def api_guardar_parametros(body: dict, db: AsyncSession = Depends(get_db),
     for k, v in (body or {}).items():
         if k not in C.PARAMETROS: raise HTTPException(422, f"Parametro desconocido: {k}")
         v = t(v)
-        if k == "mapa_almacenes" and C.parse_json(v, None) is None: raise HTTPException(422, "El mapa de almacenes debe ser un JSON valido.")
+        if k in ("mapa_almacenes", "almacen_virtual") and C.parse_json(v, None) is None: raise HTTPException(422, "El mapa debe ser un JSON valido.")
         if k in ("max_tandas_abiertas", "dias_aviso_exc", "dias_vencida_exc") or k.startswith("min_"):
             if not v.isdigit(): raise HTTPException(422, f"«{k}» debe ser un numero entero.")
         if k == "tolerancia_importe":
