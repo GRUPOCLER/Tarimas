@@ -635,6 +635,8 @@ class InvIncidencia(Base):
     odoo_cantidad    = Column(Float)         # existencia que Odoo tiene de ese producto en ese almacen
     odoo_reservado   = Column(Float)
     odoo_fecha       = Column(DateTime)
+    pasada_fecha     = Column(DateTime)   # cuando un sobrante registrado como incidencia se paso al conteo
+    pasada_por       = Column(String(120))
 
 
 class InvCosto(Base):

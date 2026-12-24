@@ -1,5 +1,5 @@
 """Conteo de almacenes que no son PT. Uso: DATABASE_URL=postgresql://postgres@127.0.0.1:5544/tar_t python tests/test_otros_almacenes.py"""
-import os, sys, asyncio
+import os, sys, asyncio, datetime as dt
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres@127.0.0.1:5544/tar_t")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx
@@ -70,10 +70,26 @@ async def main():
         quien.update(rol="auditor", sub="aud@x.com")
         cap = await c.post(f"/api/inventario/conteos/{cid}/capturar", json={"codigo": "MER-A1", "lineas": [{"producto": "HKEM3", "contado": 7}, {"producto": "RLM650", "contado": 3}], "confirmar": True}); chk(cap.status_code == 200, f"capturar {cap.status_code} {cap.text[:150]}")
         quien.update(rol="admin", sub="adm@x.com")
+        # sobrante registrado como incidencia -> pasarlo al conteo
+        async with AsyncSessionLocal() as s:
+            for iid, cod, prod, cant in (("INC-S1", "MER-A1", "HKEM3", 2), ("INC-S2", "MER-A1", "NUEVO9", 4), ("INC-S3", "OTR-B1", "P3", 1)):
+                s.add(M.InvIncidencia(id=iid, id_conteo=cid, fecha=dt.datetime.now(), reportado_por="aud@x.com", codigo=cod, producto=prod, tipo="sobrante", cantidad=cant, impacto="No aplica", accion="Se dejó en sitio", detalle="Estaba detras de la tarima", estado="abierta"))
+            s.add(M.InvIncidencia(id="INC-D1", id_conteo=cid, fecha=dt.datetime.now(), reportado_por="aud@x.com", codigo="MER-A1", producto="X", tipo="danado", cantidad=1, estado="abierta")); await s.commit()
+        I = "/api/inventario/incidencias/"
+        quien["rol"] = "auditor"; chk((await c.post(I + "INC-S1/pasar-al-conteo", json={})).status_code == 403, "auditor no puede pasar"); quien["rol"] = "admin"
+        chk((await c.post(I + "INC-D1/pasar-al-conteo", json={})).status_code == 422, "solo sobrantes")
+        r1 = await c.post(I + "INC-S1/pasar-al-conteo", json={}); chk(r1.status_code == 200 and r1.json()["estado"] == "resuelta" and r1.json()["pasada_por"] == "adm@x.com" and "Pasada al conteo" in r1.json()["nota_resolucion"], f"pasar suma {r1.text[:200]}")
+        chk((await c.post(I + "INC-S1/pasar-al-conteo", json={})).status_code == 409, "no se pasa dos veces")
+        chk((await c.post(I + "INC-S2/pasar-al-conteo", json={})).status_code == 200, "producto nuevo")
+        chk((await c.post(I + "INC-S3/pasar-al-conteo", json={})).status_code == 409, "ubicacion pendiente no se puede")
+        async with AsyncSessionLocal() as s:
+            ls = {(l.codigo, l.producto): l for l in (await s.execute(select(M.InvConteoLinea).where(M.InvConteoLinea.id_conteo == cid))).scalars()}
+            chk(ls[("MER-A1", "HKEM3")].contado == 9, f"suma 7+2 {ls[('MER-A1','HKEM3')].contado}")
+            n = ls[("MER-A1", "NUEVO9")]; chk(n.contado == 4 and n.inesperado and n.origen == "agregado", "linea nueva inesperada")
         # mapa: solo las ubicaciones de este conteo (no el plano de PT), en cuadricula
         m = (await c.get(f"/api/inventario/conteos/{cid}/mapa")).json()
         chk(len(m["items"]) == 5 and not any(i["c"] == "ADISR1AC01N01" for i in m["items"]), f"mapa {len(m['items'])}")
-        chk(m["cuenta"]["ok"] == 1 and m["cuenta"]["pendiente"] == 4, f"cuenta mapa {m['cuenta']}")
+        chk(m["cuenta"]["dif"] == 1 and m["cuenta"]["pendiente"] == 4, f"cuenta mapa {m['cuenta']}")
         chk(all(i["w"] > 0 and i["h"] > 0 for i in m["items"]), "cuadricula con tamano")
         r = (await c.post(P + "/resumen", json={"almacen": "ALM-MER", "generica": True})).json(); chk(r["ubicaciones"] == 1 and r["piezas"] == 24 and r["productos"] == 5, f"generica {r}")
         r = await c.post(P + "/conteo", json={"almacen": "ALM-MER", "generica": True, "ubicacion_generica": "ALM-MER/Exis"}); chk(r.status_code == 200, f"conteo generico {r.text[:150]}"); gid = r.json()["id"]

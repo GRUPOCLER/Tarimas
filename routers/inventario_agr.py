@@ -149,6 +149,43 @@ async def api_agregar_productos(id_: str, body: dict, db: AsyncSession = Depends
     return {"ok": True, "agregados": len(items), "incidencias": inc_ids}
 
 
+@router.post("/incidencias/{iid}/pasar-al-conteo")
+async def api_pasar_sobrante(iid: str, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Suma al conteo las piezas de una incidencia de tipo «sobrante» (producto que estaba ahi y no se habia contado). Solo gestor. La incidencia queda resuelta
+    y conserva el motivo; no se puede pasar dos veces."""
+    exige_gestor(u)
+    r = await db.get(InvIncidencia, txt(iid))
+    if not r: raise HTTPException(404, "No existe esa incidencia")
+    if txt(r.tipo) != "sobrante": raise HTTPException(422, "Solo las incidencias de tipo «Sobrante en ubicación» se pasan al conteo")
+    if r.pasada_fecha: raise HTTPException(409, f"Ya se paso al conteo el {r.pasada_fecha:%d/%m/%Y %H:%M} ({txt(r.pasada_por)})")
+    if not txt(r.id_conteo): raise HTTPException(422, "La incidencia no esta ligada a un conteo")
+    c = await conteo_o_404(db, r.id_conteo)
+    if c.estatus == "cerrado": raise HTTPException(409, "El conteo esta cerrado")
+    if c.estatus == "pausado": raise HTTPException(409, "El conteo esta en PAUSA: reanudalo para pasar el sobrante")
+    cant = num(r.cantidad)
+    if not cant > 0: raise HTTPException(422, "La incidencia no tiene cantidad")
+    ub = await ubic_conteo(db, c.id, txt(r.codigo).upper())
+    if ub.estado == "pendiente": raise HTTPException(409, f"La ubicacion {ub.codigo} aun no se cuenta: el auditor debe incluir ese producto en su captura.")
+    if ub.estado == "reconteo": raise HTTPException(409, f"La ubicacion {ub.codigo} esta en reconteo: incluye ese producto al capturar el reconteo.")
+    cache = await claves_conocidas(db)
+    prod = txt(cache.get(norm_clave(txt(r.producto)), txt(r.producto)))
+    l = next((x for x in await lineas_de(db, c.id) if x.codigo == ub.codigo and txt(x.producto).upper() == prod.upper()), None)
+    t = ahora()
+    if l is not None:
+        antes = num(l.contado) if l.contado is not None else 0
+        l.contado = antes + cant; l.veces = (l.veces or 0) + 1; l.contado_por = u["email"]; l.fecha_conteo = t
+        res = f"Se sumaron {cant:g} a lo contado ({antes:g}); ahora {l.contado:g}"
+    else:
+        db.add(InvConteoLinea(id_conteo=c.id, codigo=ub.codigo, producto=prod, producto_desc=txt(r.producto_desc)[:250], esperado=0, contado=cant, inesperado=True, veces=1,
+                              contado_por=u["email"], fecha_conteo=t, origen="agregado"))
+        res = f"Producto agregado al conteo con {cant:g} pzs"
+    r.pasada_fecha = t; r.pasada_por = u["email"]; r.estado = "resuelta"; r.resuelta_por = u["email"]; r.fecha_resolucion = t
+    r.nota_resolucion = (f"Pasada al conteo en {ub.codigo}: {res}. " + (txt(body.get("nota")) or ""))[:500]
+    await log(db, u["email"], "SOBRANTE_AL_CONTEO", f"{c.id} {ub.codigo} {prod}={cant:g} ({r.id}) · {res}")
+    await db.commit()
+    return ser_inc(r)
+
+
 async def virtual_fisico_de(db, id_):
     """Productos de almacenes virtuales de Odoo que estan fisicamente en PT, segun las incidencias del conteo."""
     cm = await costos_mapa(db); filas = []
