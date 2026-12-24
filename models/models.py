@@ -731,6 +731,77 @@ class InvCorte(Base):
     sha256    = Column(String(64))
     bytes     = Column(Integer)
     datos     = Column(LargeBinary)  # reporte completo, JSON comprimido
+# ── MESA DE CONTROL E-COMMERCE ────────────────────────────────
+class MesaParametro(Base):
+    __tablename__ = "mesa_parametros"
+    clave       = Column(String(60), primary_key=True)
+    valor       = Column(Text)
+    actualizado_por = Column(String(80))
+    actualizado_en  = Column(DateTime)
+
+
+class MesaUsuarioPlat(Base):
+    """Plataformas que opera cada Coordinador/a de Plataforma (solo ve y opera esas)."""
+    __tablename__ = "mesa_usuario_plat"
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    usuario   = Column(String(50), index=True, nullable=False)
+    plataforma = Column(String(40), nullable=False)
+    __table_args__ = (UniqueConstraint("usuario", "plataforma", name="uq_mesa_usuario_plat"),)
+
+
+class MesaExcepcion(Base):
+    """Partida no enviada: REPORTADA -> RESGUARDADA -> REUTILIZADA | DEVOLUCION -> CERRADA."""
+    __tablename__ = "mesa_excepciones"
+    id          = Column(String(20), primary_key=True)          # EXC-AAAAMMDD-NN
+    estado      = Column(String(14), index=True, default="REPORTADA")
+    fecha_no_envio = Column(DateTime)                           # dia en que no salio
+    fecha_reporte  = Column(DateTime)
+    reportada_por  = Column(String(80))
+    plataforma  = Column(String(40), index=True)
+    tanda_folio = Column(String(30), index=True)
+    venta_folio = Column(String(60), index=True)
+    sku         = Column(String(60), index=True)
+    descripcion = Column(String(250))
+    piezas      = Column(Float, default=1)
+    causa       = Column(String(30))
+    causa_detalle = Column(Text)
+    tiene_factura_raiker = Column(Boolean, default=False)
+    ubicacion_resguardo = Column(String(80))
+    evidencia   = Column(Text)                                  # fotos o notas de resguardo
+    fecha_resguardo = Column(DateTime)
+    resguardada_por = Column(String(80))
+    venta_nueva = Column(String(60))
+    fecha_reutiliza = Column(DateTime)
+    fecha_devolucion = Column(DateTime)
+    solicitada_por = Column(String(80))
+    motivo_devolucion = Column(Text)
+    nc_encontradas = Column(Text)                               # JSON de notas de credito leidas de Odoo
+    fecha_cierre = Column(DateTime)
+
+
+class MesaFoto(Base):
+    """Evidencia del resguardo de una partida no enviada (misma reduccion que las fotos de Rehabilitados y OV)."""
+    __tablename__ = "mesa_fotos"
+    id         = Column(String(12), primary_key=True, default=gen_id)
+    excepcion  = Column(String(20), index=True, nullable=False)
+    nota       = Column(String(120))
+    nombre     = Column(String(150))
+    tam        = Column(Integer, default=0)
+    subido_en  = Column(DateTime, server_default=func.now())
+    subido_por = Column(String(60))
+    contenido  = Column(LargeBinary)
+    miniatura  = Column(LargeBinary)
+
+
+class MesaBitacora(Base):
+    __tablename__ = "mesa_bitacora"
+    id      = Column(Integer, primary_key=True, autoincrement=True)
+    fecha   = Column(DateTime, index=True)
+    usuario = Column(String(80))
+    entidad = Column(String(20), index=True)    # EXCEPCION | PARAMETRO | USUARIO | SISTEMA
+    folio   = Column(String(40), index=True)
+    accion  = Column(String(40))
+    detalle = Column(Text)
 
 
 class InvLog(Base):

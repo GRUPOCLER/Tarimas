@@ -29,6 +29,14 @@ ROLES_INFO = {
     "visualizador": "Solo lectura: ve toda la informacion del modulo y no puede crear, editar, cargar, aprobar, imprimir ni cancelar nada",
     "seguimiento": "Seguimiento: consulta cualquier OV y ve el listado completo de guias de paqueteria",
     "sucursal":    "Sucursal Raiker: confirma lo recibido de sus OV y reporta diferencias con evidencia",
+    "coord_plataforma": "Mesa E-commerce: valida pedidos y arma tandas de sus plataformas; reporta partidas no enviadas",
+    "coord_operativa": "Mesa E-commerce: libera tandas, registra la OV, envia el paquete y confirma recoleccion",
+    "facturista":  "Mesa E-commerce: prepara y aprueba la facturacion de la tanda, concilia ingresos y emite las notas de credito",
+    "dev_adm":     "Mesa E-commerce (devoluciones, administrativo): decide reutilizar o devolver una partida no enviada y solicita la nota de credito",
+    "dev_op":      "Mesa E-commerce (devoluciones, operativo): recibe y resguarda fisicamente la partida no enviada",
+    "demanda_inv": "Mesa E-commerce: mantiene la prioridad de almacenes y consulta existencias y quiebres",
+    "coord_comercial": "Mesa E-commerce: consulta facturacion y conciliacion; recibe discrepancias",
+    "embarques_ecom": "Embarques (Mesa E-commerce): reporta partidas no enviadas y confirma recoleccion",
     "compras":     "Compras: consulta el reporte de Servicio y Garantia (incidencias y refacciones); no carga la base",
 }
 
@@ -72,6 +80,11 @@ MODULOS = {
         "nombre": "Servicio y Garantía para Compras", "ruta": "/compras-syg", "disponible": True,
         "desc": "Incidencias por producto, refacciones utilizadas, 80/20 y revisión de errores de captura contra los catálogos",
         "roles": ["compras", "gerente"],
+    },
+    "mesa_ecom": {
+        "nombre": "Mesa de Control E-commerce", "ruta": "/mesa-ecommerce", "disponible": True,
+        "desc": "Venta e-commerce de Raiker por tandas: partidas no enviadas, seguimiento a recoleccion, lectura de Odoo, facturacion y conciliacion (solo lectura en Odoo)",
+        "roles": ["coord_plataforma", "coord_operativa", "facturista", "dev_adm", "dev_op", "demanda_inv", "coord_comercial", "embarques_ecom", "gerente"],
     },
     "portal_ov": {
         "nombre": "Seguimiento de OV y guías", "ruta": "/portal", "disponible": True,
