@@ -5,14 +5,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx, openpyxl
 from fastapi import FastAPI
 from database import engine, Base
-from routers import inventario, inventario_cons, inventario_fin
+from routers import inventario, inventario_cons, inventario_fin, inventario_desemp
 import datetime as dt
 import models.models as M
 from routers.inventario_fin import clas_txt, clasificar_skus
 from database import AsyncSessionLocal
 from services.permisos import usuario_actual
 app = FastAPI()
-for r_ in (inventario.router, inventario_cons.router): app.include_router(r_, prefix="/api/inventario")
+for r_ in (inventario.router, inventario_cons.router, inventario_desemp.router): app.include_router(r_, prefix="/api/inventario")
 quien = {"rol": "gerente"}
 async def fake(): return {"sub": "g@x.com", "rol": "usuario", "modulos": {"inventario": quien["rol"]}}
 app.dependency_overrides[usuario_actual] = fake
@@ -50,6 +50,16 @@ async def main():
         quien["rol"] = "auditor"; ln = {x["producto"]: x for x in (await c.get("/api/inventario/conteos/CX/ubicacion/U1")).json()["lineas"]}
         chk(ln["A-1"]["division"] == "BOMBEO" and ln["A-1"]["grupo_prod"] == "BOMBAS" and ln["B-2"]["division"] == "" and ln["ZZ"]["division"] == "", f"captura {ln}")
         quien["rol"] = "gerente"
+        gr = (await c.get("/api/inventario/conteos/CX/grupos")).json()
+        chk(gr and {d["nombre"]: d["productos"] for d in gr[0]["divisiones"]} == {"BOMBEO": 1, "Sin clasificar": 2}, f"grupos con divisiones {gr}")
+        async with AsyncSessionLocal() as s_:
+            from sqlalchemy import update
+            await s_.execute(update(M.InvConteoLinea).where(M.InvConteoLinea.id_conteo == "CX", M.InvConteoLinea.producto == "A-1").values(contado=0))
+            await s_.execute(update(M.InvConteoLinea).where(M.InvConteoLinea.id_conteo == "CX", M.InvConteoLinea.producto == "B-2").values(contado=1))
+            await s_.commit()
+        dd = (await c.get("/api/inventario/conteos/CX/desempeno")).json()
+        pd = {x["nombre"]: x for x in dd.get("por_division", [])}
+        chk(pd.get("BOMBEO", {}).get("con_diferencia") == 1 and pd.get("Sin clasificar", {}).get("con_diferencia") == 0 and pd["BOMBEO"]["pct"] == 100.0, f"desempeno por division {pd}")
         if len(sys.argv) > 1:
             r = await c.post(U + "/importar", files={"archivo": ("DF.xlsx", open(sys.argv[1], "rb").read())}); j = r.json()
             print("REAL", r.status_code, j["productos"], j["sin_clasificar"], j["divisiones"])

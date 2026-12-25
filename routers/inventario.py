@@ -605,16 +605,27 @@ async def api_detalle_conteo(id_: str, db: AsyncSession = Depends(get_db), u: di
 @router.get("/conteos/{id_}/grupos")
 async def api_grupos(id_: str, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u); await conteo_o_404(db, id_)
-    g = {}
+    from routers.inventario_fin import clasif_de
+    g, gub = {}, {}
     for x in await ubs_de(db, id_):
-        k = txt(x.grupo) or "Sin grupo"
-        o = g.setdefault(k, {"grupo": k, "total": 0, "contadas": 0, "asignados": set()})
+        k = txt(x.grupo) or "Sin grupo"; gub[txt(x.codigo)] = k
+        o = g.setdefault(k, {"grupo": k, "total": 0, "contadas": 0, "asignados": set(), "divs": {}})
         o["total"] += 1; o["contadas"] += x.estado == "contada"; o["asignados"].add(txt(x.asignado_a))
+    ls = [l for l in await lineas_de(db, id_) if not l.inesperado]
+    cl = await clasif_de(db, {txt(l.producto) for l in ls})
+    vistos = set()
+    for l in ls:
+        k = gub.get(txt(l.codigo))
+        if k is None or (k, txt(l.producto)) in vistos: continue
+        vistos.add((k, txt(l.producto)))
+        d = (cl.get(txt(l.producto)) or ("", ""))[0] or "Sin clasificar"
+        g[k]["divs"][d] = g[k]["divs"].get(d, 0) + 1
     out = []
     for k in sorted(g, key=lambda s: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]):
         as_ = [a for a in g[k]["asignados"] if a]
         out.append({"grupo": k, "total": g[k]["total"], "contadas": g[k]["contadas"],
-                    "asignado_a": as_[0] if len(as_) == 1 and len(g[k]["asignados"]) == 1 else ("varios" if as_ else "")})
+                    "asignado_a": as_[0] if len(as_) == 1 and len(g[k]["asignados"]) == 1 else ("varios" if as_ else ""),
+                    "divisiones": [{"nombre": n, "productos": c} for n, c in sorted(g[k]["divs"].items(), key=lambda t: -t[1])]})
     return out
 
 
