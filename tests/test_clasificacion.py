@@ -5,11 +5,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx, openpyxl
 from fastapi import FastAPI
 from database import engine, Base
-from routers import inventario_cons, inventario_fin
+from routers import inventario, inventario_cons, inventario_fin
+import datetime as dt
+import models.models as M
 from routers.inventario_fin import clas_txt, clasificar_skus
 from database import AsyncSessionLocal
 from services.permisos import usuario_actual
-app = FastAPI(); app.include_router(inventario_cons.router, prefix="/api/inventario")
+app = FastAPI()
+for r_ in (inventario.router, inventario_cons.router): app.include_router(r_, prefix="/api/inventario")
 quien = {"rol": "gerente"}
 async def fake(): return {"sub": "g@x.com", "rol": "usuario", "modulos": {"inventario": quien["rol"]}}
 app.dependency_overrides[usuario_actual] = fake
@@ -39,6 +42,14 @@ async def main():
         dv = {s["producto"]: s["division"] for s in skus}
         chk(dv == {"A-1": "BOMBEO", "B-2": "Sin clasificar", "C-3": "AGRICOLA", "ZZ": "Sin clasificar"}, f"division {dv}")
         chk(cl["cobertura"] == {"clasificados": 2, "total": 4}, f"cobertura {cl['cobertura']}")
+        async with AsyncSessionLocal() as s_:
+            s_.add(M.InvConteo(id="CX", nombre="X", alcance="x", ciego=False, estatus="abierto", creado_por="g", fecha=dt.datetime.now(), tipo="ubicacion"))
+            s_.add(M.InvConteoUbic(id_conteo="CX", codigo="U1", bodega="B", estado="pendiente", ronda=1))
+            for p in ("A-1", "B-2", "ZZ"): s_.add(M.InvConteoLinea(id_conteo="CX", codigo="U1", producto=p, producto_desc="d", esperado=1, contado=None, inesperado=False, veces=0))
+            await s_.commit()
+        quien["rol"] = "auditor"; ln = {x["producto"]: x for x in (await c.get("/api/inventario/conteos/CX/ubicacion/U1")).json()["lineas"]}
+        chk(ln["A-1"]["division"] == "BOMBEO" and ln["A-1"]["grupo_prod"] == "BOMBAS" and ln["B-2"]["division"] == "" and ln["ZZ"]["division"] == "", f"captura {ln}")
+        quien["rol"] = "gerente"
         if len(sys.argv) > 1:
             r = await c.post(U + "/importar", files={"archivo": ("DF.xlsx", open(sys.argv[1], "rb").read())}); j = r.json()
             print("REAL", r.status_code, j["productos"], j["sin_clasificar"], j["divisiones"])

@@ -668,10 +668,13 @@ async def api_ver_ubicacion(id_: str, codigo: str, db: AsyncSession = Depends(ge
     ciego = (rec or bool(c.ciego)) and c.estatus != "cerrado"
     ls = [l for l in await lineas_de(db, id_) if l.codigo == codigo and not (rec and l.inesperado)]
     ls.sort(key=lambda l: txt(l.producto))
+    from routers.inventario_fin import clasif_de
+    cl = await clasif_de(db, [l.producto for l in ls])
     return {"codigo": codigo, "bodega": txt(ub.bodega), "zona": txt(ub.zona), "grupo": txt(ub.grupo), "asignado_a": txt(ub.asignado_a), "estado": ub.estado,
             "ronda": ub.ronda or 1, "modo_reco": ("previo" if previo else "ciego") if rec_todo else "", "nota": "" if rec else txt(ub.nota), "ciego": ciego,
             "lineas": [{"producto": txt(l.producto), "descripcion": txt(l.producto_desc), "esperado": None if ciego else num(l.esperado),
                         "contado": None if (rec or l.contado is None) else num(l.contado), "inesperado": bool(l.inesperado),
+                        "division": cl.get(txt(l.producto), ("", ""))[0], "grupo_prod": cl.get(txt(l.producto), ("", ""))[1],
                         "otra_un": es_otra_un(bool(l.inesperado), l.origen, l.producto, cat)} for l in ls]}
 
 

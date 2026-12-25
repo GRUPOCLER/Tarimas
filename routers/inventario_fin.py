@@ -144,6 +144,24 @@ def clas_txt(v):
     return t if t and t.upper() not in _NO_CLASIF else ""
 
 
+async def clasif_de(db, productos):
+    """{producto: (division, grupo)} segun el maestro de clasificacion; solo los que tienen division o grupo reales."""
+    from parsers.sap_ov_refacciones import norm_codigo
+    cand = {}
+    for p in {txt(x) for x in productos if txt(x)}:
+        for n in {norm_codigo(p), O.norm_sku(p)}:
+            if n: cand.setdefault(n, set()).add(p)
+    mapa, out = {}, {}
+    ks = list(cand)
+    for i in range(0, len(ks), 2000):
+        for x in (await db.execute(select(CatalogoRefacciones).where(CatalogoRefacciones.codigo_norm.in_(ks[i:i + 2000])))).scalars():
+            mapa[x.codigo_norm] = (clas_txt(x.division), clas_txt(x.grupo))
+    for n, ps in cand.items():
+        if n in mapa and any(mapa[n]):
+            for p in ps: out.setdefault(p, mapa[n])
+    return out
+
+
 async def clasificar_skus(db, skus):
     """Division y grupo de cada producto segun el maestro de categorias (CATEGORIAS de SAP). Agrupa valores y compensacion por division y por grupo."""
     from parsers.sap_ov_refacciones import norm_codigo

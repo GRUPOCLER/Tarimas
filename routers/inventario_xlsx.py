@@ -68,9 +68,10 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
     for row in ws.iter_rows(min_row=2, max_col=1):
         if row[0].value: row[0].font = Font(bold=True)
 
-    cols = ["Ubicacion", "Bodega", "Zona", "Clave", "Descripcion", "Sistema", "Contado", "Diferencia", "% dif.", "Costo unit.", "Valor dif.", "No esperado", "Contado por", "Veces capturado"]
+    clas = {x["producto"]: (x.get("division", ""), x.get("grupo", "")) for x in (r.get("inventario") or [])}
+    cols = ["Ubicacion", "Bodega", "Zona", "Clave", "Descripcion", "Sistema", "Contado", "Diferencia", "% dif.", "Costo unit.", "Valor dif.", "No esperado", "Contado por", "Veces capturado", "Division", "Grupo"]
     fila = lambda d: [d["codigo"], d["bodega"], d["zona"], d["producto"], d["descripcion"], d["esperado"], d["contado"], d["diferencia"], d["pct"], d["costo"] or None, d["valor"],
-                      "SI" if d["inesperado"] else "", d["contado_por"], d["veces"]]
+                      "SI" if d["inesperado"] else "", d["contado_por"], d["veces"], *clas.get(d["producto"], ("", ""))]
     fm = {10: MON, 11: MON}
     _hoja(wb, "Diferencias", cols, [fila(d) for d in todas], fm)
     _hoja(wb, "Faltantes", cols, [fila(d) for d in sorted(todas, key=lambda d: d["valor"]) if d["diferencia"] < 0], fm)
@@ -95,8 +96,8 @@ async def api_resultados_xlsx(id_: str, db: AsyncSession = Depends(get_db), u: d
                       "CUADRA" if not g["dif"] else "CON DIFERENCIA", r2(g["val"]) if cm else None, txt(x.nota)])
     _hoja(wb, "Por ubicacion", ["Ubicacion", "Bodega", "Zona", "Grupo", "Asignada a", "Contada por", "Fecha conteo", "Ronda", "Lineas", "Lineas con dif.", "Sistema", "Contado",
                                 "Unidades dif. (abs)", "Resultado", "Valor neto dif.", "Nota"], filas, {7: "yyyy-mm-dd hh:mm", 15: MON})
-    _hoja(wb, "Por SKU", ["Clave", "Descripcion", "Ubicaciones", "Con diferencia", "Sistema", "Contado", "Diferencia", "Costo unit.", "Valor dif."],
-          [[v["producto"], v["descripcion"], v["ubicaciones"], v["con_diferencia"], v["esperado"], v["contado"], v["diferencia"], cm.get(v["producto"]) or None, r2(v["diferencia"] * cm.get(v["producto"], 0))]
+    _hoja(wb, "Por SKU", ["Clave", "Descripcion", "Ubicaciones", "Con diferencia", "Sistema", "Contado", "Diferencia", "Costo unit.", "Valor dif.", "Division", "Grupo"],
+          [[v["producto"], v["descripcion"], v["ubicaciones"], v["con_diferencia"], v["esperado"], v["contado"], v["diferencia"], cm.get(v["producto"]) or None, r2(v["diferencia"] * cm.get(v["producto"], 0)), *clas.get(v["producto"], ("", ""))]
            for v in r["por_sku"]], {8: MON, 9: MON})
     _hoja(wb, "Top productos", ["Clave", "Descripcion", "Unidades dif. (abs)", "Neto", "Lineas"], [[t["producto"], t["descripcion"], t["abs"], t["neto"], t["lineas"]] for t in r["top_productos"]])
     for nom, k in (("Por bodega", "por_bodega"), ("Por zona", "por_zona")):
