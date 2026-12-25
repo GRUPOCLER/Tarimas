@@ -135,6 +135,13 @@ DEF_TIPOS = ("danado", "defectuoso", "empaque")
 
 
 SIN_CLASIF = "Sin clasificar"
+_NO_CLASIF = {"", "NO APLICA", "N/A", "NA", "*", "-"}
+
+
+def clas_txt(v):
+    """Valor de division o grupo; 'NO APLICA' y similares cuentan como sin clasificar."""
+    t = txt(v)
+    return t if t and t.upper() not in _NO_CLASIF else ""
 
 
 async def clasificar_skus(db, skus):
@@ -151,9 +158,10 @@ async def clasificar_skus(db, skus):
     n_ok = 0
     for s in skus:
         x = next((mapa[n] for n in (norm_codigo(s["producto"]), O.norm_sku(s["producto"])) if n in mapa), None)
-        s["division"] = txt(x.division) if x and txt(x.division) else SIN_CLASIF
-        s["grupo"] = txt(x.grupo) if x and txt(x.grupo) else SIN_CLASIF
-        if x and (txt(x.division) or txt(x.grupo)): n_ok += 1
+        s["division"] = clas_txt(x.division) if x and clas_txt(x.division) else SIN_CLASIF
+        s["grupo"] = clas_txt(x.grupo) if x and clas_txt(x.grupo) else SIN_CLASIF
+        if x and clas_txt(x.division): n_ok += 1
+        s["tipo"] = txt(x.tipo) if x else ""
 
     def agrupa(campo):
         g = {}

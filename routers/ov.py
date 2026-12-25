@@ -220,11 +220,9 @@ def _cod_linea(lineas, codigo, filtro=None):
 
 
 # ───────────────────────── catalogo de categorias ─────────────────────────
-@router.post("/catalogo/importar")
-async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
-    _exigir(user, *ROLES_JEFE)
+async def cargar_catalogo_xlsx(db, data):
+    """Carga el maestro CATEGORIAS (hoja CATEGORIAS o la primera). Solo pisa las columnas que trae el archivo."""
     import openpyxl
-    data = await archivo.read()
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     ws = wb["CATEGORIAS"] if "CATEGORIAS" in wb.sheetnames else wb[wb.sheetnames[0]]
     it = ws.iter_rows(values_only=True)
@@ -260,6 +258,12 @@ async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = 
         await db.execute(st)
     await db.commit()
     return {"ok": True, "productos": len(filas)}
+
+
+@router.post("/catalogo/importar")
+async def importar_catalogo(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    _exigir(user, *ROLES_JEFE)
+    return await cargar_catalogo_xlsx(db, await archivo.read())
 
 
 @router.put("/catalogo/ubicacion")

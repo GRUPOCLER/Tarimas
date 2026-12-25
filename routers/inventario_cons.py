@@ -4,6 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from openpyxl import Workbook
 from openpyxl.styles import Font
+from fastapi import File, UploadFile
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
@@ -141,3 +143,33 @@ async def api_crear_consolidado(body: dict, db: AsyncSession = Depends(get_db), 
     await db.commit()
     c = await db.get(InvConteo, nuevo)
     return {**ser_conteo(c, await progreso(db, nuevo)), "avisos": aviso}
+
+
+@router.get("/clasificacion")
+async def clasificacion_estado(db: AsyncSession = Depends(get_db), user: dict = Depends(inv_user)):
+    """Cuantos productos tiene el maestro de clasificacion y como se reparten por division."""
+    from models.models import CatalogoRefacciones as C
+    from routers.inventario_fin import clas_txt
+    filas = (await db.execute(select(C.division, func.count()).group_by(C.division))).all()
+    divs, sin = {}, 0
+    for d, n in filas:
+        v = clas_txt(d)
+        if v: divs[v] = divs.get(v, 0) + n
+        else: sin += n
+    total = sum(divs.values()) + sin
+    return {"productos": total, "sin_clasificar": sin,
+            "divisiones": sorted(({"nombre": k, "productos": v} for k, v in divs.items()), key=lambda x: -x["productos"])}
+
+
+@router.post("/clasificacion/importar")
+async def clasificacion_importar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), user: dict = Depends(inv_user)):
+    """Sube el maestro de clasificacion (DF CATEGORIAS: CODIGO, DESCRIPCION, TIPO, MARCA, DIVISION, GRUPO). Reemplaza solo las columnas que trae."""
+    exige_gestor(user)
+    from routers.ov import cargar_catalogo_xlsx
+    try:
+        r = await cargar_catalogo_xlsx(db, await archivo.read())
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "No pude leer el archivo. Sube el Excel (.xlsx) con las columnas CODIGO, DIVISION y GRUPO.")
+    return {**r, **(await clasificacion_estado(db, user))}
