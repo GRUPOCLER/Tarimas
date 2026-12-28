@@ -1,8 +1,10 @@
 """Inventario: reporte por SOCIEDAD (multisociedades en un mismo almacen). La sociedad de cada producto se marca en «Otras unidades de negocio» (los que no
 estan marcados cuentan como la sociedad base). Por sociedad: resumen (inventario, faltantes, sobrantes, absoluto, variacion, confiabilidad), compensacion
 (F-CLE-AUD-012), traspasos entre sociedades que explican sobrantes/faltantes (hoja Importes TT) y productos no encontrados en el sistema."""
+import io
 import os
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +35,33 @@ def _ids(id_, ids):
     return [x for x in (ids or [id_]) if x]
 
 
-async def sociedades_de(db, id_, ids=None):
+def skus_por_sociedad(por, base):
+    """Un renglon por SKU con diferencia: contado / sistema por sociedad y total, para validar y ver posibles compensaciones entre sociedades."""
+    socs = sorted(por, key=lambda x: (x != base, x == PENDIENTE, x))
+    claves = {}
+    for soc, skus in por.items():
+        for k, s in skus.items():
+            r = claves.setdefault(norm_clave(k), {"producto": k, "descripcion": s["descripcion"], "costo": s["costo"], "por": {}, "ubic": []})
+            r["por"][soc] = {"sistema": s["sistema"], "contado": s["contado"]}
+            if not r["descripcion"] and s["descripcion"]: r["descripcion"] = s["descripcion"]
+            for u in s["ubicaciones"]:
+                if len(r["ubic"]) < 12: r["ubic"].append(u)
+    filas = []
+    for r in claves.values():
+        difs = {soc: v["contado"] - v["sistema"] for soc, v in r["por"].items()}
+        if not any(abs(d) > EPS for d in difs.values()): continue
+        sis = sum(v["sistema"] for v in r["por"].values()); con = sum(v["contado"] for v in r["por"].values()); dt = con - sis
+        sob = sum(d for d in difs.values() if d > EPS); fal = -sum(d for d in difs.values() if d < -EPS)
+        if abs(dt) <= EPS: est = "compensa"        # lo que falta en una sociedad sobra en otra: el total cuadra
+        elif sob > EPS and fal > EPS: est = "parcial"   # compensa una parte; queda diferencia
+        else: est = "falta" if dt < 0 else "sobra"
+        filas.append({"producto": r["producto"], "descripcion": r["descripcion"], "costo": r["costo"], "por_sociedad": {soc: {"sistema": r["por"][soc]["sistema"], "contado": r["por"][soc]["contado"]} for soc in r["por"]},
+                      "sistema": sis, "contado": con, "diferencia": dt, "valor": r2(dt * r["costo"]), "compensable": min(sob, fal), "valor_compensable": r2(min(sob, fal) * r["costo"]), "estado": est, "ubicaciones": "; ".join(r["ubic"])})
+    filas.sort(key=lambda x: -(abs(x["valor"]) or abs(x["diferencia"]) * 0.001))
+    return {"sociedades": socs, "filas": filas, "con_diferencia": len(filas), "compensan": sum(1 for f in filas if f["estado"] == "compensa"), "parciales": sum(1 for f in filas if f["estado"] == "parcial")}
+
+
+async def sociedades_de(db, id_, ids=None, detalle=False):
     """ids: varios conteos consolidados (se calculan juntos). Sociedad de una linea: la marcada en el producto, si no la del conteo, si no la base."""
     from routers.inventario_fin import _union_conteos
     ids = _ids(id_, ids); aviso = []
@@ -114,7 +142,8 @@ async def sociedades_de(db, id_, ids=None):
     pp = next((x for x in out if x["sociedad"] == PENDIENTE), None)
     pend = {"skus": pp["skus"], "valor_absoluto": pp["absoluto"], "sin_costo": len(pp["sin_costo"])} if pp else None
     if pp: aviso.append(f"{pp['skus']} productos de conteos importados no traen sociedad y quedaron como «{PENDIENTE}». Ponle la sociedad al conteo o marca la de cada producto para poder compensarlos.")
-    return {"conteo": {"id": ids[0] if len(ids) == 1 else "CONSOLIDADO", "nombre": nombre, "ids": ids}, "base": base, "sociedades": out, "traspasos": tt, "unidades": UNIDADES_NEGOCIO, "avisos": aviso,
+    extra = {"skus": skus_por_sociedad(por, base)} if detalle else {}
+    return {**extra, "conteo": {"id": ids[0] if len(ids) == 1 else "CONSOLIDADO", "nombre": nombre, "ids": ids}, "base": base, "sociedades": out, "traspasos": tt, "unidades": UNIDADES_NEGOCIO, "avisos": aviso,
             "entre_sociedades": {"sugeridas": entre, "total": r2(sum(x["importe"] for x in entre))},
             "pendiente": pend, "origenes": origenes, "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
 
@@ -127,6 +156,60 @@ def ids_de(txt_ids):
 async def api_sociedades(id_: str, ids: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
     exige_gestor(u)
     return await sociedades_de(db, id_, ids_de(ids))
+
+
+@router.get("/conteos/{id_}/sociedades/skus")
+async def api_sociedades_skus(id_: str, ids: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Reporte de SKUs con diferencia: contado / sistema por sociedad (Odoo = ECOR) y total."""
+    exige_gestor(u)
+    d = await sociedades_de(db, id_, ids_de(ids), detalle=True)
+    return {"conteo": d["conteo"], "base": d["base"], "avisos": d["avisos"], **d["skus"]}
+
+
+def tabla_skus(d):
+    r = d["skus"]; socs, base = r["sociedades"], d["base"]
+    ETQ = {"compensa": "Se compensa entre sociedades", "parcial": "Compensa en parte", "falta": "Falta", "sobra": "Sobra"}
+    nom = lambda s_: f"{s_} (Odoo)" if s_ == base else s_
+    cols = ["SKU", "Descripcion", "Costo"]
+    for s_ in socs: cols += [f"{nom(s_)} contado", f"{nom(s_)} sistema"]
+    cols += ["Total contado", "Total sistema", "Diferencia total", "Valor de la diferencia", "Se puede compensar (pzs)", "Estado", "Ubicaciones (contado)", "Validado por", "Resultado de la validacion"]
+    filas = []
+    for f in r["filas"]:
+        fila = [f["producto"], f["descripcion"], f["costo"]]
+        for s_ in socs:
+            v = f["por_sociedad"].get(s_); fila += [v["contado"] if v else None, v["sistema"] if v else None]
+        fila += [f["contado"], f["sistema"], f["diferencia"], f["valor"], f["compensable"], ETQ[f["estado"]], f["ubicaciones"], "", ""]
+        filas.append(fila)
+    return socs, cols, filas
+
+
+@router.get("/conteos/{id_}/sociedades/skus.csv")
+async def api_sociedades_skus_csv(id_: str, ids: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Mismo reporte en CSV (UTF-8 con BOM para que Excel respete los acentos)."""
+    exige_gestor(u)
+    import csv
+    d = await sociedades_de(db, id_, ids_de(ids), detalle=True); _, cols, filas = tabla_skus(d)
+    buf = io.StringIO(); w = csv.writer(buf); w.writerow(cols)
+    for f in filas: w.writerow(["" if v is None else v for v in f])
+    return {"nombre": f"{id_}_skus_por_sociedad.csv", "csv": "\ufeff" + buf.getvalue()}
+
+
+@router.get("/conteos/{id_}/sociedades/skus.xlsx")
+async def api_sociedades_skus_xlsx(id_: str, ids: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    exige_gestor(u)
+    from openpyxl import Workbook
+    from routers.inventario_xlsx import _hoja
+    d = await sociedades_de(db, id_, ids_de(ids), detalle=True); socs, cols, filas = tabla_skus(d); base = d["base"]
+    wb = Workbook(); wb.remove(wb.active)
+    n = len(socs); money = {3: '"$"#,##0.00', 3 + 2 * n + 4: '"$"#,##0.00'}
+    _hoja(wb, "SKUs con diferencia", cols, filas, money)
+    ws = wb.create_sheet("Como leerlo")
+    for t in ("Un renglon por SKU con diferencia entre lo contado y el sistema.", f"{base} es lo que viene de Odoo; las demas sociedades vienen de los conteos importados (sus hojas).",
+              "Total = suma de todas las sociedades: si el total cuadra, lo que falta en una sociedad sobra en otra.", "Estado: Se compensa (total sin diferencia), Compensa en parte, Falta o Sobra (sin compensacion posible).",
+              "Las dos ultimas columnas son para anotar la validacion en piso."): ws.append([t])
+    ws.column_dimensions["A"].width = 120
+    buf = io.BytesIO(); wb.save(buf)
+    return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="{id_}_skus_por_sociedad.xlsx"'})
 
 
 @router.get("/consolidado/sociedades")

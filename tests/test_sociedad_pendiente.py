@@ -45,6 +45,14 @@ async def main():
         d = (await c.get("/api/inventario/consolidado/sociedades?ids=CNT,E1,E2")).json(); S = {x["sociedad"]: x for x in d["sociedades"]}
         chk("Raiker" in S and PENDIENTE not in S and d["pendiente"] is None, f"el importado pasa a Raiker {set(S)}")
         await c.post("/api/inventario/conteos/E1/sociedad", json={"sociedad": ""})
+        r = (await c.get("/api/inventario/conteos/CNT/sociedades/skus?ids=CNT,E1,E2")).json(); F = {f["producto"]: f for f in r["filas"]}
+        chk(r["sociedades"] == ["ECOR", "Korei", PENDIENTE] and set(F) == {"P1", "P2"}, f"skus {r['sociedades']} {set(F)}")
+        chk(F["P1"]["sistema"] == 10 and F["P1"]["contado"] == 11 and F["P1"]["estado"] == "parcial" and F["P1"]["compensable"] == 2 and F["P1"]["por_sociedad"]["ECOR"] == {"sistema": 5, "contado": 8}, f"P1 {F['P1']}")
+        chk(F["P2"]["estado"] == "falta" and F["P2"]["diferencia"] == -3, "P2 falta")
+        x = await c.get("/api/inventario/conteos/CNT/sociedades/skus.xlsx?ids=CNT,E1,E2"); chk(x.status_code == 200 and x.content[:2] == b"PK", "xlsx de skus")
+        ws = load_workbook(BytesIO(x.content))["SKUs con diferencia"]; chk(ws.max_row == 3 and ws["A2"].value in ("P1", "P2"), f"filas xlsx {ws.max_row}")
+        x = (await c.get("/api/inventario/conteos/CNT/sociedades/skus.csv?ids=CNT,E1,E2")).json(); ls = x["csv"].lstrip("\ufeff").splitlines()
+        chk(x["nombre"].endswith(".csv") and len(ls) == 3 and ls[0].startswith("SKU,Descripcion,Costo,ECOR (Odoo) contado") and ls[1].startswith("P1,"), f"csv de skus {ls[:2]}")
         # marcar el producto lo saca de pendiente
         await c.post("/api/inventario/conteos/CNT/sociedades/asignar", json={"sociedad": "TDK Machinery", "productos": "P1"})
         d = (await c.get("/api/inventario/consolidado/sociedades?ids=CNT,E1,E2")).json(); S = {x["sociedad"]: x for x in d["sociedades"]}
