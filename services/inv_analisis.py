@@ -86,6 +86,15 @@ def foto_de(c):
         return None
 
 
+def clave_cruce(codigo):
+    """Si Odoo no dice el almacen de una ubicacion (sin codigo de barras, hojas importadas), el cruce se busca entre las del mismo almacen por nombre: lo anterior a la primera '/' o ' · '."""
+    c = txt(codigo)
+    for sep in ("/", " · "):
+        if sep in c:
+            return "~" + c.split(sep)[0]
+    return "~" + c
+
+
 def compensar_mal_surtido(difs, almacen_de, pool):
     """Pistas de mal surtido dentro del mismo almacen: (1) cruce sobrante/faltante del mismo producto, (2) OV salida de ubicacion NO contada."""
     grupos = {}
@@ -96,9 +105,7 @@ def compensar_mal_surtido(difs, almacen_de, pool):
     for d in difs:
         if d["estado"] == "explicada" or abs(d["_res"]) < EPS:
             continue
-        alm = almacen_de.get(d["codigo"])
-        if not alm:
-            continue
+        alm = almacen_de.get(d["codigo"]) or clave_cruce(d["codigo"])
         grupos.setdefault((alm, d["producto"]), {"alm": alm, "prod": d["producto"], "ls": []})["ls"].append(d)
     for g in grupos.values():
         pos = sorted([d for d in g["ls"] if d["_res"] > EPS], key=lambda d: -d["_res"])
