@@ -13,7 +13,7 @@ import uuid
 import unicodedata
 from models.models import InvConteo, InvConteoLinea, InvConteoUbic, InvCosto, InvOtraUN, InvTraspasoSoc
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, log
-from routers.inventario_fin import UNIDADES_NEGOCIO
+from routers.inventario_fin import UNIDADES_NEGOCIO, existencias_exis
 from services.inv_core import EPS, ahora, iso, norm_clave, num, r2, txt
 
 router = APIRouter()
@@ -35,7 +35,7 @@ def _ids(id_, ids):
     return [x for x in (ids or [id_]) if x]
 
 
-def skus_por_sociedad(por, base):
+def skus_por_sociedad(por, base, exis=None, cm=None, cob=None):
     """Un renglon por SKU con diferencia: contado / sistema por sociedad y total, para validar y ver posibles compensaciones entre sociedades."""
     socs = sorted(por, key=lambda x: (x != base, x == PENDIENTE, x))
     claves = {}
@@ -46,6 +46,12 @@ def skus_por_sociedad(por, base):
             if not r["descripcion"] and s["descripcion"]: r["descripcion"] = s["descripcion"]
             for u in s["ubicaciones"]:
                 if len(r["ubic"]) < 12: r["ubic"].append(u)
+    solo_exis = 0
+    for kk, v in (exis or {}).items():   # lo que Odoo tiene en Exis (sin ubicacion) tambien es sistema de la base: si se conto en otra ubicacion no es sobrante, y si no se encontro es faltante
+        r = claves.get(kk)
+        if r is None:
+            r = claves[kk] = {"producto": v["producto"], "descripcion": v["descripcion"], "costo": (cm or {}).get(v["producto"], 0.0), "por": {}, "ubic": []}; solo_exis += 1
+        b = r["por"].setdefault(base, {"sistema": 0.0, "contado": 0.0}); b["sistema"] += v["cantidad"]; r["exis"] = r.get("exis", 0.0) + v["cantidad"]
     filas = []
     for r in claves.values():
         difs = {soc: v["contado"] - v["sistema"] for soc, v in r["por"].items()}
@@ -56,9 +62,10 @@ def skus_por_sociedad(por, base):
         elif sob > EPS and fal > EPS: est = "parcial"   # compensa una parte; queda diferencia
         else: est = "falta" if dt < 0 else "sobra"
         filas.append({"producto": r["producto"], "descripcion": r["descripcion"], "costo": r["costo"], "por_sociedad": {soc: {"sistema": r["por"][soc]["sistema"], "contado": r["por"][soc]["contado"]} for soc in r["por"]},
-                      "sistema": sis, "contado": con, "diferencia": dt, "valor": r2(dt * r["costo"]), "compensable": min(sob, fal), "valor_compensable": r2(min(sob, fal) * r["costo"]), "estado": est, "ubicaciones": "; ".join(r["ubic"])})
+                      "sistema": sis, "contado": con, "diferencia": dt, "valor": r2(dt * r["costo"]), "compensable": min(sob, fal), "valor_compensable": r2(min(sob, fal) * r["costo"]), "estado": est, "ubicaciones": "; ".join(r["ubic"]), "exis": r.get("exis", 0.0)})
     filas.sort(key=lambda x: -(abs(x["valor"]) or abs(x["diferencia"]) * 0.001))
-    return {"sociedades": socs, "filas": filas, "con_diferencia": len(filas), "compensan": sum(1 for f in filas if f["estado"] == "compensa"), "parciales": sum(1 for f in filas if f["estado"] == "parcial")}
+    cob = dict(cob or {}); cob.update({"skus": len(claves), "skus_solo_en_exis": solo_exis, "skus_en_exis": sum(1 for r in claves.values() if r.get("exis"))})
+    return {"cobertura": cob, "sociedades": socs, "filas": filas, "con_diferencia": len(filas), "compensan": sum(1 for f in filas if f["estado"] == "compensa"), "parciales": sum(1 for f in filas if f["estado"] == "parcial")}
 
 
 async def sociedades_de(db, id_, ids=None, detalle=False):
@@ -142,7 +149,12 @@ async def sociedades_de(db, id_, ids=None, detalle=False):
     pp = next((x for x in out if x["sociedad"] == PENDIENTE), None)
     pend = {"skus": pp["skus"], "valor_absoluto": pp["absoluto"], "sin_costo": len(pp["sin_costo"])} if pp else None
     if pp: aviso.append(f"{pp['skus']} productos de conteos importados no traen sociedad y quedaron como «{PENDIENTE}». Ponle la sociedad al conteo o marca la de cada producto para poder compensarlos.")
-    extra = {"skus": skus_por_sociedad(por, base)} if detalle else {}
+    extra = {}
+    if detalle:
+        cont = {c_ for c_, x in ubs.items() if x.estado == "contada"}
+        try: ex_ = await existencias_exis(db, cont)
+        except Exception as e_: ex_ = {}; aviso.append(f"No se pudo revisar lo que Odoo tiene en Exis ({str(e_)[:100]}): el reporte no lo incluye.")
+        extra = {"skus": skus_por_sociedad(por, base, ex_, cm, {"ubicaciones": len(ubs), "ubicaciones_contadas": len(cont), "ubicaciones_sin_contar": len(ubs) - len(cont), "renglones": len(lins)})}
     return {**extra, "conteo": {"id": ids[0] if len(ids) == 1 else "CONSOLIDADO", "nombre": nombre, "ids": ids}, "base": base, "sociedades": out, "traspasos": tt, "unidades": UNIDADES_NEGOCIO, "avisos": aviso,
             "entre_sociedades": {"sugeridas": entre, "total": r2(sum(x["importe"] for x in entre))},
             "pendiente": pend, "origenes": origenes, "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
@@ -172,13 +184,13 @@ def tabla_skus(d):
     nom = lambda s_: f"{s_} (Odoo)" if s_ == base else s_
     cols = ["SKU", "Descripcion", "Costo"]
     for s_ in socs: cols += [f"{nom(s_)} contado", f"{nom(s_)} sistema"]
-    cols += ["Total contado", "Total sistema", "Diferencia total", "Valor de la diferencia", "Se puede compensar (pzs)", "Estado", "Ubicaciones (contado)", "Validado por", "Resultado de la validacion"]
+    cols += ["En Exis de Odoo (incluido en el sistema de la base)", "Total contado", "Total sistema", "Diferencia total", "Valor de la diferencia", "Se puede compensar (pzs)", "Estado", "Ubicaciones (contado)", "Validado por", "Resultado de la validacion"]
     filas = []
     for f in r["filas"]:
         fila = [f["producto"], f["descripcion"], f["costo"]]
         for s_ in socs:
             v = f["por_sociedad"].get(s_); fila += [v["contado"] if v else None, v["sistema"] if v else None]
-        fila += [f["contado"], f["sistema"], f["diferencia"], f["valor"], f["compensable"], ETQ[f["estado"]], f["ubicaciones"], "", ""]
+        fila += [f["exis"] or None, f["contado"], f["sistema"], f["diferencia"], f["valor"], f["compensable"], ETQ[f["estado"]], f["ubicaciones"], "", ""]
         filas.append(fila)
     return socs, cols, filas
 
@@ -201,7 +213,7 @@ async def api_sociedades_skus_xlsx(id_: str, ids: str = "", db: AsyncSession = D
     from routers.inventario_xlsx import _hoja
     d = await sociedades_de(db, id_, ids_de(ids), detalle=True); socs, cols, filas = tabla_skus(d); base = d["base"]
     wb = Workbook(); wb.remove(wb.active)
-    n = len(socs); money = {3: '"$"#,##0.00', 3 + 2 * n + 4: '"$"#,##0.00'}
+    n = len(socs); money = {3: '"$"#,##0.00', 3 + 2 * n + 5: '"$"#,##0.00'}
     _hoja(wb, "SKUs con diferencia", cols, filas, money)
     ws = wb.create_sheet("Como leerlo")
     for t in ("Un renglon por SKU con diferencia entre lo contado y el sistema.", f"{base} es lo que viene de Odoo; las demas sociedades vienen de los conteos importados (sus hojas).",
