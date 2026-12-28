@@ -158,6 +158,7 @@ async def analizar_movimientos(c, ubs, lineas, cat, syncs):
         esp, con = num(l.esperado), num(l.contado); dif = con - esp
         fin = l.fecha_conteo or hasta
         usados = [(m, d) for (m, d) in idx.get((cod, txt(l.producto)), []) if desde <= m["_dt"] <= fin]
+        if txt(l.origen) == "esp_mov": usados = []   # el sistema ya trae los movimientos hasta el cierre
         neto = sum(d for _, d in usados)
         aj = con - (esp + neto)
         if abs(dif) < EPS and abs(aj) < EPS:

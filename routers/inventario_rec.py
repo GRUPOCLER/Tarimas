@@ -483,3 +483,58 @@ async def api_completar_esperado(id_: str, body: dict, db: AsyncSession = Depend
     resumen = {"corrige": sum(1 for s in salida if s["tipo"] == "corrige"), "agrega": sum(1 for s in salida if s["tipo"] == "agrega")}
     salida.sort(key=lambda s: -abs(s["diferencia_despues"]))
     return {"aplicado": bool(body.get("aplicar")), "candidatos": len(cand), "resumen": resumen, "lineas": salida[:500], "ventana": vent}
+
+
+# ───────────── SISTEMA AL CIERRE: esperado + movimientos de Odoo ─────────────
+@router.post("/conteos/{id_}/esperado-con-movimientos")
+async def api_esperado_con_movimientos(id_: str, body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """El sistema de un renglon se congela al crear el conteo. Aqui se lleva al CIERRE: sistema al inicio + movimientos netos de Odoo entre la sync base y el cierre.
+    Si el renglon no traia sistema (inesperado) el inicio se reconstruye: existencia de la ultima sync - movimientos hasta esa sync. Funciona tambien en conteos cerrados. Odoo solo se LEE."""
+    exige_gestor(u)
+    from models.models import InvExistencia, InvConteo
+    c = await conteo_o_404(db, id_)
+    syncs = sorted(s.fecha for s in (await db.execute(select(InvSync))).scalars() if s.fecha)
+    if not syncs: raise HTTPException(409, "Aún no hay sincronización con Odoo. Sincroniza primero.")
+    ult = syncs[-1]
+    ubs = await ubs_de(db, id_); contadas = {txt(x.codigo) for x in ubs if x.estado == "contada"}
+    lineas = [l for l in await lineas_de(db, id_) if txt(l.codigo) in contadas and l.contado is not None]
+    ventanas, externos = {}, set()
+    for o in {txt(l.id_origen) or txt(l.id_conteo) for l in lineas}:
+        co = c if o == c.id else await db.get(InvConteo, o)
+        if co is None or txt(co.tipo) == "externo": externos.add(o); continue
+        ini = co.fecha or c.fecha
+        base = getattr(co, "sync_base", None) or max((d for d in syncs if d <= ini), default=None) or ini
+        cierre = co.fecha_cierre or c.fecha_cierre or ult
+        ventanas[o] = (min(base, ini), min(cierre, ult))
+    cand = [l for l in lineas if (txt(l.id_origen) or txt(l.id_conteo)) in ventanas and txt(l.origen) != "esp_mov"]
+    if not cand: return {"aplicado": False, "lineas": [], "resumen": {"revisados": 0, "cambian": 0}, "ventanas": {}}
+    ex = {}
+    for e in (await db.execute(select(InvExistencia))).scalars(): ex[(txt(e.codigo), txt(e.producto))] = ex.get((txt(e.codigo), txt(e.producto)), 0) + num(e.cantidad)
+    try: movs = await O.movimientos_odoo(sorted({txt(l.codigo) for l in cand}), min(v[0] for v in ventanas.values()), ult)
+    except Exception as e: raise HTTPException(502, f"No se pudieron leer los movimientos de Odoo ({str(e)[:150]}). No se cambió nada.")
+    idx = {}
+    for m in movs:
+        dt = O.parse_odoo(m["fecha"]); q = num(m["cantidad"])
+        if not dt: continue
+        idx.setdefault((m["destino"], m["producto"]), []).append((dt, q)); idx.setdefault((m["origen"], m["producto"]), []).append((dt, -q))
+    cm = await costos_mapa(db); t = ahora(); salida = []
+    for l in cand:
+        o = txt(l.id_origen) or txt(l.id_conteo); d0, d1 = ventanas[o]; k = (txt(l.codigo), txt(l.producto)); mv = idx.get(k, [])
+        n_cierre = sum(q for dt, q in mv if d0 <= dt <= d1)
+        if l.inesperado or num(l.esperado) <= EPS:
+            base = max(0.0, ex.get(k, 0.0) - sum(q for dt, q in mv if d0 <= dt <= ult))   # sistema al inicio, reconstruido
+            if base <= EPS and n_cierre <= EPS: continue
+        else: base = num(l.esperado)
+        nuevo = max(0.0, base + n_cierre); ant = num(l.esperado)
+        if abs(nuevo - ant) <= EPS: continue
+        con = num(l.contado); cs = cm.get(txt(l.producto), 0.0)
+        salida.append({"codigo": k[0], "producto": k[1], "descripcion": txt(l.producto_desc), "sistema_antes": ant, "movimientos_al_cierre": n_cierre, "sistema_despues": nuevo, "contado": con,
+                       "diferencia_antes": con - ant, "diferencia_despues": con - nuevo, "valor_antes": r2((con - ant) * cs), "valor_despues": r2((con - nuevo) * cs)})
+        if body.get("aplicar"):
+            l.esperado = nuevo; l.inesperado = False; l.origen = "esp_mov"
+            await log(db, u["email"], "ESP_MOV", f"{id_} {k[0]} {k[1]} sistema {ant:g} -> {nuevo:g} (inicio {base:g}, movimientos al cierre {n_cierre:+g})")
+    if body.get("aplicar"): await db.commit()
+    salida.sort(key=lambda s: -abs(s["valor_antes"]))
+    res = {"revisados": len(cand), "cambian": len(salida), "valor_antes": r2(sum(abs(s["valor_antes"]) for s in salida)), "valor_despues": r2(sum(abs(s["valor_despues"]) for s in salida)),
+           "falsos_sobrantes_quitados": sum(1 for s in salida if s["sistema_antes"] <= EPS and s["sistema_despues"] > EPS), "importados_omitidos": len(externos)}
+    return {"aplicado": bool(body.get("aplicar")), "resumen": res, "lineas": salida[:500], "ventanas": {o: {"desde": iso(v[0]), "hasta": iso(v[1])} for o, v in ventanas.items()}}
