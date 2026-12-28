@@ -54,14 +54,20 @@ def skus_por_sociedad(por, base, exis=None, cm=None, cob=None):
         b = r["por"].setdefault(base, {"sistema": 0.0, "contado": 0.0}); b["sistema"] += v["cantidad"]; r["exis"] = r.get("exis", 0.0) + v["cantidad"]
     filas = []
     for r in claves.values():
+        # Fuente de verdad: Odoo (la base). Lo contado en las demas sociedades se muestra como "contado en otras sociedades" y su sistema no se usa: la consideracion es de auditoria.
+        for soc, v in r["por"].items():
+            if soc != base: v["sistema_ignorado"] = v["sistema"]; v["sistema"] = 0.0
         difs = {soc: v["contado"] - v["sistema"] for soc, v in r["por"].items()}
         if not any(abs(d) > EPS for d in difs.values()): continue
+        otras = sum(v["contado"] for soc, v in r["por"].items() if soc != base)
         sis = sum(v["sistema"] for v in r["por"].values()); con = sum(v["contado"] for v in r["por"].values()); dt = con - sis
         sob = sum(d for d in difs.values() if d > EPS); fal = -sum(d for d in difs.values() if d < -EPS)
-        if abs(dt) <= EPS: est = "compensa"        # lo que falta en una sociedad sobra en otra: el total cuadra
+        dbase = difs.get(base, 0.0)
+        if abs(dt) <= EPS: est = "compensa"        # lo que falta en Odoo se contó en otra sociedad: el total cuadra
+        elif otras > EPS and abs(dbase) <= EPS: est = "otras"   # solo contado en otras sociedades, Odoo cuadra: lo decide auditoria
         elif sob > EPS and fal > EPS: est = "parcial"   # compensa una parte; queda diferencia
         else: est = "falta" if dt < 0 else "sobra"
-        filas.append({"producto": r["producto"], "descripcion": r["descripcion"], "costo": r["costo"], "por_sociedad": {soc: {"sistema": r["por"][soc]["sistema"], "contado": r["por"][soc]["contado"]} for soc in r["por"]},
+        filas.append({"producto": r["producto"], "descripcion": r["descripcion"], "costo": r["costo"], "por_sociedad": {soc: {"sistema": r["por"][soc]["sistema"], "contado": r["por"][soc]["contado"]} for soc in r["por"]}, "contado_otras": otras,
                       "sistema": sis, "contado": con, "diferencia": dt, "valor": r2(dt * r["costo"]), "compensable": min(sob, fal), "valor_compensable": r2(min(sob, fal) * r["costo"]), "estado": est, "ubicaciones": "; ".join(r["ubic"]), "exis": r.get("exis", 0.0)})
     filas.sort(key=lambda x: -(abs(x["valor"]) or abs(x["diferencia"]) * 0.001))
     cob = dict(cob or {}); cob.update({"skus": len(claves), "skus_solo_en_exis": solo_exis, "skus_en_exis": sum(1 for r in claves.values() if r.get("exis"))})
@@ -180,7 +186,7 @@ async def api_sociedades_skus(id_: str, ids: str = "", db: AsyncSession = Depend
 
 def tabla_skus(d):
     r = d["skus"]; socs, base = r["sociedades"], d["base"]
-    ETQ = {"compensa": "Se compensa entre sociedades", "parcial": "Compensa en parte", "falta": "Falta", "sobra": "Sobra"}
+    ETQ = {"otras": "Contado en otra sociedad (auditoria decide)", "compensa": "Se compensa entre sociedades", "parcial": "Compensa en parte", "falta": "Falta", "sobra": "Sobra"}
     nom = lambda s_: f"{s_} (Odoo)" if s_ == base else s_
     cols = ["SKU", "Descripcion", "Costo"]
     for s_ in socs: cols += [f"{nom(s_)} contado", f"{nom(s_)} sistema"]

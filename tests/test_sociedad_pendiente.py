@@ -47,10 +47,10 @@ async def main():
         await c.post("/api/inventario/conteos/E1/sociedad", json={"sociedad": ""})
         r = (await c.get("/api/inventario/conteos/CNT/sociedades/skus?ids=CNT,E1,E2")).json(); F = {f["producto"]: f for f in r["filas"]}
         chk(r["sociedades"] == ["ECOR", "Korei", PENDIENTE] and set(F) == {"P1", "P2", "P3"}, f"skus {r['sociedades']} {set(F)}")
-        chk(F["P1"]["sistema"] == 13 and F["P1"]["contado"] == 11 and F["P1"]["estado"] == "falta" and F["P1"]["exis"] == 3 and F["P1"]["por_sociedad"]["ECOR"] == {"sistema": 8, "contado": 8}, f"P1 con Exis {F['P1']}")
+        chk(F["P1"]["sistema"] == 8 and F["P1"]["contado"] == 11 and F["P1"]["estado"] == "otras" and F["P1"]["contado_otras"] == 3 and F["P1"]["exis"] == 3, f"P1 solo Odoo es sistema {F['P1']}")
+        chk(F["P2"]["estado"] == "otras" and F["P2"]["sistema"] == 0 and F["P2"]["contado"] == 1, f"P2 contado en otra sociedad {F['P2']}")
         chk(F["P3"]["estado"] == "falta" and F["P3"]["sistema"] == 7 and F["P3"]["contado"] == 0 and r["cobertura"]["skus_solo_en_exis"] == 1, f"P3 solo en Exis {F['P3']} {r['cobertura']}")
         chk(r["cobertura"]["ubicaciones_sin_contar"] == 0 and r["cobertura"]["ubicaciones"] == 3, f"cobertura {r['cobertura']}")
-        chk(F["P2"]["estado"] == "falta" and F["P2"]["diferencia"] == -3, "P2 falta")
         x = await c.get("/api/inventario/conteos/CNT/sociedades/skus.xlsx?ids=CNT,E1,E2"); chk(x.status_code == 200 and x.content[:2] == b"PK", "xlsx de skus")
         ws = load_workbook(BytesIO(x.content))["SKUs con diferencia"]; chk(ws.max_row == 4 and ws["A2"].value in ("P1", "P2"), f"filas xlsx {ws.max_row}")
         x = (await c.get("/api/inventario/conteos/CNT/sociedades/skus.csv?ids=CNT,E1,E2")).json(); ls = x["csv"].lstrip("\ufeff").splitlines()
