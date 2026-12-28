@@ -40,6 +40,11 @@ async def main():
         chk(S[PENDIENTE]["faltantes"] == -20 and d["pendiente"]["skus"] == 1, "importado sin sociedad queda pendiente")
         chk(d["entre_sociedades"]["sugeridas"] == [], "lo pendiente no se compensa")
         chk(any("Pendiente" in a for a in d["avisos"]), "aviso de pendientes")
+        chk([o["id"] for o in d["origenes"]] == ["E1", "E2"] and d["origenes"][0]["sociedad"] == "", f"origenes {d['origenes']}")
+        r = await c.post("/api/inventario/conteos/E1/sociedad", json={"sociedad": "Raiker"}); chk(r.status_code == 200, "poner sociedad al conteo importado")
+        d = (await c.get("/api/inventario/consolidado/sociedades?ids=CNT,E1,E2")).json(); S = {x["sociedad"]: x for x in d["sociedades"]}
+        chk("Raiker" in S and PENDIENTE not in S and d["pendiente"] is None, f"el importado pasa a Raiker {set(S)}")
+        await c.post("/api/inventario/conteos/E1/sociedad", json={"sociedad": ""})
         # marcar el producto lo saca de pendiente
         await c.post("/api/inventario/conteos/CNT/sociedades/asignar", json={"sociedad": "TDK Machinery", "productos": "P1"})
         d = (await c.get("/api/inventario/consolidado/sociedades?ids=CNT,E1,E2")).json(); S = {x["sociedad"]: x for x in d["sociedades"]}

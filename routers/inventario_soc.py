@@ -41,9 +41,11 @@ async def sociedades_de(db, id_, ids=None):
         pseudo, cs, ubl, lins, _ = await _union_conteos(db, ids, aviso); nombre = txt(pseudo.nombre)
     else:
         c = await conteo_o_404(db, ids[0]); cs = [c]; ubl = await ubs_de(db, c.id); lins = await lineas_de(db, c.id); nombre = txt(c.nombre)
-    ubs = {txt(x.codigo): x for x in ubl}; soc_c = {c.id: txt(c.sociedad) for c in cs}; ext_c = {c.id: txt(c.tipo) == "externo" for c in cs}
+    ubs = {txt(x.codigo): x for x in ubl}; soc_c = {c.id: txt(c.sociedad) for c in cs}; ext_c = {c.id: txt(c.tipo) == "externo" for c in cs}; objs = {c.id: c for c in cs}
     for o in {txt(l.id_origen) for l in lins if txt(l.id_origen)} - set(soc_c):   # conteo consolidado: la sociedad la da el conteo de origen
         co = await db.get(InvConteo, o); soc_c[o] = txt(co.sociedad) if co else ""; ext_c[o] = bool(co) and txt(co.tipo) == "externo"
+        if co: objs[o] = co
+    origenes = [{"id": o, "nombre": txt(c.nombre), "sociedad": txt(c.sociedad), "renglones": sum(1 for l in lins if (txt(l.id_origen) or txt(l.id_conteo)) == o)} for o, c in sorted(objs.items()) if ext_c.get(o)]
     cat = await cat_otras_un(db); cm = await costos_mapa(db); base = sociedad_base()
     trs = (await db.execute(select(InvTraspasoSoc).where(InvTraspasoSoc.id_conteo.in_([c.id for c in cs])).order_by(InvTraspasoSoc.id))).scalars().all()
     def soc_linea(l):
@@ -114,7 +116,7 @@ async def sociedades_de(db, id_, ids=None):
     if pp: aviso.append(f"{pp['skus']} productos de conteos importados no traen sociedad y quedaron como «{PENDIENTE}». Ponle la sociedad al conteo o marca la de cada producto para poder compensarlos.")
     return {"conteo": {"id": ids[0] if len(ids) == 1 else "CONSOLIDADO", "nombre": nombre, "ids": ids}, "base": base, "sociedades": out, "traspasos": tt, "unidades": UNIDADES_NEGOCIO, "avisos": aviso,
             "entre_sociedades": {"sugeridas": entre, "total": r2(sum(x["importe"] for x in entre))},
-            "pendiente": pend, "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
+            "pendiente": pend, "origenes": origenes, "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
 
 
 def ids_de(txt_ids):
