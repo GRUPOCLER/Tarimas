@@ -529,6 +529,83 @@ async def api_externo_sistema(id_: str, archivo: UploadFile = File(...), hoja: s
         await log(db, u["email"], "SISTEMA_ARCHIVO", f"{id_} {hoja} · {len(cambian)} renglones con sistema, {len(agregan)} agregados · {len(destinos)} conteos"); await db.commit()
     return {"aplicado": aplicar == "true", "conteos": destinos, "cambian": len(cambian), "agregan": len(agregan), "valor_agregado": r2(sum(x["valor"] for x in agregan)), "detalle": sorted(cambian, key=lambda x: -abs(x["valor_dif_despues"]))[:50], "detalle_agregados": sorted(agregan, key=lambda x: -x["valor"])[:50]}
 
+SAP_STOCK = ("existencia", "en stock", "stock actualizado", "stock sistema", "stock", "en existencia", "instock", "disponible", "cantidad en stock", "cantidad")
+
+
+def filas_sap(ws, max_filas=200000):
+    """Reporte de existencias del sistema (SAP): solo hace falta una columna de clave y una de existencia. Devuelve ({clave: [descripcion, existencia]}, columnas) o None si la hoja no lo parece."""
+    ic = ie = idesc = None; out = {}
+    def _v(x):
+        try: return float(txt(x).replace(",", "").replace("$", "")) if txt(x) not in ("", "-") else 0.0
+        except ValueError: return 0.0
+    for i, r in enumerate(ws.iter_rows(values_only=True)):
+        if ic is None:
+            if i > 40: return None
+            cab = [_h(x) for x in r]
+            c1 = next((cab.index(n) for n in COLS["clave"] + ("itemcode", "codigo de articulo") if n in cab), None)
+            e1 = next((cab.index(n) for n in SAP_STOCK if n in cab and cab.index(n) != c1), None)
+            if c1 is not None and e1 is not None:
+                ic, ie = c1, e1; idesc = next((cab.index(n) for n in COLS["desc"] if n in cab), None)
+            continue
+        if i > max_filas: raise HTTPException(422, f"La hoja trae mas de {max_filas:,} renglones")
+        k = txt(r[ic])[:60] if ic < len(r) else ""
+        if not k: continue
+        o = out.setdefault(k, ["", 0.0]); o[1] += _v(r[ie]) if ie < len(r) else 0.0
+        if idesc is not None and idesc < len(r) and not o[0]: o[0] = txt(r[idesc])[:250]
+    return (out, ["clave", "existencia"]) if ic is not None else None
+
+
+@router.post("/existencias-sap/hojas")
+async def api_hojas_sap(archivo: UploadFile = File(...), u: dict = Depends(inv_user)):
+    exige_gestor(u); wb = await _libro(archivo); out = []
+    for ws in wb.worksheets:
+        try: r = filas_sap(ws)
+        except HTTPException: r = None
+        if r and r[0]: out.append({"hoja": ws.title, "renglones": len(r[0]), "con_existencia": sum(1 for v in r[0].values() if v[1] > 0)})
+    return {"hojas": out}
+
+
+@router.post("/conteos/{id_}/sistema-sap")
+async def api_externo_sistema_sap(id_: str, archivo: UploadFile = File(...), hoja: str = Form(...), aplicar: str = Form("false"), agregar_no_contados: str = Form("false"), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """El sistema de un conteo importado sale de un reporte de existencias (SAP): por producto, existencia total. Se pone en el renglon de ese producto (si esta en varias ubicaciones, en la que mas se conto).
+    Los productos con existencia que no se contaron solo se agregan si se pide (un reporte puede traer todo el catalogo de la sociedad)."""
+    exige_gestor(u); c = await db.get(InvConteo, id_)
+    if c is None or txt(c.tipo) != "externo": raise HTTPException(404, "Solo aplica a conteos importados de otras sociedades")
+    wb = await _libro(archivo)
+    if hoja not in wb.sheetnames: raise HTTPException(422, f"El archivo no tiene la hoja «{hoja}»")
+    r = filas_sap(wb[hoja])
+    if not r or not any(v[1] > 0 for v in r[0].values()): raise HTTPException(422, "No encontre una columna de clave y otra de existencia con datos (numero de articulo / codigo y existencia / en stock / stock)")
+    sap = r[0]; ap, ag = aplicar == "true", agregar_no_contados == "true"
+    lins = (await db.execute(select(InvConteoLinea).where(or_(InvConteoLinea.id_conteo == id_, InvConteoLinea.id_origen == id_)))).scalars().all()
+    destinos = sorted({txt(l.id_conteo) for l in lins}); cm = await costos_mapa(db); t = ahora(); cod0 = f"{id_}|EXTERNO"[:40]
+    cambian, agregan, nc = [], [], []
+    for d in destinos:
+        por = {}
+        for l in lins:
+            if txt(l.id_conteo) == d: por.setdefault(txt(l.producto), []).append(l)
+        for prod, ls in por.items():
+            if prod not in sap: continue
+            S = sap[prod][1]; mayor = max(ls, key=lambda l: num(l.contado)); cs = cm.get(prod, 0)
+            for l in ls:
+                nuevo = S if l is mayor else 0.0
+                if abs(num(l.esperado) - nuevo) > EPS:
+                    if d == id_: cambian.append({"producto": prod, "ubicacion": txt(l.codigo), "antes": num(l.esperado), "sistema": nuevo, "contado": num(l.contado), "valor_dif_despues": r2((num(l.contado) - nuevo) * cs)})
+                    if ap: l.esperado = nuevo; l.inesperado = False
+        for prod, (desc, S) in sap.items():
+            if prod in por or S <= EPS: continue
+            cs = cm.get(prod, 0)
+            if d == id_: nc.append({"producto": prod, "sistema": S, "valor": r2(S * cs)})
+            if ag:
+                if d == id_: agregan.append({"producto": prod, "sistema": S, "valor": r2(S * cs)})
+                if ap:
+                    if (await db.execute(select(InvConteoUbic).where(InvConteoUbic.id_conteo == d, InvConteoUbic.codigo == cod0))).scalar_one_or_none() is None:
+                        db.add(InvConteoUbic(id_conteo=d, codigo=cod0, bodega="Externo", zona="", estado="contada", grupo="Conteo externo", ronda=1))
+                    db.add(InvConteoLinea(id_conteo=d, codigo=cod0, producto=prod, producto_desc=desc, esperado=S, contado=0, inesperado=False, veces=1, contado_por=u["email"], fecha_conteo=t, origen="sistema_sap", id_origen=(id_ if d != id_ else None)))
+    if ap:
+        await log(db, u["email"], "SISTEMA_SAP", f"{id_} {hoja} · {len(cambian)} renglones, {len(agregan)} agregados sin contar · {len(destinos)} conteos"); await db.commit()
+    return {"aplicado": ap, "conteos": destinos, "en_reporte": len(sap), "cambian": len(cambian), "agregan": len(agregan), "valor_agregado": r2(sum(x["valor"] for x in agregan)),
+            "no_contados": len(nc), "valor_no_contados": r2(sum(x["valor"] for x in nc)), "detalle": sorted(cambian, key=lambda x: -abs(x["valor_dif_despues"]))[:50]}
+
 
 
 async def _crea_externo(db, u, nombre, sociedad, filas, cols):

@@ -42,5 +42,20 @@ async def main():
             chk(L[("EXT1", "B2")].esperado == 7 and L[("EXT1", "B2")].contado == 0 and L[("CON1", "B2")].esperado == 7 and L[("CON1", "B2")].id_origen == "EXT1", "B2 agregado con contado 0")
         r = (await c.post("/api/inventario/conteos/EXT1/sistema-archivo", **f("true"))).json(); chk(r["cambian"] == 0 and r["agregan"] == 0, "no duplica")
         r = await c.post("/api/inventario/conteos/CON1/sistema-archivo", **f("false")); chk(r.status_code == 404, "solo conteos importados")
+        # reporte de existencias SAP (solo clave + existencia)
+        wb2 = Workbook(); w2 = wb2.active; w2.title = "SAP"; w2.append(["Resumen de existencias"]); w2.append(["Numero de articulo", "Descripcion", "En stock"]); w2.append(["A1", "d", 30]); w2.append(["A1", "d", 5]); w2.append(["C3", "no contado", 8]); w2.append(["Z9", "cero", 0])
+        b2 = io.BytesIO(); wb2.save(b2)
+        g = lambda ap, ag: dict(files={"archivo": ("s.xlsx", b2.getvalue())}, data={"hoja": "SAP", "aplicar": ap, "agregar_no_contados": ag})
+        r = (await c.post("/api/inventario/existencias-sap/hojas", files={"archivo": ("s.xlsx", b2.getvalue())})).json(); chk(r["hojas"] and r["hojas"][0]["renglones"] == 3, f"hojas sap {r}")
+        r = (await c.post("/api/inventario/conteos/EXT1/sistema-sap", **g("false", "false"))).json()
+        chk(r["en_reporte"] == 3 and r["cambian"] == 1 and r["agregan"] == 0 and r["no_contados"] == 1, f"vista previa sap {r}")
+        r = (await c.post("/api/inventario/conteos/EXT1/sistema-sap", **g("true", "false"))).json()
+        async with AsyncSessionLocal() as s:
+            L = {(l.id_conteo, l.producto): l for l in (await s.execute(select(M.InvConteoLinea))).scalars()}
+            chk(L[("EXT1", "A1")].esperado == 35 and L[("CON1", "A1")].esperado == 35 and ("EXT1", "C3") not in L, "A1 con la existencia total y sin agregar lo no contado")
+        r = (await c.post("/api/inventario/conteos/EXT1/sistema-sap", **g("true", "true"))).json()
+        async with AsyncSessionLocal() as s:
+            L = {(l.id_conteo, l.producto): l for l in (await s.execute(select(M.InvConteoLinea))).scalars()}
+            chk(L[("EXT1", "C3")].esperado == 8 and L[("EXT1", "C3")].contado == 0 and L[("CON1", "C3")].id_origen == "EXT1", "C3 agregado como faltante a peticion")
     print("FALLAS:", FALLAS or "ninguna")
 asyncio.run(main())
