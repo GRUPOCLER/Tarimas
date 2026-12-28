@@ -5,7 +5,7 @@ import io
 import os
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
@@ -493,6 +493,42 @@ async def api_externo_costos(archivo: UploadFile = File(...), hoja: str = Form(.
     if "costo" not in cols: raise HTTPException(422, "La hoja no trae una columna de costo (costo, costo unitario, costo promedio, P.U.)")
     n = await guarda_costos_archivo(db, filas); await log(db, u["email"], "COSTOS_ARCHIVO", f"{hoja} · {n} costos nuevos"); await db.commit()
     return {"ok": True, "costos_nuevos": n, "con_costo": sum(1 for x in filas if x.get("costo"))}
+
+@router.post("/conteos/{id_}/sistema-archivo")
+async def api_externo_sistema(id_: str, archivo: UploadFile = File(...), hoja: str = Form(...), aplicar: str = Form("false"), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Pone la existencia del sistema (la columna de stock de la hoja) a un conteo externo ya importado y a los consolidados que lo contienen. Sin aplicar solo muestra lo que cambiaria."""
+    exige_gestor(u); c = await db.get(InvConteo, id_)
+    if c is None or txt(c.tipo) != "externo": raise HTTPException(404, "Solo aplica a conteos importados de otras sociedades")
+    wb = await _libro(archivo)
+    if hoja not in wb.sheetnames: raise HTTPException(422, f"El archivo no tiene la hoja «{hoja}»")
+    f = filas_de_hoja(wb[hoja])
+    if not f: raise HTTPException(422, f"La hoja «{hoja}» no tiene encabezados de conteo")
+    filas, cols = parsea_externo("", f)
+    if "sistema" not in cols or not any(x["sistema"] > 0 for x in filas): raise HTTPException(422, "No encontre una columna de existencia del sistema con datos (stock, stock actualizado, sistema, existencia). Columnas que si reconoci: " + ", ".join(cols))
+    clave = {}
+    for x in filas:
+        cod = (x["ubic"] if x["ubic"] != "SIN UBICACION" else "EXTERNO")[:40]
+        clave[(f"{id_}|{cod}"[:40], x["producto"])] = x
+    lins = (await db.execute(select(InvConteoLinea).where(or_(InvConteoLinea.id_conteo == id_, InvConteoLinea.id_origen == id_)))).scalars().all()
+    destinos = sorted({txt(l.id_conteo) for l in lins})
+    cm = await costos_mapa(db); cambian, agregan, t = [], [], ahora()
+    por_dest = {d: {(txt(l.codigo), txt(l.producto)): l for l in lins if txt(l.id_conteo) == d} for d in destinos}
+    for d in destinos:
+        for k, x in clave.items():
+            l = por_dest[d].get(k); cs = cm.get(x["producto"], 0) or x.get("costo") or 0
+            if l is not None:
+                if abs(num(l.esperado) - x["sistema"]) > EPS:
+                    if d == id_: cambian.append({"producto": x["producto"], "ubicacion": k[0], "antes": num(l.esperado), "sistema": x["sistema"], "contado": num(l.contado), "valor_dif_despues": r2((num(l.contado) - x["sistema"]) * cs)})
+                    if aplicar == "true": l.esperado = x["sistema"]; l.inesperado = False
+            elif x["sistema"] > EPS:
+                if d == id_: agregan.append({"producto": x["producto"], "ubicacion": k[0], "sistema": x["sistema"], "valor": r2(x["sistema"] * cs)})
+                if aplicar == "true":
+                    db.add(InvConteoLinea(id_conteo=d, codigo=k[0], producto=x["producto"][:60], producto_desc=x["desc"][:250], esperado=x["sistema"], contado=0, inesperado=False, veces=1, contado_por=u["email"], fecha_conteo=t,
+                                          origen="sistema_archivo", id_origen=(id_ if d != id_ else None)))
+    if aplicar == "true":
+        await log(db, u["email"], "SISTEMA_ARCHIVO", f"{id_} {hoja} · {len(cambian)} renglones con sistema, {len(agregan)} agregados · {len(destinos)} conteos"); await db.commit()
+    return {"aplicado": aplicar == "true", "conteos": destinos, "cambian": len(cambian), "agregan": len(agregan), "valor_agregado": r2(sum(x["valor"] for x in agregan)), "detalle": sorted(cambian, key=lambda x: -abs(x["valor_dif_despues"]))[:50], "detalle_agregados": sorted(agregan, key=lambda x: -x["valor"])[:50]}
+
 
 
 async def _crea_externo(db, u, nombre, sociedad, filas, cols):
