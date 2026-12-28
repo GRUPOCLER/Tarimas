@@ -882,7 +882,15 @@ async def api_reporte_csv(id_: str, todas: bool = False, db: AsyncSession = Depe
 # ───────────────────────── VALIDACION CONTRA MOVIMIENTOS DE ODOO ─────────────────────────
 async def movimientos(db, c):
     syncs = (await db.execute(select(InvSync).order_by(InvSync.id))).scalars().all()
-    return await A.analizar_movimientos(c, await ubs_de(db, c.id), await lineas_de(db, c.id), await cat_otras_un(db), syncs)
+    lineas = await lineas_de(db, c.id); ventana = None
+    ori = {txt(l.id_origen) for l in lineas if txt(l.id_origen)} - {c.id}
+    if ori:   # consolidado: la ventana abarca desde el inicio del primer conteo hasta el cierre del ultimo
+        cs = [x for x in [await db.get(InvConteo, o) for o in sorted(ori)] if x is not None and txt(x.tipo) != "externo"]
+        if cs:
+            ini = [(getattr(x, "sync_base", None) or x.fecha) for x in cs if (getattr(x, "sync_base", None) or x.fecha)]
+            fin = [x.fecha_cierre for x in cs if x.fecha_cierre]
+            ventana = (min(ini), max(fin) if fin else ahora())
+    return await A.analizar_movimientos(c, await ubs_de(db, c.id), lineas, await cat_otras_un(db), syncs, ventana)
 
 
 @router.get("/conteos/{id_}/movimientos")

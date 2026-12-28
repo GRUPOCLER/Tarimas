@@ -181,6 +181,10 @@ async def movimientos_odoo(codigos, desde: datetime, hasta: datetime):
     for t in _trozos(cods, 500):
         for l in await rpc("stock.location", "search_read", [[["barcode", "in", t]]], {"fields": ["barcode"]}):
             ids.append(l["id"])
+    ns = nombre_sin_codigo()   # ubicaciones sin codigo de barras que tambien se leen en el inventario (Exis): sus movimientos tambien cuentan
+    if ns and ns != "*":
+        for l in await rpc("stock.location", "search_read", [[["complete_name", "ilike", ns], ["usage", "=", "internal"], ["barcode", "=", False]]], {"fields": ["id"]}):
+            if l["id"] not in ids: ids.append(l["id"])
     por_id = {}
     for t in _trozos(ids, 400):
         for l in await _lineas_hechas(["|", ["location_id", "in", t], ["location_dest_id", "in", t]], desde, hasta):

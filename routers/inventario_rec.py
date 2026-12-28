@@ -520,7 +520,8 @@ async def api_esperado_con_movimientos(id_: str, body: dict, db: AsyncSession = 
     cm = await costos_mapa(db); t = ahora(); salida = []
     for l in cand:
         o = txt(l.id_origen) or txt(l.id_conteo); d0, d1 = ventanas[o]; k = (txt(l.codigo), txt(l.producto)); mv = idx.get(k, [])
-        n_cierre = sum(q for dt, q in mv if d0 <= dt <= d1)
+        corte = min(d1, l.fecha_conteo) if l.fecha_conteo else d1   # el conteo de esa ubicacion no vio lo que paso despues de contarla
+        n_cierre = sum(q for dt, q in mv if d0 <= dt <= corte)
         if l.inesperado or num(l.esperado) <= EPS:
             base = max(0.0, ex.get(k, 0.0) - sum(q for dt, q in mv if d0 <= dt <= ult))   # sistema al inicio, reconstruido
             if base <= EPS and n_cierre <= EPS: continue

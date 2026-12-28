@@ -127,7 +127,7 @@ def compensar_mal_surtido(difs, almacen_de, pool):
     return difs
 
 
-async def analizar_movimientos(c, ubs, lineas, cat, syncs):
+async def analizar_movimientos(c, ubs, lineas, cat, syncs, ventana=None):
     """Una diferencia puede deberse a que salio mercancia por una OV o se traslado entre la ultima sincronizacion y el conteo. Odoo solo se LEE."""
     codigos, contadas = set(), {}
     for x in ubs:
@@ -140,6 +140,8 @@ async def analizar_movimientos(c, ubs, lineas, cat, syncs):
     base = getattr(c, "sync_base", None) or max((x.fecha for x in syncs if x.fecha and x.fecha <= inicio), default=None)
     desde = base if base and base <= inicio else inicio
     hasta = c.fecha_cierre or ahora()
+    if ventana:   # conteo consolidado: todo el periodo que duraron sus conteos de origen
+        desde = min(desde, ventana[0]); hasta = max(hasta, ventana[1])
     movs = []
     for m in await O.movimientos_odoo(list(codigos), desde, hasta):
         m["_dt"] = O.parse_odoo(m["fecha"])
