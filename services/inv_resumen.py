@@ -20,21 +20,27 @@ def analizar(r):
     real, v = r.get("real"), r["valor"]
     d0 = (real["puente"][0]["valor"] if real else v["diferencia"]); dr = real["diferencia"] if real else v["diferencia"]
     sis = real["valor_sistema"] if real else v["valor_sistema"]
-    pct = abs(dr) * 100 / sis if sis else 0
+    # cifra que realmente no cuadra: faltante y sobrante ya compensados, sin lo que solo falta acomodar en Odoo (igual que el resumen de pantalla)
+    comp, pa = r.get("compensados") or {}, r.get("por_acomodar")
+    falt = abs(real["faltante"]) if real else abs(comp.get("faltante_neto_valor", v["faltante"]))
+    sobr = abs(real["sobrante"]) if real else abs(comp.get("sobrante_neto_valor", v["sobrante"]))
+    if pa: sobr = max(0.0, sobr - pa.get("valor", 0))
+    nocuadra = falt + sobr; bruta = abs(v["faltante"]) + abs(v["sobrante"])
+    pct = nocuadra * 100 / sis if sis else 0
     H, R = [], []
 
     def h(nivel, titulo, texto): H.append({"nivel": nivel, "titulo": titulo, "texto": texto})
     def rec(prio, accion, motivo): R.append({"prioridad": prio, "accion": accion, "motivo": motivo})
 
-    if abs(dr) < 0.005: titular = "El inventario cuadra: no hay diferencia real que investigar."
-    else: titular = f"{'Faltan' if dr < 0 else 'Sobran'} {_m(dr)} ({pct:.2f}% del valor del sistema) despues de aplicar todos los ajustes disponibles."
+    if nocuadra < 0.005: titular = "El inventario cuadra: no hay diferencia real que investigar."
+    else: titular = f"Lo que realmente no cuadra es {_m(nocuadra)} ({pct:.2f}% del valor del sistema): faltan {_m(falt)} y sobran {_m(sobr)}, ya descontando lo compensado entre ubicaciones, lo por acomodar y los ajustes."
     av = r.get("avance") or {}
     if av and not av.get("completo"):
         h("alto", "El conteo esta incompleto", f"Se contaron {av['contadas']} de {av['ubicaciones']} ubicaciones: las cifras son parciales.")
         rec("Alta", "Terminar de contar las ubicaciones pendientes antes de ajustar", "Un ajuste sobre un conteo parcial se tiene que rehacer.")
-    if abs(d0) > 0.005:
-        expl = max(0, min(100, (1 - abs(dr) / abs(d0)) * 100))
-        h("info" if expl >= 50 else "medio", "Que tanto esta explicado", f"El conteo crudo dice {_m(d0)} de diferencia; con reconteo, movimientos y comprometido quedan {_m(dr)}. Esta explicado el {expl:.0f}%.")
+    if bruta > 0.005:
+        expl = max(0, min(100, (1 - nocuadra / bruta) * 100))
+        h("info" if expl >= 50 else "medio", "Que tanto esta explicado", f"Sumando faltantes y sobrantes de cada ubicacion por separado hay {_m(bruta)}; con la compensacion entre ubicaciones, lo por acomodar y los ajustes quedan {_m(nocuadra)}. Esta explicado el {expl:.0f}%.")
         if real and not real["completos"].get("movimientos"):
             rec("Media", "Recalcular incluyendo los movimientos de Odoo", "Sin movimientos no se puede separar lo que fue venta o traslado de lo que es un faltante real.")
     top = (real or {}).get("top") or []

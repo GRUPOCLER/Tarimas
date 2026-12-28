@@ -44,7 +44,7 @@ async def api_actualizar_costos(id_: str, db: AsyncSession = Depends(get_db), u:
 
 
 # ───────────────────────── OTRAS UNIDADES DE NEGOCIO ─────────────────────────
-UNIDADES_NEGOCIO = ["Raiker", "ECOR", "Korei", "TDK Machinery", "Hyundai Energy", "Hyundai Potencia", "Surtidora del Pastelero", "Reliant", "Hotel Fragata", "Otra"]
+UNIDADES_NEGOCIO = ["ECOR", "Raiker", "Korei", "TDK Machinery", "Hyundai Energy", "Hyundai Potencia", "Surtidora del Pastelero", "Reliant", "Hotel Fragata", "Otra"]
 
 
 @router.get("/conteos/{id_}/no-esperados")

@@ -18,7 +18,7 @@ router = APIRouter()
 
 
 def sociedad_base():
-    return txt(os.getenv("INV_SOCIEDAD_BASE")) or "Raiker"
+    return txt(os.getenv("INV_SOCIEDAD_BASE")) or "ECOR"
 
 
 def soc_de(cat, producto):
