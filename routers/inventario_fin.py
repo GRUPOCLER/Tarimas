@@ -25,7 +25,8 @@ async def actualizar_costos(db, claves):
     t = ahora()
     cache = {r.producto: r for r in (await db.execute(select(InvCosto))).scalars()}
     for k, v in enc.items():
-        if k in cache: cache[k].costo = v; cache[k].fecha = t
+        if k in cache and not (num(v) <= 0 and num(cache[k].costo) > 0): cache[k].costo = v; cache[k].fecha = t   # un costo 0 de Odoo no borra el que vino de un archivo
+        elif k in cache: pass
         else: db.add(InvCosto(producto=k[:60], costo=v, fecha=t))
     await db.commit()
     return {"leidos": len(enc), "sin_odoo": [k for k in claves if k not in enc]}

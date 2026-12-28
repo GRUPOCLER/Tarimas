@@ -9,12 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 import uuid
 import unicodedata
-from models.models import InvConteo, InvConteoLinea, InvConteoUbic, InvOtraUN, InvTraspasoSoc
+from models.models import InvConteo, InvConteoLinea, InvConteoUbic, InvCosto, InvOtraUN, InvTraspasoSoc
 from routers.inventario import inv_user, exige_gestor, conteo_o_404, ubs_de, lineas_de, cat_otras_un, costos_mapa, log
 from routers.inventario_fin import UNIDADES_NEGOCIO
 from services.inv_core import EPS, ahora, iso, norm_clave, num, r2, txt
 
 router = APIRouter()
+
+
+PENDIENTE = "Pendiente por aclarar"   # lo importado sin sociedad: se aclara a mano
 
 
 def sociedad_base():
@@ -38,14 +41,17 @@ async def sociedades_de(db, id_, ids=None):
         pseudo, cs, ubl, lins, _ = await _union_conteos(db, ids, aviso); nombre = txt(pseudo.nombre)
     else:
         c = await conteo_o_404(db, ids[0]); cs = [c]; ubl = await ubs_de(db, c.id); lins = await lineas_de(db, c.id); nombre = txt(c.nombre)
-    ubs = {txt(x.codigo): x for x in ubl}; soc_c = {c.id: txt(c.sociedad) for c in cs}
+    ubs = {txt(x.codigo): x for x in ubl}; soc_c = {c.id: txt(c.sociedad) for c in cs}; ext_c = {c.id: txt(c.tipo) == "externo" for c in cs}
     for o in {txt(l.id_origen) for l in lins if txt(l.id_origen)} - set(soc_c):   # conteo consolidado: la sociedad la da el conteo de origen
-        co = await db.get(InvConteo, o); soc_c[o] = txt(co.sociedad) if co else ""
+        co = await db.get(InvConteo, o); soc_c[o] = txt(co.sociedad) if co else ""; ext_c[o] = bool(co) and txt(co.tipo) == "externo"
     cat = await cat_otras_un(db); cm = await costos_mapa(db); base = sociedad_base()
     trs = (await db.execute(select(InvTraspasoSoc).where(InvTraspasoSoc.id_conteo.in_([c.id for c in cs])).order_by(InvTraspasoSoc.id))).scalars().all()
     def soc_linea(l):
-        u = cat.get(txt(l.producto).upper())
-        return u if u and u != "Sin asignar" else (soc_c.get(txt(l.id_origen) or txt(l.id_conteo)) or base)
+        # Odoo = la base (ECOR). Un conteo importado trae su sociedad; si no la trae, se toma la marcada en el producto y, si tampoco, queda pendiente por aclarar.
+        o = txt(l.id_origen) or txt(l.id_conteo); sc = soc_c.get(o)
+        u = cat.get(txt(l.producto).upper()); u = u if u and u != "Sin asignar" else None
+        if ext_c.get(o): return sc or u or PENDIENTE
+        return u if u and num(l.esperado) <= EPS else (sc or base)   # de Odoo: ECOR; solo lo marcado que Odoo no tiene (mercancia de otra unidad) va a su sociedad
     por = {}   # sociedad -> {sku -> acumulados}
     for l in lins:
         cod = txt(l.codigo)
@@ -59,7 +65,7 @@ async def sociedades_de(db, id_, ids=None):
         if con > 0 and cod not in s["ubicaciones"]: s["ubicaciones"].append(f"{cod}({con:g})")
     for t in trs: por.setdefault(txt(t.sociedad) or base, {})
     out = []
-    for soc in sorted(por, key=lambda x: (x != base, x)):
+    for soc in sorted(por, key=lambda x: (x != base, x == PENDIENTE, x)):
         skus = por[soc]; tot = {"inv": 0.0, "falt": 0.0, "sobr": 0.0, "comp": 0.0, "us": 0.0, "uc": 0.0}; sob, fal, noenc, sin_costo = [], [], [], []
         for k in sorted(skus):
             s = skus[k]; cs_ = s["costo"]; dif = s["contado"] - s["sistema"]
@@ -97,15 +103,18 @@ async def sociedades_de(db, id_, ids=None):
         sobs = [[s, q] for (k, s), q in sob_q.items() if k == kk and q > EPS]; fals = [[s, q] for (k, s), q in fal_q.items() if k == kk and q > EPS]
         for fs in fals:
             for ss in sobs:
-                if fs[0] == ss[0] or fs[1] <= EPS or ss[1] <= EPS: continue
+                if fs[0] == ss[0] or PENDIENTE in (fs[0], ss[0]) or fs[1] <= EPS or ss[1] <= EPS: continue   # lo pendiente por aclarar no se compensa hasta tener sociedad
                 q = min(fs[1], ss[1]); fs[1] -= q; ss[1] -= q; i = info[kk]
                 entre.append({"producto": i["producto"], "descripcion": i["descripcion"], "sociedad_sobrante": ss[0], "sociedad_faltante": fs[0], "cantidad": q, "costo": i["costo"], "importe": r2(q * i["costo"])})
     entre.sort(key=lambda x: -x["importe"])
     tt = [{"id": t.id, "id_conteo": t.id_conteo, "sociedad": txt(t.sociedad) or base, "tipo": txt(t.tipo), "producto": txt(t.producto), "cantidad": num(t.cantidad), "folio": txt(t.folio), "nota": txt(t.nota),
            "costo": cm.get(txt(t.producto), 0.0), "importe": r2(num(t.cantidad) * cm.get(txt(t.producto), 0.0)), "creado_por": txt(t.creado_por), "fecha": iso(t.fecha)} for t in trs]
+    pp = next((x for x in out if x["sociedad"] == PENDIENTE), None)
+    pend = {"skus": pp["skus"], "valor_absoluto": pp["absoluto"], "sin_costo": len(pp["sin_costo"])} if pp else None
+    if pp: aviso.append(f"{pp['skus']} productos de conteos importados no traen sociedad y quedaron como «{PENDIENTE}». Ponle la sociedad al conteo o marca la de cada producto para poder compensarlos.")
     return {"conteo": {"id": ids[0] if len(ids) == 1 else "CONSOLIDADO", "nombre": nombre, "ids": ids}, "base": base, "sociedades": out, "traspasos": tt, "unidades": UNIDADES_NEGOCIO, "avisos": aviso,
             "entre_sociedades": {"sugeridas": entre, "total": r2(sum(x["importe"] for x in entre))},
-            "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
+            "pendiente": pend, "marcados": len(cat), "aviso": "" if (len(cat) or any(soc_c.values())) else f"Ningun producto ni conteo tiene otra sociedad: todo cuenta como {base}. Marca la sociedad para ver el desglose."}
 
 
 def ids_de(txt_ids):
@@ -248,6 +257,7 @@ def _h(x):
     return " ".join("".join(c for c in unicodedata.normalize("NFD", txt(x).lower()) if unicodedata.category(c) != "Mn").split())
 
 
+COSTO_COLS = ("costo unitario", "costo promedio", "costo", "precio de costo", "costo u.", "p.u.", "precio unitario", "pu")
 COLS = {"clave": ("numero de articulo", "codigo", "clave", "producto", "sku", "articulo"), "desc": ("descripcion", "descripcion del articulo"),
         "sistema": ("stock actualizado", "sistema", "stock sistema", "existencia", "stock", "en stock", "esperado"), "contado": ("total fisico", "contado", "conteo", "fisico", "cantidad contada"),
         "ubic": ("ubicacion", "ubicaciones", "primera ubicacion")}
@@ -263,6 +273,10 @@ def parsea_externo(texto, filas=None):
         else:
             for i, c in enumerate(cab):
                 if any(n in c for n in nombres) and i not in idx.values(): idx[k] = i; break
+    ci = next((cab.index(n) for n in COSTO_COLS if n in cab and cab.index(n) not in idx.values()), None)
+    if ci is None:   # encabezado que contiene «costo» (p. ej. «Costo promedio») pero no es un total
+        ci = next((i for i, c in enumerate(cab) if "costo" in c and not any(w in c for w in ("total", "importe", "valor")) and i not in idx.values()), None)
+    if ci is not None: idx["costo"] = ci
     if "clave" in idx and "contado" in idx:
         datos = filas[1:]
         # el sistema puede venir en varias columnas (p. ej. «Stock actualizado» y «stock fisico»): se usa la primera de la lista que traiga existencia
@@ -286,7 +300,9 @@ def parsea_externo(texto, filas=None):
         if con is None or sis is None: malas.append(f"fila {n}: «{k}» tiene una cantidad que no es numero"); continue
         if con == 0 and sis == 0: continue   # renglones del catalogo sin existencia ni conteo: no aportan nada
         ub = g("ubic")[:40] or "SIN UBICACION"
-        o = out.setdefault((ub, k), {"producto": k, "desc": g("desc")[:250], "ubic": ub, "sistema": 0.0, "contado": 0.0}); o["sistema"] += sis; o["contado"] += con
+        o = out.setdefault((ub, k), {"producto": k, "desc": g("desc")[:250], "ubic": ub, "sistema": 0.0, "contado": 0.0, "costo": 0.0}); o["sistema"] += sis; o["contado"] += con
+        cc = num_(g("costo")) if "costo" in idx else 0.0
+        if cc and cc > 0: o["costo"] = cc
     if malas: raise HTTPException(422, "Revisa estas filas: " + "; ".join(malas[:5]))
     if not out: raise HTTPException(422, "No encontre productos en la tabla")
     return list(out.values()), sorted(idx, key=idx.get)
@@ -353,6 +369,35 @@ async def api_conteo_externo(body: dict, db: AsyncSession = Depends(get_db), u: 
     return await _crea_externo(db, u, body.get("nombre"), body.get("sociedad"), filas, cols)
 
 
+async def guarda_costos_archivo(db, filas):
+    """Costos que traen las hojas importadas: solo se usan donde Odoo no tiene costo (el de Odoo manda)."""
+    nuevos = {}
+    for f in filas:
+        c = f.get("costo") or 0
+        if c > 0: nuevos[txt(f["producto"])[:60]] = c
+    if not nuevos: return 0
+    cache = {r.producto: r for r in (await db.execute(select(InvCosto).where(InvCosto.producto.in_(list(nuevos))))).scalars()}
+    n, t = 0, ahora()
+    for k, c in nuevos.items():
+        r = cache.get(k)
+        if r is None: db.add(InvCosto(producto=k, costo=c, fecha=t)); n += 1
+        elif num(r.costo) <= 0: r.costo = c; r.fecha = t; n += 1
+    return n
+
+
+@router.post("/conteos-externos/costos")
+async def api_externo_costos(archivo: UploadFile = File(...), hoja: str = Form(...), db: AsyncSession = Depends(get_db), u: dict = Depends(inv_user)):
+    """Toma solo los costos de una hoja ya importada (para conteos externos cargados antes de que se leyeran los costos)."""
+    exige_gestor(u); wb = await _libro(archivo)
+    if hoja not in wb.sheetnames: raise HTTPException(422, f"El archivo no tiene la hoja «{hoja}»")
+    f = filas_de_hoja(wb[hoja])
+    if not f: raise HTTPException(422, f"La hoja «{hoja}» no tiene encabezados de conteo")
+    filas, cols = parsea_externo("", f)
+    if "costo" not in cols: raise HTTPException(422, "La hoja no trae una columna de costo (costo, costo unitario, costo promedio, P.U.)")
+    n = await guarda_costos_archivo(db, filas); await log(db, u["email"], "COSTOS_ARCHIVO", f"{hoja} · {n} costos nuevos"); await db.commit()
+    return {"ok": True, "costos_nuevos": n, "con_costo": sum(1 for x in filas if x.get("costo"))}
+
+
 async def _crea_externo(db, u, nombre, sociedad, filas, cols):
     nombre = txt(nombre)[:120]
     if not nombre: raise HTTPException(422, "Ponle nombre al conteo externo")
@@ -367,5 +412,6 @@ async def _crea_externo(db, u, nombre, sociedad, filas, cols):
             codigos[cod] = f"{id_}|{cod}"[:40]
             db.add(InvConteoUbic(id_conteo=id_, codigo=codigos[cod], bodega="Externo", zona="", estado="contada", grupo="Conteo externo", ronda=1))
         db.add(InvConteoLinea(id_conteo=id_, codigo=codigos[cod], producto=f["producto"], producto_desc=f["desc"], esperado=f["sistema"], contado=f["contado"], inesperado=f["sistema"] == 0 and f["contado"] > 0, veces=1, contado_por=u["email"], fecha_conteo=t, origen="externo"))
-    await log(db, u["email"], "CONTEO_EXTERNO", f"{id_} {nombre} · {len(filas)} renglones · {soc or 'base'}"); await db.commit()
-    return {"ok": True, "id": id_, "renglones": len(filas), "ubicaciones": len(codigos), "columnas": cols}
+    nc = await guarda_costos_archivo(db, filas)
+    await log(db, u["email"], "CONTEO_EXTERNO", f"{id_} {nombre} · {len(filas)} renglones · {soc or 'sin sociedad'} · {nc} costos del archivo"); await db.commit()
+    return {"ok": True, "id": id_, "renglones": len(filas), "ubicaciones": len(codigos), "columnas": cols, "costos_del_archivo": nc}

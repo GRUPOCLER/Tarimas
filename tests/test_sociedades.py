@@ -1,6 +1,6 @@
 """Reporte por sociedad, traspasos y compensacion entre sociedades. Uso: DATABASE_URL=postgresql://postgres@127.0.0.1:5544/tar_t python tests/test_sociedades.py"""
 import os, sys, asyncio, datetime as dt
-os.environ["INV_SOCIEDAD_BASE"] = "Raiker"   # el test modela la base como Raiker; el valor por defecto real es ECOR
+
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres@127.0.0.1:5544/tar_t")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx
@@ -26,7 +26,7 @@ async def main():
     now = dt.datetime.now()
     async with AsyncSessionLocal() as s:
         # CA = almacen de Raiker, CB = almacen de ECOR (sociedad del conteo)
-        s.add(M.InvConteo(id="CA", nombre="Raiker", alcance="x", estatus="cerrado", creado_por="a", fecha=now, tipo="ubicacion", sociedad=None))
+        s.add(M.InvConteo(id="CA", nombre="Raiker", alcance="x", estatus="cerrado", creado_por="a", fecha=now, tipo="ubicacion", sociedad="Raiker"))
         s.add(M.InvConteo(id="CB", nombre="ECOR", alcance="y", estatus="cerrado", creado_por="a", fecha=now, tipo="ubicacion", sociedad="ECOR"))
         for cid, cod in (("CA", "A1"), ("CB", "B1")): s.add(M.InvConteoUbic(id_conteo=cid, codigo=cod, bodega="B", estado="contada", ronda=1))
         L = lambda cid, cod, p, esp, con: s.add(M.InvConteoLinea(id_conteo=cid, codigo=cod, producto=p, producto_desc="d " + p, esperado=esp, contado=con, inesperado=esp == 0, veces=1))
