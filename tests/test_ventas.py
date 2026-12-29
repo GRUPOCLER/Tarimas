@@ -49,7 +49,7 @@ async def preparar():
     async with engine.begin() as c:
         await c.run_sync(Base.metadata.create_all)
         from ventas.db import Base as VB; await c.run_sync(VB.metadata.create_all)
-        await c.execute(text("DELETE FROM usuario_modulos WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM usuarios WHERE usuario LIKE 't_vt%'"))
+        await c.execute(text("DELETE FROM usuario_mfa WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM log_accesos WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM usuario_modulos WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM usuarios WHERE usuario LIKE 't_vt%'"))
     async with AsyncSessionLocal() as d:
         for u, rol in (("t_vt_adm", "admin"), ("t_vt_jefe", "usuario"), ("t_vt_edgar", "usuario"), ("t_vt_vis", "usuario"), ("t_vt_sin", "usuario")):
             d.add(Usuario(usuario=u, password_hash=hashear_password("Clave1234"), rol=rol, activo=True, nombre_display=u))
