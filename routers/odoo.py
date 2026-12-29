@@ -251,3 +251,12 @@ async def diagnostico_v19(user: dict = Depends(get_current_user)):
         return await odoo_svc.diagnostico_v19()
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/uso")
+async def uso_odoo(user: dict = Depends(get_current_user)):
+    """Cuantas llamadas hizo la plataforma a Odoo desde el ultimo arranque, por modelo (para detectar consultas repetidas)."""
+    if (user or {}).get("rol") != "admin":
+        raise HTTPException(403, "Solo administradores")
+    from services import odoo_http
+    return {"conexiones_compartidas": odoo_http.CONCURRENCIA, "campos_omitidos": dict(odoo_http.CAMPOS_OMITIDOS), "uso": odoo_http.uso()}

@@ -36,7 +36,8 @@ def _partner_map():
 
 PARTNER_MAP = _partner_map()
 
-CAMPOS_OMITIDOS = {}   # "modelo.campo" -> veces que Odoo lo rechazo (campo renombrado/eliminado entre versiones)
+from services import odoo_http as _h
+CAMPOS_OMITIDOS = _h.CAMPOS_OMITIDOS   # "modelo.campo" -> veces que Odoo lo rechazo (campo renombrado/eliminado entre versiones)
 _RE_CAMPO = re.compile(r"Invalid field '([^']+)' on '([^']+)'|Invalid field '([^']+)' in leaf|Unknown field '([^']+)'", re.I)
 
 
@@ -48,62 +49,15 @@ def _campo_invalido(msg: str, model: str):
     return m.group(1) if m else None
 
 
-async def _rpc(model: str, method: str, args: list, kwargs: dict = None, _reintento: bool = True, timeout: float = None):
+async def _rpc(model: str, method: str, args: list, kwargs: dict = None, _reintento: bool = True, timeout: float = None, ttl: int = 0):
+    """Llamada de solo lectura a Odoo por el cliente unico de la plataforma (services/odoo_http.py)."""
     if not ODOO_URL:
-        raise Exception(
-            "ODOO_URL no esta configurada en las variables de Railway. "
-            "Revisa el servicio cler-backend -> Variables."
-        )
-    try:
-        async with httpx.AsyncClient(timeout=timeout or ODOO_TIMEOUT) as client:
-            payload = {
-                "jsonrpc": "2.0", "method": "call",
-                "params": {
-                    "service": "object", "method": "execute_kw",
-                    "args": [ODOO_DB, await _uid(client), ODOO_PASSWORD, model, method, args, kwargs or {}]
-                }
-            }
-            r = await client.post(ODOO_URL + "/jsonrpc", json=payload)
-            r.raise_for_status()
-            data = r.json()
-    except httpx.TimeoutException:
-        raise Exception("Odoo no respondio a tiempo. Intenta de nuevo en un momento.")
-    if "error" in data:
-        msg = data["error"].get("data", {}).get("message", "Error Odoo")
-        # La sesion/uid guardado puede haber caducado (cambio de clave, reinicio de Odoo): se vuelve a autenticar una vez.
-        if _reintento and ("access" in msg.lower() or "denied" in msg.lower() or "session" in msg.lower()):
-            _uid_cache.clear()
-            return await _rpc(model, method, args, kwargs, _reintento=False, timeout=timeout)
-        # Red de seguridad entre versiones: si Odoo rechaza un campo pedido en 'fields', se omite y se reintenta.
-        kw = dict(kwargs or {})
-        malo = _campo_invalido(msg, model)
-        if malo and isinstance(kw.get("fields"), list) and malo in kw["fields"]:
-            kw["fields"] = [f for f in kw["fields"] if f != malo]
-            CAMPOS_OMITIDOS[model + "." + malo] = CAMPOS_OMITIDOS.get(model + "." + malo, 0) + 1
-            _fields_cache.pop(model, None)
-            return await _rpc(model, method, args, kw, _reintento=_reintento, timeout=timeout)
-        raise Exception(msg)
-    return data["result"]
+        raise Exception("ODOO_URL no esta configurada en las variables de Railway. Revisa el servicio cler-backend -> Variables.")
+    return await _h.rpc(model, method, args, kwargs, _reintento, timeout, ttl=ttl, al_omitir=lambda m: _fields_cache.pop(m, None))
 
-_uid_cache = {}
-async def _uid(client: httpx.AsyncClient):
-    if "uid" in _uid_cache:
-        return _uid_cache["uid"]
-    payload = {
-        "jsonrpc": "2.0", "method": "call",
-        "params": {
-            "service": "common", "method": "login",
-            "args": [ODOO_DB, ODOO_LOGIN, ODOO_PASSWORD]
-        }
-    }
-    r = await client.post(ODOO_URL + "/jsonrpc", json=payload)
-    r.raise_for_status()
-    data = r.json()
-    uid = data.get("result")
-    if not uid:
-        raise Exception("No se pudo autenticar en Odoo: " + str(data.get("error", "")))
-    _uid_cache["uid"] = uid
-    return uid
+
+_uid_cache = _h._uid_cache   # el mismo login para todos los modulos
+
 
 async def listar_ovs_pendientes(warehouse_ids: list = None):
     fecha_limite = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d")
