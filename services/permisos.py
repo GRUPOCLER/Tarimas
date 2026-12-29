@@ -37,6 +37,8 @@ ROLES_INFO = {
     "demanda_inv": "Mesa E-commerce: mantiene la prioridad de almacenes y consulta existencias y quiebres",
     "coord_comercial": "Mesa E-commerce: consulta facturacion y conciliacion; recibe discrepancias",
     "embarques_ecom": "Embarques (Mesa E-commerce): reporta partidas no enviadas y confirma recoleccion",
+    "lector":      "Plataforma de gastos: consulta el tablero y los movimientos dentro de su alcance",
+    "editor":      "Plataforma de gastos: consulta y sincroniza desde Odoo (solo lectura en Odoo)",
     "planeacion":  "Forecast: dueno del proceso de planeacion; calcula, aprueba el plan y administra catalogos y cargas",
     "director":    "Forecast: aprueba ajustes al plan y ve los reportes de Direccion",
     "captura":     "Forecast: carga archivos de ventas, stock y OC, y captura ventas perdidas",
@@ -99,6 +101,11 @@ MODULOS = {
         "nombre": "Forecast", "ruta": "/forecast", "disponible": True,
         "desc": "Planeacion de la demanda: forecast, plan, compras sugeridas, stock proyectado y reportes",
         "roles": ["planeacion", "director", "gerente", "compras", "captura", "consulta"],
+    },
+    "gastos": {
+        "nombre": "Plataforma de gastos", "ruta": "/gastos", "disponible": True,
+        "desc": "Gasto de todos los almacenes y sociedades desde la contabilidad analitica de Odoo (solo lectura)",
+        "roles": ["lector", "editor"],
     },
 }
 
