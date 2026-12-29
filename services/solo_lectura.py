@@ -24,6 +24,7 @@ PREFIJOS = {
 EXENTAS = {
     ("POST", "/api/auth/login"), ("POST", "/api/guias/ingesta"),     # la ingesta trae su propio token (Apps Script)
     ("POST", "/api/auth/cambiar-password"), ("PUT", "/api/auth/cuenta"),      # cada quien cambia su propia cuenta
+    ("POST", "/api/induccion/marcar"),                                         # y deja constancia de su propia visita guiada
     ("POST", "/api/calculadora/calcular"), ("POST", "/api/calculadora/exportar"), ("POST", "/api/calculadora/ov"),
 }
 

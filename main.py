@@ -18,7 +18,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import gastos, syg_compras, mesa, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
+from routers import induccion, gastos, syg_compras, mesa, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -360,6 +360,7 @@ app.include_router(calculadora.router, prefix="/api/calculadora", tags=["calcula
 app.include_router(syg_compras.router, prefix="/api/syg-compras", tags=["syg-compras"])
 app.include_router(mesa.router, prefix="/api/mesa", tags=["mesa-ecommerce"])
 app.include_router(gastos.router, prefix="/api/gastos", tags=["gastos"])
+app.include_router(induccion.router, prefix="/api/induccion", tags=["induccion"])
 if fc:   # CLER Forecast (FORECAST_ACTIVO=1): rutas en /api/fc, tablas fc_*
     app.include_router(fc.router)
     app.middleware("http")(fc.vaciar_cache)
