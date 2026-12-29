@@ -24,14 +24,12 @@ async def main():
     V.costos_odoo = fake_costos
     u = {"rol": "comercial"}
     async with AsyncSessionLocal() as db:
-        for i, p in enumerate((2000.0, 3000.0)): db.add(RehabEquipo(folio=f"REH-{i}", modelo="ZZ1", grado="AA", venta_precio=p, estado="vendido"))
-        db.add(RehabEquipo(folio="REH-9", modelo="ZZ1", grado="A", estado="ubicado")); await db.commit()
-        r = await V.cotizador({"modelo": "ZZ1", "clase": "AA"}, db, u)
-        if r["tipo"] != "promedio" or r["precio"] != 2500 or r["ventas"] != 2 or r["precio_tarima"] != 2250: F.append(f"AA promedio {r}")
-        if any(k in r for k in ("costo", "lista", "con_descuento")): F.append("expone costo")
-        r = await V.cotizador({"modelo": "ZZ1", "clase": "A"}, db, u)
-        if r["precio"] is not None or r["precio_tarima"] is not None or r["precio_con_iva"] is not None: F.append(f"A sin ventas debe quedar en blanco {r}")
+        for g in ("AA", "A"):
+            try: await V.cotizador({"modelo": "ZZ1", "clase": g}, db, u); F.append(f"{g} no debe cotizarse")
+            except HTTPException as e:
+                if e.status_code != 422: F.append(f"{g} {e.status_code}")
         r = await V.cotizador({"modelo": "ZZ1", "clase": "B"}, db, u)
-        if r["tipo"] != "calculado" or r["precio"] != precio_por_costo(1000, 15) or any(k in r for k in ("costo", "lista")): F.append(f"B calculado {r}")
+        if r["precio"] != precio_por_costo(1000, 15) or any(k in r for k in ("costo", "lista")): F.append(f"B calculado {r}")
 asyncio.run(main())
 print("FALLAS:", F or "ninguna")
+
