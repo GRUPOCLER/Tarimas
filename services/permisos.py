@@ -37,6 +37,8 @@ ROLES_INFO = {
     "demanda_inv": "Mesa E-commerce: mantiene la prioridad de almacenes y consulta existencias y quiebres",
     "coord_comercial": "Mesa E-commerce: consulta facturacion y conciliacion; recibe discrepancias",
     "embarques_ecom": "Embarques (Mesa E-commerce): reporta partidas no enviadas y confirma recoleccion",
+    "jefe_ventas": "Reporte de ventas: ve todo el reporte por vendedor, carga metas, reglas, catalogo y ventas de otro ERP",
+    "vendedor_ventas": "Reporte de ventas: ve solo su propio reporte (cumplimiento, clientes)",
     "lector":      "Plataforma de gastos: consulta el tablero y los movimientos dentro de su alcance",
     "editor":      "Plataforma de gastos: consulta y sincroniza desde Odoo (solo lectura en Odoo)",
     "planeacion":  "Forecast: dueno del proceso de planeacion; calcula, aprueba el plan y administra catalogos y cargas",
@@ -101,6 +103,11 @@ MODULOS = {
         "nombre": "Forecast", "ruta": "/forecast", "disponible": True,
         "desc": "Planeacion de la demanda: forecast, plan, compras sugeridas, stock proyectado y reportes",
         "roles": ["planeacion", "director", "gerente", "compras", "captura", "consulta"],
+    },
+    "ventas": {
+        "nombre": "Reporte de ventas", "ruta": "/ventas", "disponible": True,
+        "desc": "Ventas por vendedor desde Odoo: cumplimiento de meta, clientes por zona, categorias, monitoreo y acumulado del anio (solo lectura en Odoo)",
+        "roles": ["jefe_ventas", "vendedor_ventas"],
     },
     "gastos": {
         "nombre": "Plataforma de gastos", "ruta": "/gastos", "disponible": True,

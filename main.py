@@ -10,6 +10,14 @@ if os.getenv("FORECAST_ACTIVO", "0") == "1":
     except Exception as _e:
         print(f"[forecast] no se cargo: {type(_e).__name__}: {_e}")
         fc = None
+vt = None
+try:
+    from ventas import app as vt
+    if not vt.ACTIVO:
+        vt = None
+except Exception as _e:
+    print(f"[ventas] no se cargo: {type(_e).__name__}: {_e}")
+    vt = None
 from dotenv import load_dotenv
 from sqlalchemy import text
 
@@ -209,6 +217,11 @@ async def lifespan(app: FastAPI):
             await fc.iniciar()
         except Exception as e:
             print(f"[forecast] no arranco: {type(e).__name__}: {e}")
+    if vt:
+        try:
+            await vt.iniciar()
+        except Exception as e:
+            print(f"[ventas] no arranco: {type(e).__name__}: {e}")
     yield
     if fc:
         await fc.detener()
@@ -361,6 +374,9 @@ app.include_router(syg_compras.router, prefix="/api/syg-compras", tags=["syg-com
 app.include_router(mesa.router, prefix="/api/mesa", tags=["mesa-ecommerce"])
 app.include_router(gastos.router, prefix="/api/gastos", tags=["gastos"])
 app.include_router(induccion.router, prefix="/api/induccion", tags=["induccion"])
+if vt:   # CLER Ventas (VENTAS_ACTIVO=0 lo apaga): rutas en /api/vt, tablas vt_*
+    app.include_router(vt.router)
+    app.middleware("http")(vt.interco)
 if fc:   # CLER Forecast (FORECAST_ACTIVO=1): rutas en /api/fc, tablas fc_*
     app.include_router(fc.router)
     app.middleware("http")(fc.vaciar_cache)
