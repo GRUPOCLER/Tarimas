@@ -595,6 +595,12 @@ def cotizar_costo(costo: float, desc_pct: float, base_div: float, piso_div: floa
             "precio_tarima": round(precio * (1 - desc_tarima / 100), 2), "precio_tarima_con_iva": con_iva(round(precio * (1 - desc_tarima / 100), 2), iva)}
 
 
+def _dom_maquinaria() -> list:
+    """El cotizador es solo de maquinaria: productos de Odoo con la etiqueta COTIZADOR_ETIQUETA (por omision 'Maquinaria')."""
+    et = [x.strip() for x in re.split(r"[;,|]", os.getenv("COTIZADOR_ETIQUETA", "Maquinaria")) if x.strip()] or ["Maquinaria"]
+    return [["product_tag_ids.name", "in", et]]
+
+
 @router.get("/cotizador/productos")
 async def cotizador_productos(q: str = "", u: dict = Depends(com_user)):
     """Busca codigos en Odoo (solo lectura) por codigo o nombre, para elegir el SKU a cotizar."""
@@ -604,7 +610,7 @@ async def cotizador_productos(q: str = "", u: dict = Depends(com_user)):
     if len(q) < 2 or not inv_odoo.configurado():
         return {"productos": [], "odoo": inv_odoo.configurado()}
     try:
-        prs = await inv_odoo.rpc("product.product", "search_read", [["|", ["default_code", "ilike", q], ["name", "ilike", q], ["default_code", "!=", False]]],
+        prs = await inv_odoo.rpc("product.product", "search_read", [["|", ["default_code", "ilike", q], ["name", "ilike", q], ["default_code", "!=", False], *_dom_maquinaria()]],
                                  {"fields": ["default_code", "name"], "limit": 15, "order": "default_code", "context": {"active_test": False}})
     except Exception as ex:
         raise HTTPException(502, f"No se pudo consultar Odoo: {str(ex)[:120]}")
@@ -624,6 +630,13 @@ async def cotizador(body: dict, db: AsyncSession = Depends(get_db), u: dict = De
     desc = await cfg_valor(db, "desc_" + clase)
     if desc is None or desc < 0:
         raise HTTPException(422, f"La clasificacion {clase} no tiene descuento definido en Reglas")
+    from services import inv_odoo
+    try:
+        es_maq = await inv_odoo.rpc("product.product", "search_count", [[["default_code", "=", modelo], *_dom_maquinaria()]], {"context": {"active_test": False}})
+    except Exception as ex:
+        raise HTTPException(502, f"No se pudo confirmar en Odoo que sea maquinaria: {str(ex)[:120]}")
+    if not es_maq:
+        raise HTTPException(404, "Este codigo no es maquinaria: el cotizador solo da precios de maquinaria")
     costos, info = await costos_odoo(db, [modelo], forzar=bool(body.get("actualizar")))
     c = costos.get(modelo)
     if not c or c <= 0:
