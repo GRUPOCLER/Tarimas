@@ -26,7 +26,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
-from routers import induccion, gastos, syg_compras, mesa, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
+from routers import correo, induccion, gastos, syg_compras, mesa, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -374,6 +374,7 @@ app.include_router(syg_compras.router, prefix="/api/syg-compras", tags=["syg-com
 app.include_router(mesa.router, prefix="/api/mesa", tags=["mesa-ecommerce"])
 app.include_router(gastos.router, prefix="/api/gastos", tags=["gastos"])
 app.include_router(induccion.router, prefix="/api/induccion", tags=["induccion"])
+app.include_router(correo.router, prefix="/api/correo", tags=["correo"])
 if vt:   # CLER Ventas (VENTAS_ACTIVO=0 lo apaga): rutas en /api/vt, tablas vt_*
     app.include_router(vt.router)
     app.middleware("http")(vt.interco)
