@@ -613,19 +613,31 @@ async def cotizador_productos(q: str = "", u: dict = Depends(com_user)):
 
 @router.post("/cotizador")
 async def cotizador(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
-    """Precio de venta estimado de un codigo para una clasificacion (AA, A, B o C): costo de Odoo + reglas vigentes. No guarda nada."""
+    """Precio de venta estimado de un codigo segun su clasificacion. AA y A: promedio de lo que se ha vendido (aproximado). B y C: precio calculado con las reglas vigentes.
+    Nunca devuelve el costo de Odoo. No guarda nada."""
     no_sy(u)
     modelo, clase = txt(body.get("modelo")), norm_grado(txt(body.get("clase")))
     if not modelo:
         raise HTTPException(422, "Elige o escribe el codigo del producto")
     if clase not in MARGENES:
         raise HTTPException(422, "Elige la clasificacion: AA, A, B o C")
-    desc = await cfg_valor(db, "desc_" + clase)
-    if desc is None or desc < 0:
-        raise HTTPException(422, f"La clasificacion {clase} no tiene descuento definido en Reglas")
+    d_tar = await cfg_valor(db, "desc_tarima")
     costos, info = await costos_odoo(db, [modelo], forzar=bool(body.get("actualizar")))
-    c = costos.get(modelo)
-    if not c or c <= 0:
-        raise HTTPException(404, "Odoo no tiene ese codigo o no tiene costo para estimar el precio" + (f" ({info['error']})" if info.get("error") else ""))
-    r = cotizar_costo(c, desc, await cfg_valor(db, "base_div"), await cfg_valor(db, "piso_div"), await cfg_valor(db, "desc_tarima"), info["iva"].get(modelo, await cfg_valor(db, "iva_defecto") / 100.0))
-    return {"modelo": modelo, "clase": clase, "costo_actualizado": info["actualizado"], "aviso": info.get("error"), **r}
+    iva = info["iva"].get(modelo, await cfg_valor(db, "iva_defecto") / 100.0)
+    if clase in ("AA", "A"):
+        n, prom = (await db.execute(select(func.count(RehabEquipo.id), func.avg(RehabEquipo.venta_precio)).where(
+            RehabEquipo.modelo == modelo, RehabEquipo.grado == clase, RehabEquipo.venta_precio.isnot(None), RehabEquipo.venta_precio > 0))).one()
+        if not n:
+            raise HTTPException(404, f"Todavia no hay ventas registradas de {modelo} en clasificacion {clase}, asi que no hay promedio para estimar el precio")
+        precio, tipo, ventas = round(float(prom), 2), "promedio", int(n)
+    else:
+        desc = await cfg_valor(db, "desc_" + clase)
+        if desc is None or desc < 0:
+            raise HTTPException(422, f"La clasificacion {clase} no tiene descuento definido en Reglas")
+        c = costos.get(modelo)
+        if not c or c <= 0:
+            raise HTTPException(404, "No se pudo calcular el precio de este codigo (Odoo no tiene el codigo o no tiene costo)")
+        precio, tipo, ventas = cotizar_costo(c, desc, await cfg_valor(db, "base_div"), await cfg_valor(db, "piso_div"), d_tar, iva)["precio"], "calculado", 0
+    pt = round(precio * (1 - d_tar / 100), 2)
+    return {"modelo": modelo, "clase": clase, "tipo": tipo, "ventas": ventas, "iva": iva, "precio": precio, "precio_con_iva": con_iva(precio, iva),
+            "descuento_tarima": d_tar, "precio_tarima": pt, "precio_tarima_con_iva": con_iva(pt, iva)}
