@@ -11,6 +11,7 @@ async def limpiar():
         await c.run_sync(Base.metadata.create_all)
         from ventas.db import Base as VB
         await c.run_sync(VB.metadata.create_all)
+        await c.execute(text("DELETE FROM usuario_mfa WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM log_accesos WHERE usuario LIKE 't_vt%'"))
         await c.execute(text("DELETE FROM usuario_modulos WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM usuarios WHERE usuario LIKE 't_vt%'"))
         for t in ("vt_metas", "catalogo_refacciones", "vt_ventas_externas", "vt_reglas_exclusion", "vt_lotes_importacion", "vt_equivalencias_vendedor", "vt_asignacion_cliente", "vt_usuarios", "vt_bitacora"):
             await c.execute(text(f"DELETE FROM {t}"))
