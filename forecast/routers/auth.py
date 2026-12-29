@@ -45,6 +45,8 @@ async def yo(u: Usuario = Depends(usuario_actual)):
 
 @router.post("/clave")
 async def cambiar_clave(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(usuario_actual)):
+    if not hasattr(u, "password_hash"):
+        raise HTTPException(400, "Tu contraseña es la de Tarimas: cámbiala en Mi cuenta.")
     if not verificar(str(body.get("actual", "")), u.password_hash):
         raise HTTPException(400, "La contraseña actual no coincide.")
     nueva = str(body.get("nueva", ""))
@@ -57,31 +59,40 @@ async def cambiar_clave(body: dict, db: AsyncSession = Depends(get_db), u: Usuar
 
 @router.get("/usuarios")
 async def usuarios(db: AsyncSession = Depends(get_db), a: Usuario = Depends(solo_admin)):
-    return {"roles": list(ROLES), "usuarios": [ser(u) for u in (await db.execute(select(Usuario).order_by(Usuario.usuario))).scalars()]}
+    """Quienes entran a Forecast: los usuarios de Tarimas con acceso al modulo. Alta, baja y rol se manejan en Administracion de Tarimas; aqui solo los canales."""
+    from models.models import Usuario as TUsuario, UsuarioModulo
+    filas = (await db.execute(select(TUsuario, UsuarioModulo.rol).outerjoin(
+        UsuarioModulo, (UsuarioModulo.usuario == TUsuario.usuario) & (UsuarioModulo.modulo == "forecast"))
+        .where((TUsuario.rol == "admin") | (UsuarioModulo.rol.is_not(None))).order_by(TUsuario.usuario))).all()
+    fichas = {f.usuario: f for f in (await db.execute(select(Usuario))).scalars()}
+    out = []
+    for tu, rol_m in filas:
+        f = fichas.get(tu.usuario)
+        out.append({"usuario": tu.usuario, "nombre": tu.nombre_display or tu.usuario, "email": tu.email or "",
+                    "rol": "admin" if tu.rol == "admin" else ("consulta" if rol_m == "visualizador" else rol_m),
+                    "canales": [c for c in ((f.canales if f else "") or "").split(",") if c], "activo": bool(tu.activo)})
+    return {"roles": list(ROLES), "usuarios": out, "gestion": "tarimas"}
 
 
 @router.post("/usuarios")
 async def guardar_usuario(body: dict, db: AsyncSession = Depends(get_db), a: Usuario = Depends(solo_admin)):
+    """Asigna los canales de un usuario de Tarimas que ya tiene acceso a Forecast."""
+    from models.models import Usuario as TUsuario, UsuarioModulo
     nombre_u = str(body.get("usuario", "")).strip().lower()
-    rol = body.get("rol", "consulta")
-    if not nombre_u or rol not in ROLES:
-        raise HTTPException(400, "Usuario y rol válido son obligatorios.")
+    tu = (await db.execute(select(TUsuario).where(TUsuario.usuario == nombre_u))).scalar_one_or_none()
+    if not tu:
+        raise HTTPException(404, "Ese usuario no existe en Tarimas. Créalo en Administración y dale acceso al módulo Forecast.")
+    rol_m = (await db.execute(select(UsuarioModulo.rol).where(UsuarioModulo.usuario == nombre_u, UsuarioModulo.modulo == "forecast"))).scalar_one_or_none()
+    if tu.rol != "admin" and not rol_m:
+        raise HTTPException(400, "Ese usuario no tiene acceso al módulo Forecast. Dáselo en Administración de Tarimas.")
     canales = ",".join(c.strip() for c in body.get("canales") or [] if c.strip())
-    if rol == "gerente" and not canales:
+    if rol_m == "gerente" and not canales:
         raise HTTPException(400, "Un gerente debe tener al menos un canal asignado (sin canales no vería ninguno).")
-    u = (await db.execute(select(Usuario).where(Usuario.usuario == nombre_u))).scalar_one_or_none()
-    clave = str(body.get("password") or "")
-    if not u:
-        if len(clave) < 8:
-            raise HTTPException(400, "Para un usuario nuevo la contraseña debe tener al menos 8 caracteres.")
-        u = Usuario(usuario=nombre_u, password_hash=hashear(clave))
-        db.add(u)
-    elif clave:
-        if len(clave) < 8:
-            raise HTTPException(400, "La contraseña debe tener al menos 8 caracteres.")
-        u.password_hash = hashear(clave)
-    u.nombre, u.email, u.rol, u.canales = body.get("nombre") or nombre_u, body.get("email") or "", rol, canales
-    u.activo = bool(body.get("activo", True))
+    f = (await db.execute(select(Usuario).where(Usuario.usuario == nombre_u))).scalar_one_or_none()
+    if not f:
+        f = Usuario(usuario=nombre_u, password_hash="!", rol=("admin" if tu.rol == "admin" else (rol_m or "consulta")), activo=True)
+        db.add(f)
+    f.nombre, f.email, f.canales = tu.nombre_display or nombre_u, tu.email or "", canales
     await db.commit()
-    await bitacora(db, a.usuario, "usuario", f"{nombre_u} rol={rol} canales={canales} activo={u.activo}")
-    return ser(u)
+    await bitacora(db, a.usuario, "usuario", f"{nombre_u} canales={canales}")
+    return {"usuario": nombre_u, "canales": [c for c in canales.split(",") if c]}

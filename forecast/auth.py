@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forecast.db import get_db
 from forecast.models import Usuario, Bitacora
 
-SECRET_KEY = os.getenv("JWT_SECRET", "")
+# Los tokens propios de Forecast (acceso heredado) se firman con una clave derivada: Tarimas nunca los acepta como suyos.
+SECRET_KEY = (os.getenv("JWT_SECRET", "") + "|forecast") if os.getenv("JWT_SECRET", "") else ""
 ALGORITHM = "HS256"
 TOKEN_HORAS = int(os.getenv("TOKEN_HORAS", "8"))
 
@@ -42,11 +43,45 @@ async def bitacora(db: AsyncSession, usuario: str, accion: str, detalle: str = "
     await db.commit()
 
 
-async def usuario_actual(authorization: Optional[str] = Header(None), db: AsyncSession = Depends(get_db)) -> Usuario:
+class Perfil:
+    """Usuario de Forecast ya resuelto: quien es en Tarimas, su rol en el modulo Forecast y sus canales."""
+    def __init__(self, usuario, nombre, email, rol, canales, activo=True):
+        self.usuario, self.nombre, self.email, self.rol, self.canales, self.activo = usuario, nombre, email, rol, canales or "", activo
+
+
+# Rol de Tarimas en el modulo "forecast" -> rol de Forecast ('visualizador' lee todo: aqui es 'consulta'; escribir lo bloquea el middleware de solo lectura)
+def rol_forecast(rol_modulo: str) -> str:
+    return "consulta" if rol_modulo == "visualizador" else rol_modulo
+
+
+async def perfil_de_tarimas(db: AsyncSession, token: str) -> Optional[Perfil]:
+    """Sesion unica: el token de Tarimas. Devuelve None si el token no es de Tarimas."""
+    from services.auth import verificar_token
+    from services.permisos import cargar_usuario, modulos_de
+    payload = verificar_token(token)
+    if not payload or not payload.get("sub"):
+        return None
+    tu = await cargar_usuario(db, payload["sub"])
+    if not tu or not tu.activo:
+        raise HTTPException(401, "Usuario inactivo.")
+    mods = await modulos_de(db, tu)
+    rol = "admin" if tu.rol == "admin" else mods.get("forecast")
+    if not rol:
+        raise HTTPException(403, "No tienes acceso al módulo Forecast.")
+    rol = "admin" if rol == "admin" and tu.rol == "admin" else rol_forecast(rol)
+    ficha = (await db.execute(select(Usuario).where(Usuario.usuario == tu.usuario))).scalar_one_or_none()
+    return Perfil(tu.usuario, tu.nombre_display or tu.usuario, tu.email or "", rol, ficha.canales if ficha else "")
+
+
+async def usuario_actual(authorization: Optional[str] = Header(None), db: AsyncSession = Depends(get_db)):
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Falta iniciar sesión.")
+    token = authorization[7:]
+    p = await perfil_de_tarimas(db, token)
+    if p:
+        return p
     try:
-        sub = jwt.decode(authorization[7:], SECRET_KEY, algorithms=[ALGORITHM]).get("sub")
+        sub = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM]).get("sub")
     except JWTError:
         raise HTTPException(401, "Sesión inválida o vencida.")
     u = (await db.execute(select(Usuario).where(Usuario.usuario == sub))).scalar_one_or_none()

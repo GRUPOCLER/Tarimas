@@ -37,6 +37,10 @@ ROLES_INFO = {
     "demanda_inv": "Mesa E-commerce: mantiene la prioridad de almacenes y consulta existencias y quiebres",
     "coord_comercial": "Mesa E-commerce: consulta facturacion y conciliacion; recibe discrepancias",
     "embarques_ecom": "Embarques (Mesa E-commerce): reporta partidas no enviadas y confirma recoleccion",
+    "planeacion":  "Forecast: dueno del proceso de planeacion; calcula, aprueba el plan y administra catalogos y cargas",
+    "director":    "Forecast: aprueba ajustes al plan y ve los reportes de Direccion",
+    "captura":     "Forecast: carga archivos de ventas, stock y OC, y captura ventas perdidas",
+    "consulta":    "Forecast: solo lectura",
     "compras":     "Compras: consulta el reporte de Servicio y Garantia (incidencias y refacciones); no carga la base",
 }
 
@@ -90,6 +94,11 @@ MODULOS = {
         "nombre": "Seguimiento de OV y guías", "ruta": "/portal", "disponible": True,
         "desc": "Avance de una OV y guías de paquetería. Sucursal Raiker: confirma lo recibido y reporta diferencias",
         "roles": ["vendedor", "seguimiento", "sucursal"],
+    },
+    "forecast": {
+        "nombre": "Forecast", "ruta": "/forecast", "disponible": True,
+        "desc": "Planeacion de la demanda: forecast, plan, compras sugeridas, stock proyectado y reportes",
+        "roles": ["planeacion", "director", "gerente", "compras", "captura", "consulta"],
     },
 }
 

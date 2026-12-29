@@ -10,6 +10,9 @@ os.environ.update(ACTUALIZACION_AUTOMATICA="0", DATABASE_URL=f"sqlite+aiosqlite:
                   TAREAS_TOKEN="tok", ATIPICA_MONTO_MIN="100")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx
+from forecast.db import AsyncSessionLocal as _ASL
+from forecast.models import Usuario
+from forecast.auth import hashear
 from forecast.services import odoo, ia, util
 from forecast.services.util import sumar_meses, periodo, excel
 
@@ -354,7 +357,8 @@ async def main():
             ok(any(x["sku"] == "SEM-100" for x in sr2["series"]), "busqueda por descripcion")
 
             # ---- permisos por canal ----
-            await c.post("/api/fc/auth/usuarios", headers=H, json={"usuario": "gerente1", "password": "clave-gerente", "rol": "gerente", "canales": ["E-commerce"]})
+            async with _ASL() as _db:
+                _db.add(Usuario(usuario="gerente1", password_hash=hashear("clave-gerente"), rol="gerente", canales="E-commerce", activo=True)); await _db.commit()
             g = await c.post("/api/fc/auth/login", json={"usuario": "gerente1", "password": "clave-gerente"})
             G = {"Authorization": "Bearer " + g.json()["token"]}
             pg = (await c.get("/api/fc/forecast/plan?sku=SEM-100", headers=G)).json()

@@ -64,9 +64,6 @@ async def main():
             for u, ve in (("planea", True), ("compra", True), ("dir", True), ("admin", True), ("gera", False), ("consul", False), ("capt", False)):
                 ps = (await c.get("/api/fc/admin/productos?q=S1", headers=H[u])).json()
                 ok((ps[0]["costo"] is not None) == ve, f"costo {'visible' if ve else 'oculto'} para {u}")
-            # alta de gerente sin canales
-            r = await c.post("/api/fc/auth/usuarios", headers=H["admin"], json={"usuario": "nuevo", "rol": "gerente", "password": "clave-larga-1", "canales": []}); ok(r.status_code == 400, "alta de gerente sin canales rechazada")
-            r = await c.post("/api/fc/auth/usuarios", headers=H["admin"], json={"usuario": "nuevo", "rol": "gerente", "password": "clave-larga-1", "canales": ["A"]}); ok(r.status_code == 200, "alta de gerente con canal")
             # H3: quien propone no aprueba lo suyo
             async def propone(u, cant):
                 r = await c.post("/api/fc/ajustes", headers=H[u], json={"sku": "S1", "canal": "A", "periodo": FUT, "cantidad": cant, "motivo": "acuerdo en reunion", "categoria": "acuerdo_canal"}); return r.json()["id"]
