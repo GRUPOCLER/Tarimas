@@ -1,8 +1,15 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import asyncio, os
 from contextlib import asynccontextmanager
-from forecast import app as fc
+import asyncio, os
+# CLER Forecast solo se carga si FORECAST_ACTIVO=1, y si no puede cargar (p. ej. falta una dependencia) Tarimas arranca igual.
+fc = None
+if os.getenv("FORECAST_ACTIVO", "0") == "1":
+    try:
+        from forecast import app as fc
+    except Exception as _e:
+        print(f"[forecast] no se cargo: {type(_e).__name__}: {_e}")
+        fc = None
 from dotenv import load_dotenv
 from sqlalchemy import text
 
@@ -197,13 +204,13 @@ async def lifespan(app: FastAPI):
     if inventario.INTERVALO_MIN and os.getenv("ODOO_URL"):
         tarea_sync = asyncio.create_task(inventario.bucle_sync())
     tarea_mesa = asyncio.create_task(mesa.bucle_sync()) if os.getenv("ODOO_URL") and os.getenv("MESA_SYNC_MIN", "5") != "0" else None
-    if fc.ACTIVO:
+    if fc:
         try:
             await fc.iniciar()
         except Exception as e:
             print(f"[forecast] no arranco: {type(e).__name__}: {e}")
     yield
-    if fc.ACTIVO:
+    if fc:
         await fc.detener()
     if tarea_sync:
         tarea_sync.cancel()
@@ -353,7 +360,7 @@ app.include_router(calculadora.router, prefix="/api/calculadora", tags=["calcula
 app.include_router(syg_compras.router, prefix="/api/syg-compras", tags=["syg-compras"])
 app.include_router(mesa.router, prefix="/api/mesa", tags=["mesa-ecommerce"])
 app.include_router(gastos.router, prefix="/api/gastos", tags=["gastos"])
-if fc.ACTIVO:   # CLER Forecast (FORECAST_ACTIVO=1): rutas en /api/fc, tablas fc_*
+if fc:   # CLER Forecast (FORECAST_ACTIVO=1): rutas en /api/fc, tablas fc_*
     app.include_router(fc.router)
     app.middleware("http")(fc.vaciar_cache)
 app.include_router(comercial.router, prefix="/api/comercial", tags=["comercial"])
