@@ -1,7 +1,6 @@
 """Modulo Comercial: lo que necesita el area de ventas en un solo lugar.
 - Ofertas de rehabilitados: tarimas en almacen listas para vender, con precio por producto y por tarima.
-- Rastreo de OV (por ahora solo Refacciones), con el mismo avance que el portal de OV.
-- Guias de paqueteria capturadas en la hoja de Embarques, como tracking.
+- Guias de paqueteria capturadas en la hoja de Embarques (se consultan desde Seguimiento de OV y guias).
 Todo es lectura: no modifica rehabilitados, Odoo ni SAP."""
 import os
 import re
@@ -18,14 +17,14 @@ from database import get_db
 from datetime import datetime as _dt
 from models.models import RehabEquipo, GuiaEnvio, Usuario, RehabConfig
 from routers.guias import guias_de, norm
-from routers.portal_ov import _ov_por_num, _limite
-from routers.seguimiento import armar_seguimiento
+from routers.portal_ov import _limite
 from services.inv_core import txt
-from services.permisos import acceso_modulo
+from services.permisos import acceso_modulo, acceso_seguimiento
 from services.rehab_core import GRADOS
 
 router = APIRouter()
 get_user = acceso_modulo("comercial")
+get_user_seg = acceso_seguimiento()
 APARTADO_DIAS = int(os.getenv("APARTADO_DIAS_MAX", "7"))        # vigencia maxima de un apartado
 GERENCIA = ("admin", "comercial", "gerente_comercial")      # ven listados completos; el vendedor busca por numero exacto
 
@@ -306,15 +305,6 @@ async def pendientes(db: AsyncSession = Depends(get_db), u: dict = Depends(get_u
             "tarimas": len(tarimas), "filas": filas}
 
 
-# ───────────────────────── rastreo de OV ─────────────────────────
-@router.get("/ov/{num}")
-async def rastrear_ov(num: str, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
-    """Mismo avance que ve el vendedor en el portal de OV (etapas, partidas, guias), sin precios. Solo OV de Refacciones."""
-    _limite(u)
-    ov = await _ov_por_num(db, num)
-    return await armar_seguimiento(db, ov)
-
-
 # ───────────────────────── guias ─────────────────────────
 # Enlaces al rastreo oficial. FedEx y DHL aceptan la guia en la liga; en las demas se abre su pagina de rastreo y se copia la guia.
 RASTREO = {
@@ -375,7 +365,7 @@ async def _mi_nombre(db, u) -> str:
 
 
 @router.get("/guias/buscar")
-async def guias_buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+async def guias_buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Depends(get_user_seg)):
     """Busqueda exacta por OV, factura, entrega o numero de guia (lo que usa el vendedor)."""
     _limite(u)
     q = txt(q)
@@ -401,7 +391,7 @@ async def guias_buscar(q: str, db: AsyncSession = Depends(get_db), u: dict = Dep
 
 
 @router.get("/guias")
-async def guias_lista(dias: int = 30, paqueteria: str = "", q: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user)):
+async def guias_lista(dias: int = 30, paqueteria: str = "", q: str = "", db: AsyncSession = Depends(get_db), u: dict = Depends(get_user_seg)):
     """Listado con filtros para Comercial (el vendedor usa la busqueda exacta)."""
     if u["rol"] not in GERENCIA:
         raise HTTPException(403, "El listado completo es de Comercial; busca por numero de OV, factura o guia.")

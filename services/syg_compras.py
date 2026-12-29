@@ -15,7 +15,7 @@ _INSUMO_COD = re.compile(r"^(THI\d|SPRAPIN|PIN-|ESMER\d)", re.I)   # el codigo, 
 ABIERTOS = ("Abierto", "Facturación", "Pedido", "Pendiente")
 CAMPOS = {"id": "ID Llamada", "equipo": "Articulo", "nombre": "Nombre Articulo", "estatus": "Estatus OR", "creada": "Fecha Creacion", "cierre": "Fecha Cierre",
           "dias": "Tiempo Transcurrido en Dias", "problema": "Tipo de Problema", "area": "Usuario SAP OK", "cliente": "Tipo de Cliente", "nombre_cliente": "Nombre Cliente", "estado": "Estado Origen", "resolucion": "Resolucion",
-          "ticket": "Ticket", "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
+          "ticket": "Ticket", "origen": "Etiqueta", "item": "Item", "desc": "Descripcion", "cant": "Cantidad", "importe": "Importe antes IVA", "tipo": "Tipo de Item", "folio": "Folio Entrega"}
 
 
 def norm_ticket(s) -> str:
@@ -100,7 +100,7 @@ def limpiar(filas: list) -> tuple:
             o = ors[oid] = {"id": oid, "equipo": norm(f.get(CAMPOS["equipo"])) or "SIN-EQUIPO", "equipo_nombre": str(f.get(CAMPOS["nombre"]) or "").strip(),
                             "estatus": est, "grupo": "cerrado" if est == "Cerrado" else "cancelado" if est == "Cancelado" else "abierto",
                             "creada": _fecha(f.get(CAMPOS["creada"])), "cierre": _fecha(f.get(CAMPOS["cierre"])), "dias_cierre": _num(f.get(CAMPOS["dias"])),
-                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "cliente": str(f.get(CAMPOS["nombre_cliente"]) or "").strip(), "estado_origen": str(f.get(CAMPOS["estado"]) or "").strip(), "resolucion": "", "ticket": ""}
+                            "problema": prob, "area": _area(f.get(CAMPOS["area"])), "cliente_tipo": str(f.get(CAMPOS["cliente"]) or "").strip(), "cliente": str(f.get(CAMPOS["nombre_cliente"]) or "").strip(), "estado_origen": str(f.get(CAMPOS["estado"]) or "").strip(), "resolucion": "", "ticket": "", "origen": re.sub(r"\s+", " ", str(f.get(CAMPOS["origen"]) or "")).strip().upper()[:60]}
             if o["equipo"] == "SIN-EQUIPO":
                 marca("or_sin_equipo", oid)
         if not o["ticket"] and f.get(CAMPOS["ticket"]):
@@ -559,3 +559,50 @@ def validar_catalogos(ors: dict, lineas: list, equipos_cat: dict, refs_cat: dict
     ref_mal.sort(key=lambda r: -r["ors"]); desc_dif.sort(key=lambda r: -r["ors"])
     return {"equipos_fuera_de_catalogo": eq_mal[:200], "refacciones_fuera_de_catalogo": ref_mal[:300], "descripcion_distinta": desc_dif[:200],
             "resumen": {"equipos_revisados": len(ors_por_eq), "equipos_fuera": len(eq_mal), "refacciones_revisadas": len(cont), "refacciones_fuera": len(ref_mal), "descripciones_distintas": len(desc_dif)}}
+
+
+
+# ---- Politica de captura GUI-ECO-SYG-003 (matriz tecnica): lo que se puede verificar con las columnas de la base ----
+ORIGENES = {"DIST-TICKET": "DIST", "DIST-TIKET": "DIST", "CF-TICKET": "CF", "REM-TICKET": "REM", "DEV": "DEV", "DEV-ECOM": "DEV", "DEV-ESP": "DEV", "INT": "INT", "SAT-FUN": "SAT", "CORTESIA": "COR", "MKT": "MKT"}
+TIPOS_POR_ORIGEN = {"DIST": {"DEFECTO DE FÁBRICA", "REPARACIÓN CON COSTO"}, "CF": {"DEFECTO DE FÁBRICA", "REPARACIÓN CON COSTO"}, "REM": {"DAÑO DE PAQUETERÍA", "MERCANCÍA INCOMPLETA"},
+                    "INT": {"REHABILITACIÓN", "DESPIECE", "ACTIVACIÓN", "REVISIÓN DE FUNCIONAMIENTO", "ENSAMBLE", "ATENCIÓN EN SITIO"}}
+TIPOS_CON_TICKET = {"DEFECTO DE FÁBRICA", "REPARACIÓN CON COSTO", "DAÑO DE PAQUETERÍA", "MERCANCÍA INCOMPLETA"}
+REGLAS = {"origen_no_estandar": "El origen (Etiqueta) no es uno de los prefijos de la política (trae un nombre, un texto libre o está vacío)",
+          "tipo_no_corresponde": "El tipo de problema no corresponde al origen según la matriz de captura",
+          "falta_ticket": "Debe traer ticket de plataforma y no lo trae (o no es un folio KMX válido)",
+          "cerrada_sin_resolucion": "OR cerrada sin resolución capturada"}
+
+
+def politica(ors: dict, desde=None) -> dict:
+    """Revisa cada OR contra la politica de captura. Solo marca para revision; no cambia ninguna cifra del reporte."""
+    if desde:
+        ors = {k: o for k, o in ors.items() if o.get("creada") and o["creada"].date().isoformat() >= desde}
+    cuenta, lista = Counter(), []
+    variante = 0
+    por_origen = Counter()
+    for o in ors.values():
+        og, pr = o.get("origen", ""), o.get("problema", "")
+        fam = ORIGENES.get(og)
+        por_origen[og or "(vacío)"] += 1
+        fallas = []
+        if not fam:
+            fallas.append(("origen_no_estandar", og or "(vacío)"))
+        else:
+            if og == "DIST-TIKET":
+                variante += 1
+            if fam in TIPOS_POR_ORIGEN and pr and pr not in TIPOS_POR_ORIGEN[fam]:
+                fallas.append(("tipo_no_corresponde", f"{og} con {pr}"))
+        if (fam in ("DIST", "CF", "REM") or pr in TIPOS_CON_TICKET) and not o.get("ticket"):
+            fallas.append(("falta_ticket", f"{og or '(sin origen)'} / {pr}"))
+        if o.get("grupo") == "cerrado" and len((o.get("resolucion") or "").strip()) < 10:
+            fallas.append(("cerrada_sin_resolucion", ""))
+        for r, det in fallas:
+            cuenta[r] += 1
+            lista.append({"or": o["id"], "regla": r, "detalle": det, "origen": og, "problema": pr, "estatus": o.get("estatus", ""), "equipo": o.get("equipo", ""), "creada": o["creada"].date().isoformat() if o.get("creada") else ""})
+    con_falla = len({x["or"] for x in lista})
+    lista.sort(key=lambda x: x["creada"], reverse=True)
+    return {"ors": len(ors), "ors_con_observacion": con_falla, "pct_con_observacion": round(con_falla / len(ors), 4) if ors else 0,
+            "reglas": [{"regla": r, "texto": t, "ors": cuenta.get(r, 0)} for r, t in REGLAS.items()],
+            "origenes": [{"origen": k, "ors": v, "estandar": k in ORIGENES} for k, v in por_origen.most_common(20)],
+            "variante_dist_tiket": variante, "lista": lista[:500],
+            "nota": "Política GUI-ECO-SYG-003. El origen DIST-TIKET (con una sola C) es como se captura hoy en SAP; la política lo escribe DIST-TICKET. Se acepta como válido y se cuenta aparte."}

@@ -186,3 +186,32 @@ try:
 except ValueError:
     pass
 print("tickets OK")
+
+v = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001"}, 2: {"id": 2, "ticket": "KMX000001"}, 3: {"id": 3, "ticket": "KMX999999"}, 4: {"id": 4, "ticket": ""}, 5: {"id": 5, "ticket": "KMX000000"}})
+assert (v["ors_ligadas"], v["ors_sin_folio"], v["folios_no_encontrados"], v["ors_no_ligadas"], v["tickets_con_varias_ors"], v["tickets_sin_or"]) == (2, 1, 2, 2, 1, 3), v
+assert {x["folio"]: x["fuera_de_rango"] for x in v["no_encontrados"]} == {"KMX999999": True, "KMX000000": True}
+print("validacion cruce OK")
+
+v2 = T.validar_cruce(tk, {1: {"id": 1, "ticket": "KMX000001", "problema": "DEFECTO DE FÁBRICA"}, 2: {"id": 2, "ticket": "", "problema": "DEFECTO DE FÁBRICA", "estatus": "Cerrado", "equipo": "X", "creada": datetime(2026, 1, 1)},
+                       3: {"id": 3, "ticket": "", "problema": "REHABILITACIÓN"}, 4: {"id": 4, "ticket": "", "problema": "ENSAMBLE"}})
+assert (v2["ors_deben_traer_ticket"], v2["ors_deben_sin_folio"], v2["ors_internas_sin_folio"]) == (2, 1, 2) and v2["deben_sin_folio_lista"][0]["or"] == 2, v2
+print("politica de captura OK")
+
+from datetime import datetime as _dt
+_o = lambda i, og, pr, tk="", gr="cerrado", rs="se repara bien": {"id": i, "origen": og, "problema": pr, "ticket": tk, "grupo": gr, "resolucion": rs, "estatus": "Cerrado", "equipo": "X", "creada": _dt(2026, 1, i)}
+pol = S.politica({1: _o(1, "DIST-TIKET", "DEFECTO DE FÁBRICA", "KMX000001"), 2: _o(2, "IVAN AGUILAR NOVOA", "DEFECTO DE FÁBRICA", "KMX000002"), 3: _o(3, "INT", "DEFECTO DE FÁBRICA"),
+                  4: _o(4, "CF-TICKET", "DEFECTO DE FÁBRICA", ""), 5: _o(5, "INT", "REHABILITACIÓN", rs=""), 6: _o(6, "", "ENSAMBLE", gr="abierto", rs=""), 7: _o(7, "DEV-ECOM", "DVM A SYG")})
+cr = {r["regla"]: r["ors"] for r in pol["reglas"]}
+assert cr == {"origen_no_estandar": 2, "tipo_no_corresponde": 1, "falta_ticket": 2, "cerrada_sin_resolucion": 1}, cr     # 3 por tipo y falta_ticket (INT con defecto exige ticket)
+assert pol["variante_dist_tiket"] == 1 and pol["ors_con_observacion"] == 5
+print("politica por origen OK")
+
+tkc = {"KMX000001": {"ticket": "KMX000001", "modelo": "HKS140", "distribuidor": "FERRETERIA LOPEZ SA DE CV", "creado": _dt(2026, 3, 10, 9), "cierre": _dt(2026, 3, 20), "estatus": "Cierre del proceso"},
+       "KMX000002": {"ticket": "KMX000002", "modelo": "FORTE750XT", "distribuidor": "D", "creado": _dt(2026, 3, 10), "cierre": None, "estatus": "Abierto"}}
+oc = lambda i, tk, eq, cl, gr, cr: {"id": i, "ticket": tk, "equipo": eq, "cliente": cl, "origen": "DIST-TIKET", "grupo": gr, "estatus": gr.title(), "creada": cr}
+co = T.coherencia(tkc, {1: oc(1, "KMX000001", "HKS140", "FERRETERIA LOPEZ", "cerrado", _dt(2026, 3, 11)),
+                        2: oc(2, "KMX000001", "FORTE750XT", "AGRO DEL BAJIO", "abierto", _dt(2026, 3, 1)),
+                        3: oc(3, "KMX000002", "FORTE750XT", "D", "cerrado", _dt(2026, 3, 12)), 4: oc(4, "", "X", "Y", "abierto", _dt(2026, 3, 12))})
+cc = {r["regla"]: r["ors"] for r in co["reglas"]}
+assert co["ors_ligadas"] == 3 and cc == {"modelo_distinto": 1, "distribuidor_distinto": 1, "or_antes_del_ticket": 1, "ticket_cerrado_or_abierta": 1, "or_cerrada_ticket_abierto": 1}, (co["ors_ligadas"], cc)
+print("coherencia OR-ticket OK")

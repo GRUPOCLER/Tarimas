@@ -14,15 +14,16 @@ SEGURAS = {"GET", "HEAD", "OPTIONS"}
 # prefijo de ruta -> modulos a los que pertenece (si el usuario es visualizador en todos los que tiene de esta lista, no escribe)
 PREFIJOS = {
     "/api/entregas": ["embarques"], "/api/reimpresiones": ["embarques"], "/api/analisis": ["embarques"], "/api/dashboard": ["embarques"],
-    "/api/catalogo": ["embarques", "calculadora"], "/api/calculadora": ["calculadora"],
+    "/api/catalogo": ["catalogo"], "/api/calculadora": ["calculadora"],
     "/api/inventario": ["inventario"], "/api/acomodo": ["inventario", "rehab"], "/api/recepcion": ["inventario", "rehab"],
     "/api/ov": ["refacciones"], "/api/ov-alertas": ["refacciones"], "/api/ov-cuadrillas": ["refacciones"], "/api/ov-reportes": ["refacciones"],
     "/api/incidencias": ["refacciones"], "/api/seguimiento": ["refacciones", "comercial"],
-    "/api/rehab": ["rehab"], "/api/comercial": ["comercial"], "/api/guias": ["comercial"], "/api/portal": ["portal_ov"],
+    "/api/rehab": ["rehab"], "/api/comercial": ["comercial"], "/api/guias": ["comercial", "portal_ov"], "/api/portal": ["portal_ov"],
 }
 # POST/PUT que solo consultan, calculan o inician sesion
 EXENTAS = {
     ("POST", "/api/auth/login"), ("POST", "/api/guias/ingesta"),     # la ingesta trae su propio token (Apps Script)
+    ("POST", "/api/auth/cambiar-password"), ("PUT", "/api/auth/cuenta"),      # cada quien cambia su propia cuenta
     ("POST", "/api/calculadora/calcular"), ("POST", "/api/calculadora/exportar"), ("POST", "/api/calculadora/ov"),
 }
 

@@ -24,14 +24,16 @@ from services.permisos import usuario_actual
 
 
 async def get_current_user(user: dict = Depends(usuario_actual), db: AsyncSession = Depends(get_db)):
-    """Catalogo compartido: entra quien tenga Embarques o Refacciones. El rol efectivo es el mas alto de los dos."""
-    roles = [user["modulos"].get(m) for m in ("embarques", "refacciones")]
-    if not any(roles):
+    """Catalogo de Pesos y Medidas: modulo propio ('catalogo'). Quien aun solo tiene Embarques o Refacciones lo consulta (lectura)
+    porque esas herramientas lo usan; editar exige el modulo Catalogo."""
+    mods = user["modulos"]
+    rc = mods.get("catalogo")
+    if not rc and not any(mods.get(m) for m in ("embarques", "refacciones")):
         raise HTTPException(status_code=403, detail="No tienes acceso a este modulo")
-    rol = "admin" if "admin" in roles else "gerente" if "gerente" in roles else "operador"
+    rol = "admin" if (rc == "admin" or user["rol"] == "admin") else "gerente" if rc == "gerente" else "operador"
     from models.models import CatalogoEditor
-    d = await db.get(CatalogoEditor, (user.get("sub") or "").lower()) if rol == "operador" else None
-    return {**user, "rol": rol, "modulo": "embarques", "editor_catalogo": bool(d and d.editor), "revisor_catalogo": bool(d and d.revisor)}
+    d = await db.get(CatalogoEditor, (user.get("sub") or "").lower()) if (rol == "operador" and rc) else None
+    return {**user, "rol": rol, "modulo": "catalogo", "editor_catalogo": bool(d and d.editor), "revisor_catalogo": bool(d and d.revisor)}
 
 # Nombres de columna aceptados en el Excel/CSV — flexible por si el
 # archivo real trae variantes de mayusculas/espacios/acentos.
@@ -433,11 +435,11 @@ def _exigir_edicion(user):
 
 @router.get("/editores")
 async def editores_listar(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
-    """Operadores con acceso a Embarques o Refacciones y sus permisos extra sobre el catalogo (editar / revisar cambios)."""
+    """Operadores del modulo Catalogo y sus permisos extra sobre el catalogo (editar / revisar cambios)."""
     _exigir_jefe(user)
     from models.models import Usuario, UsuarioModulo, CatalogoEditor
     ed = {e.usuario: e for e in (await db.execute(select(CatalogoEditor))).scalars()}
-    mods = (await db.execute(select(UsuarioModulo.usuario).where(UsuarioModulo.modulo.in_(("embarques", "refacciones")), UsuarioModulo.rol == "operador").distinct())).scalars().all()
+    mods = (await db.execute(select(UsuarioModulo.usuario).where(UsuarioModulo.modulo == "catalogo", UsuarioModulo.rol == "operador").distinct())).scalars().all()
     us = (await db.execute(select(Usuario).where(Usuario.usuario.in_(set(mods) | set(ed)), Usuario.activo == True).order_by(Usuario.usuario))).scalars().all()  # noqa: E712
     return [{"usuario": u.usuario, "nombre": u.nombre_display or u.usuario, "editor": bool(u.usuario in ed and ed[u.usuario].editor),
              "revisor": bool(u.usuario in ed and ed[u.usuario].revisor)} for u in us]
@@ -1110,3 +1112,145 @@ async def importar_refacciones(archivo: UploadFile = File(...), simular: bool = 
         await db.rollback()
     return {"simulacion": simular, **res, "ya_existian": len(existentes), "duplicados_en_archivo": dup[:20],
             "avisos": avisos[:40], "total_avisos": len(avisos), "nota": "Peso convertido de gramos a kg. Odoo no se modifica."}
+
+
+# ═══════════════════════════════════════════════════════════
+#  PRODUCTOS POR REGISTRAR: SKU que ya circulan en el sistema (entregas, OV) y no tienen pesos, medidas ni caja master
+# ═══════════════════════════════════════════════════════════
+_estado_pend = {"corriendo": False, "ultima": None, "error": None, "resultado": None}
+_REVISAR_CADA_HORAS = 6
+
+
+def _sin_datos(i: CatalogoItem) -> bool:
+    """Registrado pero sin nada util: ni peso, ni medidas, ni caja master."""
+    return not (i.peso_unit or i.lr_unit or i.an_unit or i.al_unit or i.m3_unit or i.cm_cant)
+
+
+async def _calcular_pendientes(db: AsyncSession) -> list:
+    from models.models import Producto, Entrega, OVLinea
+    vistos = {}                                           # sku -> {"descripcion", "fuentes": set, "veces", "ultima"}
+
+    def anotar(sku, desc, fuente, veces, ultima):
+        sku = (sku or "").strip().upper()
+        if not sku:
+            return
+        v = vistos.setdefault(sku, {"descripcion": "", "fuentes": set(), "veces": 0, "ultima": None})
+        v["descripcion"] = v["descripcion"] or (desc or "")
+        v["fuentes"].add(fuente)
+        v["veces"] += int(veces or 0)
+        if ultima and (v["ultima"] is None or ultima > v["ultima"]):
+            v["ultima"] = ultima
+
+    clave = func.upper(func.trim(Producto.clave))
+    for sku, desc, n, ult in (await db.execute(
+            select(clave, func.max(Producto.descripcion), func.count(func.distinct(Producto.id_entrega)), func.max(Entrega.fecha_creacion))
+            .join(Entrega, Entrega.id_entrega == Producto.id_entrega).group_by(clave))).all():
+        anotar(sku, desc, "Embarques", n, ult)
+    cod = func.upper(func.trim(func.coalesce(OVLinea.codigo_norm, OVLinea.codigo)))
+    for sku, desc, n in (await db.execute(select(cod, func.max(OVLinea.descripcion), func.count(func.distinct(OVLinea.ov_id))).group_by(cod))).all():
+        anotar(sku, desc, "Refacciones", n, None)
+    if not vistos:
+        return []
+    cat = {i.sku: i for i in (await db.execute(select(CatalogoItem).where(CatalogoItem.sku.in_(list(vistos))))).scalars()}
+    snaps = {o.sku: o for o in (await db.execute(select(CatalogoOdoo).where(CatalogoOdoo.sku.in_(list(vistos))))).scalars()}
+    out = []
+    for sku, v in vistos.items():
+        it = cat.get(sku)
+        if it is not None and not _sin_datos(it):
+            continue
+        sn = snaps.get(sku)
+        odoo = "sin_consultar" if not sn else ("sin_datos" if not sn.encontrado else "con_datos")
+        out.append({"sku": sku, "descripcion": (it.descripcion if it and it.descripcion else v["descripcion"]) or "",
+                    "motivo": "nuevo" if it is None else "sin_datos", "visto_en": sorted(v["fuentes"]), "veces": v["veces"],
+                    "ultima": _iso(v["ultima"]), "odoo": odoo, "en_catalogo": it is not None})
+    out.sort(key=lambda x: (-x["veces"], x["sku"]))
+    return out
+
+
+async def _trabajo_buscar_pendientes(usuario: str):
+    """Consulta en Odoo los SKU por registrar. Si Odoo ya trae peso, medidas o empaque, los da de alta (o los completa) sin captura;
+    lo que Odoo no tenga se queda en la lista para registrar sus propiedades."""
+    from database import AsyncSessionLocal
+    from services import odoo as odoo_srv
+    st = _estado_pend
+    st.update({"corriendo": True, "error": None, "resultado": None})
+    try:
+        async with AsyncSessionLocal() as db:
+            pend = await _calcular_pendientes(db)
+        res = {"revisados": len(pend), "altas_desde_odoo": 0, "completados": 0, "siguen_pendientes": 0, "no_encontrados": 0}
+        for k in range(0, len(pend), 80):
+            lote = pend[k:k + 80]
+            datos = await odoo_srv.leer_catalogo_odoo([p["sku"] for p in lote])
+            async with AsyncSessionLocal() as db:
+                for p in lote:
+                    sku, d = p["sku"], datos.get(p["sku"]) or {"encontrado": False}
+                    snap = await db.get(CatalogoOdoo, sku) or CatalogoOdoo(sku=sku)
+                    snap.encontrado, snap.odoo_id = bool(d.get("encontrado")), d.get("odoo_id")
+                    snap.datos = json.dumps({a: b for a, b in d.items() if a not in ("encontrado", "odoo_id")})
+                    snap.sincronizado_en = datetime.utcnow()
+                    db.add(snap)
+                    if not d.get("encontrado"):
+                        res["no_encontrados"] += 1
+                        continue
+                    item = await db.get(CatalogoItem, sku)
+                    if item is None:
+                        item = CatalogoItem(sku=sku, descripcion=(d.get("nombre") or p["descripcion"] or "").strip(), origen="odoo",
+                                            linea="refaccion" if p["visto_en"] == ["Refacciones"] else None,
+                                            peso_unit=0, cm_cant=0, campos_manuales="[]")
+                        db.add(item)
+                        db.add(CatalogoHistorial(sku=sku, campo="(alta)", valor_nuevo=item.descripcion, origen="odoo",
+                                                 motivo="Producto nuevo detectado en el sistema; datos tomados de Odoo", usuario=usuario))
+                        nuevo = True
+                    else:
+                        nuevo = False
+                    _recalcular(db, item, _json(item.valores_hoja, {}), {**d}, usuario, "Completado desde Odoo")
+                    if _sin_datos(item):
+                        res["siguen_pendientes"] += 1
+                    else:
+                        res["altas_desde_odoo" if nuevo else "completados"] += 1
+                await db.commit()
+        res["siguen_pendientes"] += res["no_encontrados"]
+        st["resultado"] = res
+    except Exception as e:
+        st["error"] = str(e)[:300]
+    finally:
+        st["corriendo"] = False
+        st["ultima"] = datetime.utcnow()
+
+
+def _toca_revisar() -> bool:
+    u = _estado_pend["ultima"]
+    return not _estado_pend["corriendo"] and (u is None or (datetime.utcnow() - u).total_seconds() > _REVISAR_CADA_HORAS * 3600)
+
+
+@router.get("/pendientes")
+async def pendientes_listar(fondo: BackgroundTasks, db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Productos por registrar. Cada vez que alguien la consulta y pasaron mas de 6 h, se vuelve a buscar en Odoo por su cuenta."""
+    items = await _calcular_pendientes(db)
+    from services import inv_odoo
+    odoo_ok = inv_odoo.configurado()
+    if items and odoo_ok and _toca_revisar() and _puede_editar(user):
+        fondo.add_task(_trabajo_buscar_pendientes, user["sub"])
+    return {"total": len(items), "items": items, "puede_editar": _puede_editar(user), "odoo_configurado": odoo_ok,
+            "buscando": _estado_pend["corriendo"], "ultima_busqueda": _iso(_estado_pend["ultima"]),
+            "resultado": _estado_pend["resultado"], "error": _estado_pend["error"]}
+
+
+@router.get("/pendientes/resumen")
+async def pendientes_resumen(db: AsyncSession = Depends(get_db), user: dict = Depends(get_current_user)):
+    """Solo el numero, para el aviso del menu. Quien no puede registrar propiedades no recibe aviso."""
+    if not _puede_editar(user):
+        return {"total": 0}
+    return {"total": len(await _calcular_pendientes(db))}
+
+
+@router.post("/pendientes/buscar")
+async def pendientes_buscar(fondo: BackgroundTasks, user: dict = Depends(get_current_user)):
+    _exigir_edicion(user)
+    from services import inv_odoo
+    if not inv_odoo.configurado():
+        raise HTTPException(400, "Odoo no está configurado en este entorno.")
+    if _estado_pend["corriendo"]:
+        return {"ok": True, "ya_corriendo": True}
+    fondo.add_task(_trabajo_buscar_pendientes, user["sub"])
+    return {"ok": True}

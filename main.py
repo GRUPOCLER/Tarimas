@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS resolucion TEXT"))
         await conn.execute(text("ALTER TABLE syg_linea ADD COLUMN IF NOT EXISTS alerta VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS ticket VARCHAR(12)"))
+        await conn.execute(text("ALTER TABLE syg_or ADD COLUMN IF NOT EXISTS origen VARCHAR(60)"))
         await conn.execute(text("ALTER TABLE inv_ubicaciones ADD COLUMN IF NOT EXISTS almacen_id INTEGER"))
         await conn.execute(text("ALTER TABLE inv_ubicaciones ADD COLUMN IF NOT EXISTS almacen VARCHAR(120)"))
         await conn.execute(text("ALTER TABLE ov_cajas ADD COLUMN IF NOT EXISTS reimpresion_libre BOOLEAN DEFAULT false"))
@@ -182,6 +183,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[migracion] omitida ({stmt}): {type(e).__name__}: {e}")
     await _migrar_accesos_por_modulo()
+    try:
+        await _migrar_seguimiento()
+    except Exception as e:
+        print(f"[migracion] seguimiento omitida: {type(e).__name__}: {e}")
+    try:
+        await _migrar_catalogo()
+    except Exception as e:
+        print(f"[migracion] catalogo omitida: {type(e).__name__}: {e}")
     await _asegurar_admins()
     tarea_sync = None
     if inventario.INTERVALO_MIN and os.getenv("ODOO_URL"):
@@ -189,6 +198,50 @@ async def lifespan(app: FastAPI):
     yield
     if tarea_sync:
         tarea_sync.cancel()
+
+async def _migrar_seguimiento():
+    """Una sola vez: OV y guias pasan de Ventas al modulo Seguimiento de OV y guias (portal_ov). Quien las usaba conserva el acceso:
+    comercial y gerente_comercial -> seguimiento; vendedor y garantias -> vendedor. No toca a quien ya tiene portal_ov."""
+    from sqlalchemy import select
+    from database import AsyncSessionLocal
+    from models.models import UsuarioModulo, RehabConfig
+    async with AsyncSessionLocal() as db:
+        if await db.get(RehabConfig, "migr_seguimiento"):
+            return
+        con_portal = {m.usuario for m in (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "portal_ov"))).scalars()}
+        n = 0
+        for m in (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo == "comercial"))).scalars().all():
+            if m.usuario in con_portal:
+                continue
+            rol = "seguimiento" if m.rol in ("comercial", "gerente_comercial") else "vendedor" if m.rol in ("vendedor", "garantias") else None
+            if rol:
+                db.add(UsuarioModulo(usuario=m.usuario, modulo="portal_ov", rol=rol)); n += 1
+        db.add(RehabConfig(clave="migr_seguimiento", valor=1))
+        await db.commit()
+        print(f"[migracion] Seguimiento de OV y guias: {n} usuarios")
+
+
+async def _migrar_catalogo():
+    """Una sola vez: el Catalogo de Pesos y Medidas pasa a ser modulo propio. Quien lo usaba desde Embarques o Refacciones
+    lo conserva (gerente si era gerente; solo lectura si todos sus roles eran de solo lectura; operador en los demas)."""
+    from sqlalchemy import select, func
+    from database import AsyncSessionLocal
+    from models.models import UsuarioModulo, CatalogoEditor
+    async with AsyncSessionLocal() as db:
+        if (await db.execute(select(func.count()).select_from(UsuarioModulo).where(UsuarioModulo.modulo == "catalogo"))).scalar():
+            return
+        filas = (await db.execute(select(UsuarioModulo).where(UsuarioModulo.modulo.in_(("embarques", "refacciones"))))).scalars().all()
+        roles = {}
+        for f in filas:
+            roles.setdefault(f.usuario, []).append(f.rol)
+        for e in (await db.execute(select(CatalogoEditor))).scalars():
+            roles.setdefault(e.usuario, ["operador"])
+        for u, rs in roles.items():
+            rol = "gerente" if "gerente" in rs else "visualizador" if all(r == "visualizador" for r in rs) else "operador"
+            db.add(UsuarioModulo(usuario=u, modulo="catalogo", rol=rol))
+        await db.commit()
+        print(f"[migracion] Catalogo como modulo propio: {len(roles)} usuarios")
+
 
 async def _migrar_accesos_por_modulo():
     """Una sola vez: pasa el rol global anterior a accesos por modulo.
@@ -242,12 +295,12 @@ app = FastAPI(
 from services import solo_lectura
 app.middleware("http")(solo_lectura.middleware)
 app.add_middleware(Medidor)
+# Origenes extra (p. ej. el front de pruebas) en la variable ORIGENES_PERMITIDOS, separados por coma
+_origenes = ["https://cler-frontend-production.up.railway.app", "http://localhost:5173"]   # produccion y desarrollo local
+_origenes += [o.strip().rstrip("/") for o in os.getenv("ORIGENES_PERMITIDOS", "").split(",") if o.strip().startswith("http")]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://cler-frontend-production.up.railway.app",
-        "http://localhost:5173",  # desarrollo local
-    ],
+    allow_origins=list(dict.fromkeys(_origenes)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
