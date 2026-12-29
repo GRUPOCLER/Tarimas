@@ -22,12 +22,24 @@ async def main():
     async def fake_costos(db, modelos, forzar=False):
         return {"ZZ1": 1000.0}, {"iva": {"ZZ1": 0.16}, "actualizado": None, "error": None, "sin_odoo": []}
     V.costos_odoo = fake_costos
+    from services import inv_odoo
+    visto = []
+    async def fake_rpc(model, method, args, kwargs=None):
+        visto.append((model, method, args))
+        if method == "search_count": return 1 if args[0][0][2] == "ZZ1" else 0
+        return [{"default_code": "ZZ1", "name": "Maquina"}]
+    inv_odoo.rpc = fake_rpc; inv_odoo.configurado = lambda: True
     u = {"rol": "comercial"}
     async with AsyncSessionLocal() as db:
         for g in ("AA", "A"):
             try: await V.cotizador({"modelo": "ZZ1", "clase": g}, db, u); F.append(f"{g} no debe cotizarse")
             except HTTPException as e:
                 if e.status_code != 422: F.append(f"{g} {e.status_code}")
+        try: await V.cotizador({"modelo": "REF9", "clase": "B"}, db, u); F.append("una refaccion no debe cotizarse")
+        except HTTPException as e:
+            if e.status_code != 404: F.append(f"refaccion {e.status_code}")
+        await V.cotizador_productos("ZZ", u)
+        if not any("product_tag_ids.name" in str(a) for _m, mt, a in visto if mt == "search_read"): F.append("la busqueda no filtra por maquinaria")
         r = await V.cotizador({"modelo": "ZZ1", "clase": "B"}, db, u)
         if r["precio"] != precio_por_costo(1000, 15) or any(k in r for k in ("costo", "lista")): F.append(f"B calculado {r}")
 asyncio.run(main())
