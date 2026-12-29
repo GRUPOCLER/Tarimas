@@ -21,7 +21,7 @@ DESDE = {"UBICADO": "Recepción en Rehabilitados", "ALTA": "Alta en Rehabilitado
 
 async def rehabilitados_de(db, clave: str, d_ini: datetime, d_fin: datetime) -> dict:
     """Equipos rehabilitados del SKU (modelo) con la ubicacion asignada en la plataforma y desde donde se asigno, mas sus movimientos del periodo."""
-    eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.modelo.ilike(f"%{clave[:3]}%")))).scalars().all() if O.norm_sku(e.modelo) == clave]
+    eqs = [e for e in (await db.execute(select(RehabEquipo).where(RehabEquipo.modelo.ilike(f"%{clave[:3]}%")))).scalars().all() if re.sub(r"[^A-Z0-9]", "", str(e.modelo or "").upper()) == re.sub(r"[^A-Z0-9]", "", clave)]
     if not eqs:
         return {"equipos": [], "movimientos": []}
     por_id = {e.id: e for e in eqs}

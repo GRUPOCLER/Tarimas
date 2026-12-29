@@ -41,7 +41,8 @@ def norm(s) -> str:
 
 
 def norm_clave(s) -> str:
-    return re.sub(r"[^A-Z0-9]", "", txt(s).upper())
+    """Llave de un SKU: mayusculas, sin espacios y con un solo tipo de guion. NO se quitan puntos ni guiones: RMW1.5-0 y RMW150 son productos distintos."""
+    return re.sub(r"\s+", "", re.sub(r"[\u2010-\u2015\u2212]", "-", txt(s).upper()))
 
 
 def r1(x): return round(x * 10) / 10

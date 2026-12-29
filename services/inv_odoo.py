@@ -73,7 +73,8 @@ def parse_odoo(s):
 
 
 def norm_sku(s) -> str:
-    return re.sub(r"[^A-Z0-9]", "", str(s or "").strip().upper())
+    """Igual que norm_clave: no se quitan puntos ni guiones (RMW1.5-0 y RMW150 son productos distintos)."""
+    return re.sub(r"\s+", "", re.sub(r"[\u2010-\u2015\u2212]", "-", str(s or "").upper()))
 
 
 def _trozos(lista, n):

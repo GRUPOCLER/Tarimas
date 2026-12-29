@@ -201,10 +201,15 @@ async def clasificar_skus(db, skus):
     return {"disponible": n_ok > 0, "cobertura": {"clasificados": n_ok, "total": len(skus)}, "por_division": agrupa("division"), "por_grupo": agrupa("grupo")}
 
 
+def _laxa(s) -> str:
+    """Para reconocer UBICACIONES por texto (no SKUs): sin signos ni acentos sueltos."""
+    return re.sub(r"[^A-Z0-9]", "", txt(s).upper())
+
+
 def _patrones_exis() -> list:
     """Ubicaciones 'Exis' de Odoo (stock recibido sin ubicacion asignada). Se reconocen por texto del codigo normalizado (INVENTARIO_EXIS, separado por comas)."""
     v = os.getenv("INVENTARIO_EXIS", "EXIS,ALMACNPTSTOCK")
-    return [norm_clave(x) for x in re.split(r"[;,|]", v) if norm_clave(x)]
+    return [_laxa(x) for x in re.split(r"[;,|]", v) if _laxa(x)]
 
 
 async def existencias_exis(db, excluir=()) -> dict:
@@ -212,7 +217,7 @@ async def existencias_exis(db, excluir=()) -> dict:
     pats, out, ex = _patrones_exis(), {}, set(excluir)
     for e in (await db.execute(select(InvExistencia))).scalars():
         cod = txt(e.codigo)
-        if cod in ex or not any(p in norm_clave(cod) for p in pats): continue
+        if cod in ex or not any(p in _laxa(cod) for p in pats): continue
         q = num(e.cantidad)
         if q <= 0: continue
         o = out.setdefault(norm_clave(e.producto), {"cantidad": 0.0, "producto": txt(e.producto), "descripcion": txt(e.producto_desc)}); o["cantidad"] += q
