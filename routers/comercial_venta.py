@@ -581,3 +581,51 @@ async def documento_info(did: str, db: AsyncSession = Depends(get_db), u: dict =
     return {"id": d.id, "tipo": d.tipo, "tipo_txt": DOC_TIPOS.get(d.tipo, ""), "folio": txt(d.folio), "nombre": txt(d.nombre), "mime": d.mime, "tam": d.tam, "subido_por": txt(d.subido_por), "subido_en": iso(d.subido_en)}
 
 
+
+
+# ---------- cotizador: estimar el precio de un codigo (cualquiera de Odoo, este o no en el almacen) para una clasificacion ----------
+def cotizar_costo(costo: float, desc_pct: float, base_div: float, piso_div: float, desc_tarima: float, iva: float) -> dict:
+    """Misma regla que la lista de precios (precio_por_costo), con el desglose para que se vea de donde sale el precio."""
+    lista = costo / base_div
+    k = lista * (1 - desc_pct / 100)
+    piso = k < costo - 0.005
+    precio = precio_por_costo(costo, desc_pct, base_div, piso_div)
+    return {"costo": round(costo, 2), "lista": round(lista, 2), "descuento_clase": desc_pct, "con_descuento": round(k, 2), "bajo_costo": piso,
+            "precio": precio, "iva": iva, "precio_con_iva": con_iva(precio, iva), "descuento_tarima": desc_tarima,
+            "precio_tarima": round(precio * (1 - desc_tarima / 100), 2), "precio_tarima_con_iva": con_iva(round(precio * (1 - desc_tarima / 100), 2), iva)}
+
+
+@router.get("/cotizador/productos")
+async def cotizador_productos(q: str = "", u: dict = Depends(com_user)):
+    """Busca codigos en Odoo (solo lectura) por codigo o nombre, para elegir el SKU a cotizar."""
+    no_sy(u)
+    from services import inv_odoo
+    q = txt(q)
+    if len(q) < 2 or not inv_odoo.configurado():
+        return {"productos": [], "odoo": inv_odoo.configurado()}
+    try:
+        prs = await inv_odoo.rpc("product.product", "search_read", [["|", ["default_code", "ilike", q], ["name", "ilike", q], ["default_code", "!=", False]]],
+                                 {"fields": ["default_code", "name"], "limit": 15, "order": "default_code", "context": {"active_test": False}})
+    except Exception as ex:
+        raise HTTPException(502, f"No se pudo consultar Odoo: {str(ex)[:120]}")
+    return {"productos": [{"codigo": txt(p.get("default_code")), "descripcion": txt(p.get("name"))} for p in prs if txt(p.get("default_code"))], "odoo": True}
+
+
+@router.post("/cotizador")
+async def cotizador(body: dict, db: AsyncSession = Depends(get_db), u: dict = Depends(com_user)):
+    """Precio de venta estimado de un codigo para una clasificacion (AA, A, B o C): costo de Odoo + reglas vigentes. No guarda nada."""
+    no_sy(u)
+    modelo, clase = txt(body.get("modelo")), norm_grado(txt(body.get("clase")))
+    if not modelo:
+        raise HTTPException(422, "Elige o escribe el codigo del producto")
+    if clase not in MARGENES:
+        raise HTTPException(422, "Elige la clasificacion: AA, A, B o C")
+    desc = await cfg_valor(db, "desc_" + clase)
+    if desc is None or desc < 0:
+        raise HTTPException(422, f"La clasificacion {clase} no tiene descuento definido en Reglas")
+    costos, info = await costos_odoo(db, [modelo], forzar=bool(body.get("actualizar")))
+    c = costos.get(modelo)
+    if not c or c <= 0:
+        raise HTTPException(404, "Odoo no tiene ese codigo o no tiene costo para estimar el precio" + (f" ({info['error']})" if info.get("error") else ""))
+    r = cotizar_costo(c, desc, await cfg_valor(db, "base_div"), await cfg_valor(db, "piso_div"), await cfg_valor(db, "desc_tarima"), info["iva"].get(modelo, await cfg_valor(db, "iva_defecto") / 100.0))
+    return {"modelo": modelo, "clase": clase, "costo_actualizado": info["actualizado"], "aviso": info.get("error"), **r}
