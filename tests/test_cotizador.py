@@ -29,9 +29,8 @@ async def main():
         r = await V.cotizador({"modelo": "ZZ1", "clase": "AA"}, db, u)
         if r["tipo"] != "promedio" or r["precio"] != 2500 or r["ventas"] != 2 or r["precio_tarima"] != 2250: F.append(f"AA promedio {r}")
         if any(k in r for k in ("costo", "lista", "con_descuento")): F.append("expone costo")
-        try: await V.cotizador({"modelo": "ZZ1", "clase": "A"}, db, u); F.append("A sin ventas debio avisar")
-        except HTTPException as e: 
-            if e.status_code != 404: F.append(f"A sin ventas {e.status_code}")
+        r = await V.cotizador({"modelo": "ZZ1", "clase": "A"}, db, u)
+        if r["precio"] is not None or r["precio_tarima"] is not None or r["precio_con_iva"] is not None: F.append(f"A sin ventas debe quedar en blanco {r}")
         r = await V.cotizador({"modelo": "ZZ1", "clase": "B"}, db, u)
         if r["tipo"] != "calculado" or r["precio"] != precio_por_costo(1000, 15) or any(k in r for k in ("costo", "lista")): F.append(f"B calculado {r}")
 asyncio.run(main())

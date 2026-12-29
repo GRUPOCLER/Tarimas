@@ -627,8 +627,9 @@ async def cotizador(body: dict, db: AsyncSession = Depends(get_db), u: dict = De
     if clase in ("AA", "A"):
         n, prom = (await db.execute(select(func.count(RehabEquipo.id), func.avg(RehabEquipo.venta_precio)).where(
             RehabEquipo.modelo == modelo, RehabEquipo.grado == clase, RehabEquipo.venta_precio.isnot(None), RehabEquipo.venta_precio > 0))).one()
-        if not n:
-            raise HTTPException(404, f"Todavia no hay ventas registradas de {modelo} en clasificacion {clase}, asi que no hay promedio para estimar el precio")
+        if not n:   # sin ventas no hay promedio: se deja en blanco
+            return {"modelo": modelo, "clase": clase, "tipo": "promedio", "ventas": 0, "iva": iva, "precio": None, "precio_con_iva": None,
+                    "descuento_tarima": d_tar, "precio_tarima": None, "precio_tarima_con_iva": None}
         precio, tipo, ventas = round(float(prom), 2), "promedio", int(n)
     else:
         desc = await cfg_valor(db, "desc_" + clase)
