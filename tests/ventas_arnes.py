@@ -12,7 +12,7 @@ async def limpiar():
         from ventas.db import Base as VB
         await c.run_sync(VB.metadata.create_all)
         await c.execute(text("DELETE FROM usuario_modulos WHERE usuario LIKE 't_vt%'")); await c.execute(text("DELETE FROM usuarios WHERE usuario LIKE 't_vt%'"))
-        for t in ("vt_metas", "vt_cat_productos", "vt_ventas_externas", "vt_reglas_exclusion", "vt_lotes_importacion", "vt_equivalencias_vendedor", "vt_asignacion_cliente", "vt_usuarios", "vt_bitacora"):
+        for t in ("vt_metas", "catalogo_refacciones", "vt_ventas_externas", "vt_reglas_exclusion", "vt_lotes_importacion", "vt_equivalencias_vendedor", "vt_asignacion_cliente", "vt_usuarios", "vt_bitacora"):
             await c.execute(text(f"DELETE FROM {t}"))
     async with AsyncSessionLocal() as d:
         d.add(Usuario(usuario="t_vt_adm", password_hash=hashear_password(CLAVE), rol="admin", activo=True, nombre_display="Admin")); await d.commit()

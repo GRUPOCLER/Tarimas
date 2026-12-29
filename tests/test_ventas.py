@@ -60,7 +60,7 @@ async def tok(c, u):
     return {"Authorization": "Bearer " + (await c.post("/api/auth/login", json={"usuario": u, "password": "Clave1234"})).json()["token"]}
 async def main():
     await preparar()
-    for t in ("vt_metas", "vt_cat_productos", "vt_ventas_externas", "vt_reglas_exclusion"):
+    for t in ("vt_metas", "catalogo_refacciones", "vt_ventas_externas", "vt_reglas_exclusion"):
         async with engine.begin() as c: await c.execute(text(f"DELETE FROM {t}"))
     ventas.limpiar_cache() if hasattr(ventas, "limpiar_cache") else None
     async with app.router.lifespan_context(app):

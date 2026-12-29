@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from ventas.models import CatProducto, ReglaExclusion
 from ventas.services import ventas
+from ventas.services.ventas import _n
 
 RE_PER = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _TTL = 300   # segundos; la invalidacion explicita (invalidar) cubre los cambios hechos desde esta misma app
@@ -59,7 +60,7 @@ async def catalogo_y_reglas(db):
     hit = _C.get("v")
     if hit and time.time() - hit[0] < _TTL:
         return hit[1]
-    cat = {c.codigo_n: {"marca": c.marca, "division": c.division, "grupo": c.grupo, "tipo": c.tipo} for c in (await db.execute(select(CatProducto))).scalars()}
+    cat = {_n(c.codigo): {"marca": (c.marca if c.marca and "ning" not in c.marca.lower() else "Sin marca"), "division": c.division, "grupo": c.grupo, "tipo": c.tipo} for c in (await db.execute(select(CatProducto))).scalars()}
     reglas = [{"vendedor": r.vendedor, "tipo": r.tipo, "valor": r.valor, "efecto": r.efecto, "activa": True, "nota": r.nota}
               for r in (await db.execute(select(ReglaExclusion).where(ReglaExclusion.activa.is_(True)))).scalars()]
     _C["v"] = (time.time(), (cat, reglas))

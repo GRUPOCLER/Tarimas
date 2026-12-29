@@ -15,7 +15,8 @@ SIN_MARCA = "Sin marca"
 
 
 def norm_codigo(c) -> str:
-    return " ".join(str(c or "").split()).upper()
+    from parsers.sap_ov_refacciones import norm_codigo as _n   # la misma llave que usa Refacciones: un solo catalogo para los dos modulos
+    return _n(str(c or ""))
 
 
 def leer_tabla(nombre: str, datos: bytes) -> list:
@@ -48,8 +49,8 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
             sin_codigo += 1
             continue
         marca = f["MARCA"] if f["MARCA"] and "ning" not in f["MARCA"].lower() else SIN_MARCA
-        reg = {"codigo_n": k, "codigo": " ".join(f["CODIGO"].split()), "descripcion": f["DESCRIPCION"][:300], "tipo": f["TIPO"][:40],
-               "marca": marca[:80], "division": f["DIVISION"][:60], "grupo": f["GRUPO"][:80]}
+        reg = {"codigo_norm": k, "codigo": " ".join(f["CODIGO"].split())[:60], "descripcion": f["DESCRIPCION"][:300], "tipo": f["TIPO"][:40],
+               "marca": marca[:60], "division": f["DIVISION"][:60], "grupo": f["GRUPO"][:80]}
         ant = por_codigo.get(k)
         if ant and any(ant[c] != reg[c] for c in ("tipo", "marca", "division", "grupo")):
             conflictos.append({"codigo": reg["codigo"], "a": [ant["tipo"], ant["marca"], ant["division"], ant["grupo"]],
@@ -61,8 +62,8 @@ async def cargar(archivo: UploadFile = File(...), db: AsyncSession = Depends(get
     regs = list(por_codigo.values())
     for i in range(0, len(regs), 2000):
         st = pg_insert(CatProducto).values(regs[i:i + 2000])
-        await db.execute(st.on_conflict_do_update(index_elements=["codigo_n"], set_={c: getattr(st.excluded, c) for c in
-                         ("codigo", "descripcion", "tipo", "marca", "division", "grupo")} | {"actualizado_en": func.now()}))
+        await db.execute(st.on_conflict_do_update(index_elements=["codigo_norm"], set_={c: getattr(st.excluded, c) for c in
+                         ("codigo", "descripcion", "tipo", "marca", "division", "grupo")}))
     await db.commit()
     invalidar()
     await bitacora(db, u.usuario, "CATALOGO_CARGA", f"{len(regs)} códigos; {len(filas) - len(regs) - sin_codigo} duplicados idénticos")

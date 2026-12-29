@@ -10,16 +10,17 @@ class Usuario(Base):
 
 
 class CatProducto(Base):
-    """Catalogo de categorias por codigo de producto (el DF CATEGORIAS ya depurado)."""
-    __tablename__ = "vt_cat_productos"
-    codigo_n = Column(String(80), primary_key=True)     # codigo en mayusculas y sin espacios, para cruzar
-    codigo = Column(String(80), nullable=False)         # codigo original
-    descripcion = Column(String(300))
+    """Clasificacion por codigo (tipo, marca, division, grupo). NO es una tabla propia: es el mismo maestro de categorias que usa Refacciones
+    (catalogo_refacciones). Se carga una vez, en cualquiera de los dos modulos, y sirve a los dos."""
+    __tablename__ = "catalogo_refacciones"
+    __table_args__ = {"extend_existing": True}
+    codigo_n = Column("codigo_norm", String(60), primary_key=True)
+    codigo = Column(String(60))
+    descripcion = Column(Text)
     tipo = Column(String(40))
-    marca = Column(String(80), index=True)
-    division = Column(String(60), index=True)
+    marca = Column(String(60))
+    division = Column(String(60))
     grupo = Column(String(80))
-    actualizado_en = Column(DateTime, server_default=func.now())
 
 
 class Meta(Base):
