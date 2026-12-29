@@ -33,6 +33,9 @@ async def usuario_actual(authorization: Optional[str] = Header(None), db: AsyncS
     tu = await cargar_usuario(db, payload["sub"])
     if not tu or not tu.activo:
         raise HTTPException(401, "Usuario inactivo.")
+    from services.auth import sesion_vigente
+    if not sesion_vigente(payload, tu):
+        raise HTTPException(401, "Sesión cerrada: vuelve a iniciar sesión.")
     rol_mod = "admin" if tu.rol == "admin" else (await modulos_de(db, tu)).get("ventas")
     rol = ROL_DE_MODULO.get(rol_mod or "")
     if not rol:

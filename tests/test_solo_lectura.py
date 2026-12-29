@@ -4,7 +4,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx
 from services.solo_lectura import bloquea
 from services.permisos import MODULOS, guardar_modulos
-from services.auth import crear_token, hashear_password
+from services.auth import crear_token, hashear_password, huella_password
+H0 = hashear_password("x")
 from database import engine, Base, AsyncSessionLocal
 from models.models import Usuario, UsuarioModulo
 from sqlalchemy import delete
@@ -35,12 +36,12 @@ async def main():
         await db.execute(delete(UsuarioModulo).where(UsuarioModulo.usuario.in_(["t_vis", "t_op"])))
         await db.execute(delete(Usuario).where(Usuario.usuario.in_(["t_vis", "t_op"])))
         for n in ("t_vis", "t_op"):
-            db.add(Usuario(usuario=n, password_hash=hashear_password("x"), rol="operador", activo=True, nombre_display=n))
+            db.add(Usuario(usuario=n, password_hash=H0, rol="operador", activo=True, nombre_display=n))
         await db.flush()
         await guardar_modulos(db, "t_vis", {"embarques": "visualizador", "comercial": "visualizador", "calculadora": "visualizador"})
         await guardar_modulos(db, "t_op", {"embarques": "operador"})
         await db.commit()
-    H = lambda u: {"Authorization": "Bearer " + crear_token({"sub": u, "nombre": u})}
+    H = lambda u: {"Authorization": "Bearer " + crear_token({"sub": u, "nombre": u, "pv": huella_password(H0)})}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/api/auth/yo", headers=H("t_vis")); j = r.json()
         ok(r.status_code == 200 and sorted(j["solo_lectura"]) == ["calculadora", "comercial", "embarques"] and j["modulos"]["embarques"] == "admin", "/yo informa solo_lectura y le da lectura completa")

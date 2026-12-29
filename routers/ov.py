@@ -1641,13 +1641,13 @@ async def cancelar(ov_id: str, body: CantidadIn, db: AsyncSession = Depends(get_
 
 # ───────────────────────── CFDI (XML de factura) ─────────────────────────
 def _leer_cfdi(datos: bytes) -> dict:
-    import xml.etree.ElementTree as ET
+    from defusedxml import ElementTree as ET   # sin entidades externas ni expansion maliciosa
     txt = datos.decode("utf-8-sig", errors="replace")
     if "<!DOCTYPE" in txt.upper() or "<!ENTITY" in txt.upper():
         raise HTTPException(400, "El XML no es válido.")
     try:
         raiz = ET.fromstring(txt)
-    except ET.ParseError:
+    except Exception:
         raise HTTPException(400, "El XML está dañado o no es un XML válido.")
 
     def busca(nombre):

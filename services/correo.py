@@ -1,15 +1,11 @@
 """Envio de correo (SMTP) para alertas, avisos y notificaciones. La configuracion la captura el administrador en la plataforma.
-La contrasena se guarda cifrada (Fernet, clave derivada de SECRETOS_CLAVE o, si no existe, de JWT_SECRET) y no se devuelve nunca."""
+La contrasena se guarda cifrada (services/secretos.py) y no se devuelve nunca."""
 import asyncio
-import base64
-import hashlib
-import os
 import re
 import smtplib
 import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
-from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 from database import AsyncSessionLocal
 from models.correo import CorreoConfig, CorreoEnvio
@@ -18,20 +14,7 @@ _EMAIL = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 TIMEOUT = 20
 
 
-def _fernet() -> Fernet:
-    base = os.getenv("SECRETOS_CLAVE") or os.getenv("JWT_SECRET") or "sin-clave"
-    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(("correo|" + base).encode()).digest()))
-
-
-def cifrar(t: str) -> str:
-    return _fernet().encrypt(t.encode()).decode()
-
-
-def descifrar(t: str) -> str:
-    try:
-        return _fernet().decrypt(t.encode()).decode()
-    except (InvalidToken, ValueError):
-        return ""
+from services.secretos import cifrar, descifrar  # noqa: E402,F401
 
 
 def correo_valido(c: str) -> bool:

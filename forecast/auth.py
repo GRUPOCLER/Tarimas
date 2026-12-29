@@ -64,6 +64,9 @@ async def perfil_de_tarimas(db: AsyncSession, token: str) -> Optional[Perfil]:
     tu = await cargar_usuario(db, payload["sub"])
     if not tu or not tu.activo:
         raise HTTPException(401, "Usuario inactivo.")
+    from services.auth import sesion_vigente
+    if not sesion_vigente(payload, tu):
+        raise HTTPException(401, "Sesión cerrada: vuelve a iniciar sesión.")
     mods = await modulos_de(db, tu)
     rol = "admin" if tu.rol == "admin" else mods.get("forecast")
     if not rol:

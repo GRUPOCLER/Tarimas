@@ -26,6 +26,7 @@ load_dotenv()
 from database import engine, Base
 from services import medicion
 from services.medicion import Medidor
+import models.mfa  # noqa: F401  (registra la tabla del segundo factor)
 from routers import correo, induccion, gastos, syg_compras, mesa, calculadora, comercial, comercial_venta, auth, entregas, catalogo, dashboard, setup, odoo, admin, reimpresiones, analisis, ov, inventario, inventario_rec, inventario_fin, inventario_cic, inventario_xlsx, inventario_cons, inventario_resp, inventario_hist, inventario_desemp, inventario_agr, inventario_otros, inventario_soc, mov_odoo, seguimiento, acomodo, recepcion, ov_reportes, guias, rehab, ov_cuadrillas, ov_alertas, portal_ov, incidencias
 
 @asynccontextmanager
@@ -317,11 +318,37 @@ async def _asegurar_admins():
         print(f"[admin] ADMIN_USUARIOS omitido: {type(e).__name__}: {e}")
 
 medicion.instalar(engine)
+# La documentacion automatica (/docs, /openapi.json) lista las 480+ rutas: solo se publica si se pide con DOCS_ACTIVAS=1
+_docs = os.getenv("DOCS_ACTIVAS") == "1"
 app = FastAPI(
     title="Sistema Operativo GRUPO CLER",
     version="2.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/docs" if _docs else None, redoc_url=None, openapi_url="/openapi.json" if _docs else None,
 )
+
+# Tope de tamano de lo que se sube (evita que un archivo enorme agote la memoria del servidor). MAX_SUBIDA_MB, 40 por omision.
+_MAX_BYTES = int(float(os.getenv("MAX_SUBIDA_MB", "40")) * 1024 * 1024)
+
+@app.middleware("http")
+async def cabeceras_y_tope(request, call_next):
+    from fastapi.responses import JSONResponse
+    try:
+        largo = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        largo = 0
+    if largo > _MAX_BYTES:
+        return JSONResponse({"detail": f"El archivo es demasiado grande (maximo {_MAX_BYTES // 1048576} MB)."}, status_code=413)
+    resp = await call_next(request)
+    h = resp.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "no-referrer")
+    h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    h.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api/") and "cache-control" not in h:
+        h["Cache-Control"] = "no-store"      # las respuestas de la API llevan datos de la empresa: no se guardan en cache
+    return resp
 
 from services import solo_lectura
 app.middleware("http")(solo_lectura.middleware)
@@ -333,8 +360,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(dict.fromkeys(_origenes)),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.include_router(auth.router,      prefix="/api/auth",      tags=["auth"])

@@ -10,7 +10,8 @@ import httpx
 from forecast.db import engine, AsyncSessionLocal
 from forecast.models import Usuario as FUsuario
 from models.models import Usuario as TUsuario, UsuarioModulo
-from services.auth import crear_token as token_tarimas, hashear_password
+from services.auth import crear_token as token_tarimas, hashear_password, huella_password
+H0 = hashear_password("x")
 from forecast.auth import crear_token as token_propio
 from services import solo_lectura
 
@@ -31,11 +32,11 @@ async def main():
         async with AsyncSessionLocal() as db:
             for u, rol, mod in (("root", "admin", None), ("plan", "operador", "planeacion"), ("ger", "operador", "gerente"), ("lector", "operador", "visualizador"),
                                 ("sinmod", "operador", None), ("capt", "operador", "captura"), ("baja", "operador", "planeacion")):
-                db.add(TUsuario(usuario=u, password_hash=hashear_password("x"), rol=rol, activo=(u != "baja"), nombre_display=u.upper()))
+                db.add(TUsuario(usuario=u, password_hash=H0, rol=rol, activo=(u != "baja"), nombre_display=u.upper()))
                 if mod:
                     db.add(UsuarioModulo(usuario=u, modulo="forecast", rol=mod))
             await db.commit()
-        H = lambda u: {"Authorization": "Bearer " + token_tarimas({"sub": u})}
+        H = lambda u: {"Authorization": "Bearer " + token_tarimas({"sub": u, "pv": huella_password(H0)})}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             r = await c.get("/api/fc/auth/yo", headers=H("root")); ok(r.status_code == 200 and r.json()["rol"] == "admin", "admin de Tarimas entra a Forecast como admin")
             r = await c.get("/api/fc/auth/yo", headers=H("plan")); ok(r.status_code == 200 and r.json()["rol"] == "planeacion" and r.json()["nombre"] == "PLAN", "rol de Planeacion viene del modulo forecast")

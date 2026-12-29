@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models.models import Usuario, UsuarioModulo
-from services.auth import verificar_token
+from services.auth import verificar_token, sesion_vigente
 
 ROLES_INFO = {
     "operador":    "Opera el modulo; sin reimpresion, reapertura ni cancelacion",
@@ -152,6 +152,8 @@ async def usuario_actual(authorization: str = Header(None), db: AsyncSession = D
     u = await cargar_usuario(db, payload.get("sub"))
     if not u or not u.activo:
         raise HTTPException(status_code=401, detail="Usuario inactivo")
+    if not sesion_vigente(payload, u):
+        raise HTTPException(status_code=401, detail="Sesion cerrada: vuelve a iniciar sesion")
     mods = await modulos_de(db, u)
     # El visualizador lee con el rol 'admin' del modulo; lo de escribir lo bloquea services/solo_lectura.py
     solo = sorted(m for m, r in mods.items() if r == "visualizador")

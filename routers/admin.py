@@ -78,6 +78,9 @@ async def crear_usuario(body: UsuarioIn, db: AsyncSession = Depends(get_db),
         modulos = {m: "operador" for m in propios if (not body.modulos) or m in body.modulos}
 
     usu_norm = body.usuario.lower().strip()
+    from services.auth import validar_password
+    if (pb := validar_password(body.password.strip())):
+        raise HTTPException(status_code=422, detail=pb)
     existe = await db.execute(select(Usuario).where(Usuario.usuario == usu_norm))
     if existe.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Ese nombre de usuario ya existe")
@@ -117,6 +120,9 @@ async def editar_usuario(usuario: str, body: UsuarioEditIn, db: AsyncSession = D
             raise HTTPException(status_code=400, detail="No puedes desactivar tu propia cuenta")
         u.activo = body.activo
     if body.password:
+        from services.auth import validar_password
+        if (pb := validar_password(body.password.strip())):
+            raise HTTPException(status_code=422, detail=pb)
         u.password_hash = hashear_password(body.password.strip())
     if body.modulos is not None:
         await guardar_modulos(db, u.usuario, body.modulos)
